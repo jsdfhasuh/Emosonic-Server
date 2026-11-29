@@ -26,6 +26,7 @@ class Announcement:
     run_id: str
     finished: asyncio.Future
     music_sample: dict
+    volume_override: bool = False
 
 
 class Player:
@@ -81,9 +82,11 @@ class Player:
         await self.engine.close()
 
     async def _safe_stop(self, *, require_confirmation=False):
-        self._interrupt_announcement()
+        announcement = self._interrupt_announcement()
         try:
             await self.engine.stop()
+            if announcement and announcement.volume_override:
+                await self.engine.set_volume(announcement.music_sample['volume'])
         except Exception:
             # close() terminates the owned process even after IPC loss.
             await self.engine.close()
@@ -97,6 +100,7 @@ class Player:
         announcement, self.announcement = self.announcement, None
         if announcement and not announcement.finished.done():
             announcement.finished.set_result('interrupted')
+        return announcement
 
     @staticmethod
     def _music_cursor(context):
@@ -108,7 +112,10 @@ class Player:
             return dict(self.announcement.music_sample)
         return await self.engine.snapshot()
 
-    async def announce_file(self, directory, name):
+    async def announce_file(self, directory, name, volume=None):
+        if volume is not None and (type(volume) not in (int, float)
+                                   or not math.isfinite(volume) or not 0 <= volume <= 100):
+            raise PlaybackError('announcement volume outside 0..100')
         if self._announcement_request or self.announcement:
             raise PlaybackError('announcement already in progress')
         interrupted = asyncio.Event()
@@ -120,11 +127,11 @@ class Player:
                     duration = await asyncio.to_thread(prepare_wave, directory, name, clip)
                 except (OSError, ValueError, EOFError, wave.Error):
                     raise PlaybackError('invalid announcement WAV') from None
-                return await self.announce(str(clip), duration, interrupted)
+                return await self.announce(str(clip), duration, interrupted, volume=volume)
         finally:
             self._announcement_request = None
 
-    async def announce(self, filename, duration, interrupted=None):
+    async def announce(self, filename, duration, interrupted=None, *, volume=None):
         async with self.lock:
             if interrupted and interrupted.is_set():
                 return {'completed': False, 'reason': 'interrupted'}
@@ -143,7 +150,8 @@ class Player:
                 self.executed['positionMs'] = round(sample['position_ms'])
             cursor = self._music_cursor(self.context)
             generation = self.wire.generation
-            speech = Announcement(uuid.uuid4().hex, asyncio.get_running_loop().create_future(), sample)
+            speech = Announcement(uuid.uuid4().hex, asyncio.get_running_loop().create_future(),
+                                  sample, volume is not None)
             self.announcement = speech
             self.run_id = None
         outcome = 'failed'
@@ -152,6 +160,8 @@ class Player:
                 if self.announcement is speech:
                     await self.engine.load(filename, speech.run_id)
                     if self.announcement is speech:
+                        if volume is not None:
+                            await self.engine.set_volume(volume)
                         await self.engine.play()
             async with asyncio.timeout(duration + 5):
                 outcome = await asyncio.shield(speech.finished)
@@ -166,6 +176,8 @@ class Player:
                             # Reopen the same configured PCM before restoring music.
                             await self.engine.close()
                             await self.engine.start()
+                            await self.engine.set_volume(sample['volume'])
+                        elif speech.volume_override:
                             await self.engine.set_volume(sample['volume'])
                         if (music_loaded and self.announcement is speech and self.wire.ready
                                 and self.wire.generation == generation and self.executed

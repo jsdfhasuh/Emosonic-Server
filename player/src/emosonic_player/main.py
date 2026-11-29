@@ -52,9 +52,9 @@ async def serve_cli(reader, writer, player, ha_audio=None):
             action, params = request['action'], request['params']
             if ha_audio is not None and action == 'announce':
                 deadline.reschedule(asyncio.get_running_loop().time() + 165)
-                if set(params) != {'file'}:
+                if set(params) not in ({'file'}, {'file', 'volume'}):
                     raise PlaybackError('expected one WAV filename')
-                result = await player.announce_file(ha_audio, params['file'])
+                result = await player.announce_file(ha_audio, params['file'], volume=params.get('volume'))
             elif ha_audio is not None and action == 'status':
                 result = await player.ha_status()
             else:
