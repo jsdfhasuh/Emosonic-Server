@@ -309,12 +309,63 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
     def start_events(self):
         self.tasks.append(asyncio.create_task(self.player._engine_events()))
 
-    async def start_announcement(self):
+    async def start_announcement(self, *, volume=None):
         self.start_events()
-        request = asyncio.create_task(self.player.announce('/tmp/speech.wav', 5))
+        request = asyncio.create_task(self.player.announce('/tmp/speech.wav', 5, volume=volume))
         self.tasks.append(request)
         await self.wait_for(lambda: self.engine.loads[-1][0] == '/tmp/speech.wav' and not self.engine.sample['paused'])
         return request, self.engine.run
+
+    async def test_announcement_volume_is_temporary_and_restores_silence(self):
+        self.engine.sample['volume'] = 0
+        request, speech = await self.start_announcement(volume=60)
+        self.assertEqual(self.engine.sample['volume'], 60)
+        self.assertEqual((await self.player.cli('status', {}))['audio']['volume'], 0)
+        self.assertIsNone(self.player.volume.value)
+        await self.engine.events.put(PlaybackEvent('eof', speech, 1))
+        self.assertEqual(await request, {'completed': True})
+        self.assertEqual(self.engine.sample['volume'], 0)
+        self.assertIsNone(self.player.volume.value)
+
+    async def test_manual_volume_during_announcement_is_kept_after_eof(self):
+        self.engine.sample['volume'] = 33
+        request, speech = await self.start_announcement(volume=60)
+        await self.player._execute(self.command('device.setVolume', volume=41), 1)
+        await self.engine.events.put(PlaybackEvent('eof', speech, 1))
+        self.assertEqual(await request, {'completed': True})
+        self.assertEqual(self.engine.sample['volume'], 41)
+        self.assertEqual(self.player.volume.value, 41)
+
+    async def test_interrupted_announcement_restores_music_volume(self):
+        self.engine.sample['volume'] = 33
+        request, speech = await self.start_announcement(volume=60)
+        await self.player._execute(self.command('player.pause'), 1)
+        self.assertEqual(await request, {'completed': False, 'reason': 'interrupted'})
+        self.assertEqual(self.engine.sample['volume'], 33)
+        self.assertTrue(self.engine.sample['paused'])
+
+    async def test_manual_volume_equal_to_temporary_override_is_kept(self):
+        self.engine.sample['volume'] = 33
+        request, speech = await self.start_announcement(volume=60)
+        await self.player._execute(self.command('device.setVolume', volume=60), 1)
+        await self.engine.events.put(PlaybackEvent('eof', speech, 1))
+        self.assertEqual(await request, {'completed': True})
+        self.assertEqual(self.engine.sample['volume'], 60)
+        self.assertEqual(self.player.volume.value, 60)
+
+    async def test_failed_announcement_restores_music_volume(self):
+        self.engine.sample['volume'] = 33
+        request, speech = await self.start_announcement(volume=60)
+        await self.engine.events.put(PlaybackEvent('error', speech, 1))
+        with self.assertRaisesRegex(PlaybackError, 'announcement playback failed'):
+            await request
+        self.assertEqual(self.engine.sample['volume'], 33)
+
+    async def test_invalid_announcement_volume_does_not_prepare_or_play(self):
+        for value in (True, '60', -1, 101, float('nan'), float('inf')):
+            with self.subTest(value=value), self.assertRaisesRegex(PlaybackError, 'volume outside'):
+                await self.player.announce_file('/missing', 'notice.wav', value)
+        self.assertIsNone(self.player.announcement)
 
     async def test_announcement_restores_exact_music_cursor_and_never_advances_queue(self):
         self.engine.sample.update(paused=False, position_ms=3456)
