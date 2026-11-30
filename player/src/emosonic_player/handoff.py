@@ -267,6 +267,9 @@ class Handoff:
                     or context['controlVersion'] < t.proof['appliedControlVersion']):
                 return
             player = self.player
+            if t.standby_id and t.standby_id != context['playbackContextId']:
+                # The commit retires our standby even when its closed event arrives later.
+                player._closed_contexts.add(t.standby_id)
             player.context = copy.deepcopy(context)
             player.applied = t.proof['appliedControlVersion']
             player.executed = dict(copy.deepcopy(context), queueSongIds=p['queueSongIds'], currentIndex=p['currentIndex'],
