@@ -7089,6 +7089,23 @@ def _validate_r18_broadcast_control_generations(
         )
 
 
+def _get_active_broadcast_control_state(
+    current_user_name: str,
+    payload: Dict[str, object],
+) -> Dict[str, object]:
+    persisted = getPersistentBroadcastState(payload["broadcastId"], include_ledger=False)
+    if persisted is None:
+        raise LookupError("Broadcast not found")
+    if (
+        persisted["userName"] != current_user_name
+        or persisted["playbackContextId"] != payload["playbackContextId"]
+    ):
+        raise PermissionError("Broadcast control is not allowed")
+    if persisted["lifecycleState"] != "active":
+        raise BroadcastConflictError("Broadcast is not active")
+    return persisted
+
+
 def _handle_r18_broadcast_control(
     current_user_name: str,
     current_client: Dict[str, object],
@@ -7097,17 +7114,7 @@ def _handle_r18_broadcast_control(
     source_action: str,
     broadcast_action: str,
 ) -> Dict[str, object]:
-    persisted = getPersistentBroadcastState(payload["broadcastId"])
-    if persisted is None:
-        raise LookupError("Broadcast not found")
-    snapshot = persisted["snapshot"]
-    if (
-        persisted["userName"] != current_user_name
-        or snapshot["playbackContextId"] != payload["playbackContextId"]
-    ):
-        raise PermissionError("Broadcast control is not allowed")
-    if snapshot["lifecycleState"] != "active":
-        raise BroadcastConflictError("Broadcast is not active")
+    snapshot = _get_active_broadcast_control_state(current_user_name, payload)["snapshot"]
     playback_context = _require_strict_broadcast_control(
         current_user_name,
         current_client,
@@ -7184,25 +7191,6 @@ def _handle_r18_broadcast_control(
                 raise PlaybackAuthorityOfflineError(
                     "Playback context authority send buffer is unavailable"
                 )
-            source_device_state = getDevicePlaybackState(
-                snapshot["playbackContextId"],
-                authority["clientId"],
-            )
-            server_time_ms = _server_time_ms()
-            effective_at_server_ms = server_time_ms + 250
-            position_ms, playback_rate = _project_r18_control_position(
-                snapshot,
-                playback_context,
-                source_device_state,
-                effective_at_server_ms,
-                server_time_ms,
-            )
-            requested_index = None
-            if source_action == "player.seek":
-                position_ms = payload["positionMs"]
-            elif source_action == "queue.playItem":
-                requested_index = payload["queueIndex"]
-                position_ms = 0
             execution_timeout_ms = _get_control_execution_timeout_ms()
 
             def projection_hook(_record, result, _previous):
@@ -7218,7 +7206,31 @@ def _handle_r18_broadcast_control(
                 )
 
             try:
-                with broadcastMutationLock(persisted["broadcastId"]):
+                with broadcastMutationLock(payload["broadcastId"]):
+                    # A source progress update can advance the Broadcast revision
+                    # without changing the controller's baseControlVersion.
+                    persisted = _get_active_broadcast_control_state(current_user_name, payload)
+                    snapshot = persisted["snapshot"]
+                    current_context = getPlaybackContextStateForUser(
+                        snapshot["playbackContextId"], current_user_name,
+                    )
+                    if current_context is None:
+                        raise LookupError("Playback context not found")
+                    source_device_state = getDevicePlaybackState(
+                        snapshot["playbackContextId"], authority["clientId"],
+                    )
+                    server_time_ms = _server_time_ms()
+                    effective_at_server_ms = server_time_ms + 250
+                    position_ms, playback_rate = _project_r18_control_position(
+                        snapshot, current_context, source_device_state,
+                        effective_at_server_ms, server_time_ms,
+                    )
+                    requested_index = None
+                    if source_action == "player.seek":
+                        position_ms = payload["positionMs"]
+                    elif source_action == "queue.playItem":
+                        requested_index = payload["queueIndex"]
+                        position_ms = 0
                     updated_context = mutateStrictPlaybackContextControl(
                         snapshot["playbackContextId"],
                         current_user_name,
