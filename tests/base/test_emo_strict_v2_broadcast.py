@@ -5734,22 +5734,25 @@ class StrictV2BroadcastTestCase(EmoWebSocketTestCase):
             if message["action"].startswith("broadcast.")
         ]
 
-    def _commit_while_source_request_waits(self, delayed_request, competing_request):
+    def _commit_while_source_request_waits(
+        self, delayed_request, competing_request,
+        discovery="findNonterminalBroadcastForContext",
+    ):
         # Both requests run through the Socket.IO handlers. Hold only the first
         # result of discovery, before it enters the mutation critical section.
-        read_broadcast = emo_ws.findNonterminalBroadcastForContext
+        read_broadcast = getattr(emo_ws, discovery)
         discovered = threading.Event()
         release = threading.Event()
 
-        def hold_first_discovery(*args):
-            result = read_broadcast(*args)
+        def hold_first_discovery(*args, **kwargs):
+            result = read_broadcast(*args, **kwargs)
             if not discovered.is_set():
                 discovered.set()
                 self.assertTrue(release.wait(timeout=5))
             return result
 
         with mock.patch.object(
-            emo_ws, "findNonterminalBroadcastForContext", hold_first_discovery
+            emo_ws, discovery, hold_first_discovery
         ), ThreadPoolExecutor(max_workers=1) as pool:
             pending = pool.submit(delayed_request)
             try:
@@ -5758,6 +5761,94 @@ class StrictV2BroadcastTestCase(EmoWebSocketTestCase):
             finally:
                 release.set()
             pending.result(timeout=5)
+
+    def _broadcast_command(self, client, broadcast_id, action, **fields):
+        client.emit(
+            "message",
+            {
+                "type": "command",
+                "action": action,
+                "requestId": "race-" + action,
+                "payload": {
+                    "broadcastId": broadcast_id,
+                    "playbackContextId": "context-broadcast-source",
+                    **fields,
+                },
+            },
+            namespace="/emo",
+        )
+
+    def test_pause_after_concurrent_progress_commits_next_revision_and_new_position(self):
+        authority, participant, controller, broadcast_id = self._start_source_race()
+        now_ms = int(time.time() * 1000)
+        with mock.patch.object(emo_ws, "_server_time_ms", return_value=now_ms):
+            self._commit_while_source_request_waits(
+                lambda: self._broadcast_command(
+                    controller, broadcast_id, "broadcast.pause", baseControlVersion=1,
+                ),
+                lambda: self.update_source_playback(authority, 2, now_ms, positionMs=5000),
+                discovery="getPersistentBroadcastState",
+            )
+        messages = self.get_messages(controller)
+        self.assertFalse([m["payload"] for m in messages if m["action"] == "system.error"])
+        self.get_ack(messages, "race-broadcast.pause")
+        events = self._broadcast_events(participant)
+        self.assertEqual([m["action"] for m in events], ["broadcast.progress", "broadcast.pause"])
+        progress, pause = (m["payload"] for m in events)
+        self.assertEqual((progress["sourceControlVersion"], pause["sourceControlVersion"]), (1, 2))
+        self.assertEqual(pause["broadcastRevision"], progress["broadcastRevision"] + 1)
+        self.assertEqual(pause["positionMs"], 5250)
+        source = self._push(self.get_messages(authority), "player.pause")["payload"]
+        self.assertEqual(source["positionMs"], pause["positionMs"])
+        self.assertEqual(db.EmoPlaybackControlTransaction.select().count(), 1)
+
+    def test_concurrent_stop_cannot_be_revived_by_pause(self):
+        authority, participant, controller, broadcast_id = self._start_source_race()
+        self._commit_while_source_request_waits(
+            lambda: self._broadcast_command(
+                controller, broadcast_id, "broadcast.pause", baseControlVersion=1,
+            ),
+            lambda: self._broadcast_command(authority, broadcast_id, "broadcast.stop"),
+            discovery="getPersistentBroadcastState",
+        )
+        error = self.get_error(self.get_messages(controller), "race-broadcast.pause")
+        self.assertEqual(error["payload"]["code"], "conflict")
+        self.assertEqual([m["action"] for m in self._broadcast_events(participant)], ["broadcast.stop"])
+        self.assertEqual(emo_ws.getPersistentBroadcastState(broadcast_id)["lifecycleState"], "stopped")
+        self.assertFalse(db.EmoPlaybackControlTransaction.select().exists())
+
+    def test_pause_after_source_advances_rejects_old_control_version(self):
+        authority, participant, controller, broadcast_id = self._start_source_race()
+        self._commit_while_source_request_waits(
+            lambda: self._broadcast_command(
+                controller, broadcast_id, "broadcast.pause", baseControlVersion=1,
+            ),
+            lambda: self.sync_source_queue(
+                authority, ["source-song-1", "source-song-2"], current_index=1,
+            ),
+            discovery="getPersistentBroadcastState",
+        )
+        error = self.get_error(self.get_messages(controller), "race-broadcast.pause")["payload"]
+        self.assertEqual((error["code"], error["currentControlVersion"]), ("stale_version", 2))
+        self.assertEqual([m["action"] for m in self._broadcast_events(participant)], ["broadcast.queue.sync"])
+        self.assertFalse(db.EmoPlaybackControlTransaction.select().exists())
+
+    def test_play_item_after_queue_replacement_rejects_old_queue_revision(self):
+        authority, participant, controller, broadcast_id = self._start_source_race()
+        self._commit_while_source_request_waits(
+            lambda: self._broadcast_command(
+                controller, broadcast_id, "broadcast.playItem",
+                baseControlVersion=1, baseQueueRevision=1, queueIndex=1,
+            ),
+            lambda: self.sync_source_queue(
+                authority, ["source-song-1", "replacement"], current_index=0,
+            ),
+            discovery="getPersistentBroadcastState",
+        )
+        error = self.get_error(self.get_messages(controller), "race-broadcast.playItem")["payload"]
+        self.assertEqual((error["code"], error["currentQueueRevision"]), ("stale_version", 2))
+        self.assertEqual([m["action"] for m in self._broadcast_events(participant)], ["broadcast.queue.sync"])
+        self.assertFalse(db.EmoPlaybackControlTransaction.select().exists())
 
     def test_queue_projection_after_concurrent_source_pause_uses_current_revision(self):
         authority, participant, _, broadcast_id = self._start_source_race()
