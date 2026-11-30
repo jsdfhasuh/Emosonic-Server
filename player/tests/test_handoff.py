@@ -51,7 +51,7 @@ class HandoffTests(unittest.IsolatedAsyncioTestCase):
         self.player = SimpleNamespace(
             wire=self.wire, engine=self.engine, media=SimpleNamespace(stream_url=lambda track: track),
             lock=asyncio.Lock(), run_id=None, context=self.idle, executed=self.idle, sequence=2, applied=1,
-            announcement=None, _announcement_request=None, error=None, reconcile=AsyncMock(),
+            announcement=None, _announcement_request=None, error=None, reconcile=AsyncMock(), _closed_contexts=set(),
             follow=SimpleNamespace(active=False), broadcast=SimpleNamespace(occupied=False),
             _is_ours=lambda c: (c.get('authorityClientId'), c.get('authorityDeviceSessionId')) ==
                                ('speaker', 'speaker-session'), _safe_stop=self.engine.stop)
@@ -95,6 +95,7 @@ class HandoffTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((payload['queueIndex'], payload['trackId'], payload['playbackRate']), (1, 'two', 1.25))
         self.assertEqual(self.player.run_id, self.engine.run)
         self.assertEqual(self.player.context, self.adopted)
+        self.assertEqual(self.player._closed_contexts, {'standby'})
         self.assertFalse(self.h.busy)
         await self.dispatch('player.play', commit)
         await self.dispatch('playback.prepare', self.prepare)

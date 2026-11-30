@@ -84,6 +84,24 @@ class LiveBroadcastTests(unittest.IsolatedAsyncioTestCase):
             # Authenticated URLs must never appear in test output.
             return parse_qs(urlsplit(path).query)['id'][0]
 
+        # A controller can close the speaker's task and select it for a new
+        # group without the speaker disconnecting and registering again.
+        old_id = mirror.context['playbackContextId']
+        await source.wire.request('playback.context.close', {
+            'playbackContextId': old_id, 'expectedEpoch': mirror.context['epoch'],
+            'baseVersion': mirror.context['version']})
+        async with asyncio.timeout(8):
+            while True:
+                bindings = await source.cli('contexts', {
+                    'client_id': mirror.wire.client_id, 'session_id': mirror.wire.device_session_id})
+                if (len(bindings) == 1 and bindings[0]['playbackContextId'] != old_id
+                        and mirror.context and mirror.context['playbackContextId'] == bindings[0]['playbackContextId']):
+                    break
+                await asyncio.sleep(.05)
+        self.assertEqual(mirror.context['queueSongIds'], [])
+        self.assertEqual(mirror.context['state'], 'idle')
+        self.assertIsNone(mirror.run_id)
+
         await mirror.cli('play', {'song': original})
         await applied(mirror, 'playing')
         await mirror.cli('pause', {})
