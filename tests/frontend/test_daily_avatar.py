@@ -64,15 +64,59 @@ class DailyAvatarTests(FrontendTestBase):
         self.assertEqual(rotate_daily_avatar(self.config, self.morning + timedelta(days=2)), "idle")
         self.assertEqual(self.draw.call_count, 2)
 
-    def test_uncertain_request_is_not_repeated_but_budget_admission_can_retry(self):
+    def test_network_failure_retries_after_30_minutes_and_archives_same_day(self):
+        previous = avatar_png(self.png("red"))
+        publish_avatar(self.current, data=previous)
+        self.draw.side_effect = [AvatarGenerationError("network"), self.png("blue")]
+        self.assertEqual(rotate_daily_avatar(self.config, self.morning), "retry_scheduled")
+        self.assertEqual(self.current.read_bytes(), previous)
+        almost = self.morning + timedelta(minutes=29, seconds=59)
+        self.assertEqual(rotate_daily_avatar(self.config, almost), "idle")
+        self.draw.assert_called_once()
+        self.assertEqual(rotate_daily_avatar(self.config, almost + timedelta(seconds=1)), "applied")
+        self.assertEqual(self.current.read_bytes(), avatar_png(self.png("blue")))
+        history = self.current.parent / "history" / self.current.stem
+        self.assertEqual([p.read_bytes() for p in history.glob("*.png")], [previous])
+        self.assertEqual(rotate_daily_avatar(self.config, self.morning + timedelta(hours=12)), "idle")
+        self.assertEqual(self.draw.call_count, 2)
+
+    def test_retry_limit_with_budget_admission_on_both_attempts(self):
         publish_avatar(self.current, data=avatar_png(self.png("red")))
         previous = self.current.read_bytes()
-        self.draw.side_effect = [AvatarGenerationError("budget"), AvatarGenerationError("network")]
-        for _ in range(2):
-            with self.assertRaises(AvatarGenerationError):
-                rotate_daily_avatar(self.config, self.morning)
-        self.assertEqual(rotate_daily_avatar(self.config, self.morning), "idle")
+        self.draw.side_effect = [
+            AvatarGenerationError(reason) for reason in ("budget", "network", "budget", "network")
+        ] + [self.png("green")]
+        retry_time = self.morning + timedelta(minutes=30)
+        with self.assertRaisesRegex(AvatarGenerationError, "budget"):
+            rotate_daily_avatar(self.config, self.morning)
+        self.assertEqual(rotate_daily_avatar(self.config, self.morning), "retry_scheduled")
+        with self.assertRaisesRegex(AvatarGenerationError, "budget"):
+            rotate_daily_avatar(self.config, retry_time)
+        with self.assertRaisesRegex(AvatarGenerationError, "network"):
+            rotate_daily_avatar(self.config, retry_time + timedelta(minutes=5))
+        self.assertEqual(rotate_daily_avatar(self.config, self.morning + timedelta(hours=12)), "idle")
         self.assertEqual(self.current.read_bytes(), previous)
+        self.assertEqual(self.draw.call_count, 4)
+        self.assertEqual(rotate_daily_avatar(self.config, self.morning + timedelta(days=1)), "applied")
+
+    def test_non_network_and_legacy_attempts_do_not_schedule_retry(self):
+        self.draw.side_effect = AvatarGenerationError("upstream")
+        with self.assertRaisesRegex(AvatarGenerationError, "upstream"):
+            rotate_daily_avatar(self.config, self.morning)
+        attempt = self.current.parent / "daily" / self.current.stem / "2026-11-26.attempt"
+        self.assertEqual(attempt.read_bytes(), b"")
+        self.assertEqual(rotate_daily_avatar(self.config, self.morning + timedelta(hours=1)), "idle")
+        self.draw.assert_called_once()
+
+    def test_waiting_retry_does_not_carry_over_after_midnight(self):
+        self.draw.side_effect = [
+            AvatarGenerationError("network"), self.png("blue"),
+        ]
+        late = self.morning + timedelta(hours=15, minutes=45)
+        with self.assertRaisesRegex(AvatarGenerationError, "network"):
+            rotate_daily_avatar(self.config, late)
+        self.assertEqual(rotate_daily_avatar(self.config, late + timedelta(minutes=35)), "idle")
+        self.assertEqual(rotate_daily_avatar(self.config, self.morning + timedelta(days=1)), "applied")
         self.assertEqual(self.draw.call_count, 2)
 
     def test_staged_image_survives_archive_failure_and_restart(self):
@@ -86,24 +130,27 @@ class DailyAvatarTests(FrontendTestBase):
         self.assertEqual(self.current.read_bytes(), avatar_png(self.png("blue")))
         self.draw.assert_called_once()
 
-    def test_second_worker_cannot_issue_a_second_request(self):
+    def test_second_worker_cannot_issue_an_additional_retry(self):
         entered, resume = Event(), Event()
         def draw(*_):
             entered.set()
             self.assertTrue(resume.wait(5))
             return self.png("blue")
+        self.draw.side_effect = AvatarGenerationError("network")
+        self.assertEqual(rotate_daily_avatar(self.config, self.morning), "retry_scheduled")
         self.draw.side_effect = draw
+        retry_time = self.morning + timedelta(minutes=30)
         def worker():
             try:
-                return rotate_daily_avatar(self.config, self.morning)
+                return rotate_daily_avatar(self.config, retry_time)
             finally:
                 close_connection()
         with ThreadPoolExecutor(1) as executor:
             future = executor.submit(worker)
             try:
                 self.assertTrue(entered.wait(5))
-                self.assertEqual(rotate_daily_avatar(self.config, self.morning), "idle")
+                self.assertEqual(rotate_daily_avatar(self.config, retry_time), "idle")
             finally:
                 resume.set()
             self.assertEqual(future.result(), "applied")
-        self.draw.assert_called_once()
+        self.assertEqual(self.draw.call_count, 2)
