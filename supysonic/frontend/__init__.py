@@ -42,9 +42,7 @@ from ..daemon.exceptions import DaemonUnavailableError
 from ..db import (
     Artist,
     Album,
-    EmoLocalQueue,
-    EmoPlaybackState,
-    EmoSessionQueue,
+    EmoPlaybackContext,
     MusicRequest,
     Playlist,
     Track,
@@ -64,7 +62,7 @@ from ..emo.strict_v2_readiness import (
     get_effective_profile_readiness,
     is_local_test_evidence_allowed,
 )
-from ..emo.ws_store import listUserPlaybackContexts
+from ..emo.ws_store import getPlaybackContextWithDeviceStates, listUserPlaybackContexts
 from ..home_smart_cards import build_home_smart_cards
 from ..managers.user import UserManager
 from ..api.media import __new_get_cover_path
@@ -215,13 +213,6 @@ def login_only(f):
     return decorated_func
 
 
-def _emo_web_protocol() -> str:
-    value = str(
-        current_app.config["WEBAPP"].get("emo_web_realtime_protocol", "legacy")
-    ).strip().lower()
-    return value if value in {"legacy", "strict_v2"} else "legacy"
-
-
 def _emo_browser_bootstrap() -> Dict[str, object]:
     browser_session_id = session.get("emo_browser_session_id")
     if not browser_session_id:
@@ -231,13 +222,18 @@ def _emo_browser_bootstrap() -> Dict[str, object]:
     if not csrf_token:
         csrf_token = secrets.token_urlsafe(32)
         session["emo_browser_csrf_token"] = csrf_token
+    config = current_app.config["WEBAPP"]
+    core_ready = get_effective_profile_readiness(
+        config,
+        allow_local_test_evidence=is_local_test_evidence_allowed(config, current_app.testing),
+    )["core"]
     return {
+        "coreReady": core_ready,
         "userName": request.user.name,
         "authPasswordUrl": url_for("frontend.emo_browser_auth_password"),
         "contextBindingsUrl": url_for("frontend.emo_web_context_bindings"),
         "followLeaseUrl": url_for("frontend.emo_web_follow_lease"),
         "csrfToken": csrf_token,
-        "protocol": _emo_web_protocol(),
         "strictV2Profiles": {
             "follow": bool(
                 current_app.config["WEBAPP"].get(
@@ -482,219 +478,109 @@ def getConnectedDevices(user_name=None):
 
 def getDeviceMonitorRows(user_name=None):
     devices = getConnectedDevices(user_name=user_name)
-    session_ids = sorted({d.get("sessionId") for d in devices if d.get("sessionId")})
-    device_keys = {
-        (d.get("sessionId"), d.get("clientId"))
-        for d in devices
-        if d.get("sessionId") and d.get("clientId")
-    }
-
-    playback_by_device = {}
-    queue_by_session = {}
-    local_queue_by_device = {}
-    song_meta = {}
-
-    if session_ids or device_keys:
-        all_song_ids = set()
-
-        playback_query = EmoPlaybackState.select()
-        if session_ids:
-            playback_query = playback_query.where(EmoPlaybackState.session_id.in_(session_ids))
-
-        for record in playback_query:
-            playback_key = (record.session_id, record.owner_client_id)
-            if playback_key not in device_keys:
-                continue
-            if record.track_id:
-                all_song_ids.add(str(record.track_id))
-            playback_by_device[playback_key] = {
-                "playbackSourceClientId": record.owner_client_id,
-                "state": record.state,
-                "trackId": record.track_id,
-                "positionMs": record.position_ms,
-                "volume": record.volume,
-                "playbackUpdatedAt": record.updated_at.timestamp(),
-            }
-
-        for record in EmoSessionQueue.select().where(
-            EmoSessionQueue.session_id.in_(session_ids)
-        ):
-            queue_song_ids = json.loads(record.queue_json)
-            all_song_ids.update(str(song_id) for song_id in queue_song_ids)
-            queue_by_session[record.session_id] = {
-                "sourceClientId": record.owner_client_id,
-                "queueSongIds": queue_song_ids,
-                "queueCount": len(queue_song_ids),
-                "currentIndex": record.current_index,
-                "queuePositionMs": record.position_ms,
-                "currentQueueSongId": (
-                    queue_song_ids[record.current_index]
-                    if queue_song_ids and 0 <= record.current_index < len(queue_song_ids)
-                    else None
-                ),
-                "updatedAt": record.updated_at.timestamp(),
-            }
-
-        local_queue_query = EmoLocalQueue.select()
-        if session_ids:
-            local_queue_query = local_queue_query.where(EmoLocalQueue.session_id.in_(session_ids))
-
-        for record in local_queue_query:
-            local_queue_key = (record.session_id, record.owner_client_id)
-            if local_queue_key not in device_keys:
-                continue
-            queue_song_ids = json.loads(record.queue_json)
-            all_song_ids.update(str(song_id) for song_id in queue_song_ids)
-            local_queue_by_device[local_queue_key] = {
-                "localQueueSourceClientId": record.owner_client_id,
-                "localQueueSongIds": queue_song_ids,
-                "localQueueCount": len(queue_song_ids),
-                "localCurrentIndex": record.current_index,
-                "localQueuePositionMs": record.position_ms,
-                "localCurrentQueueSongId": (
-                    queue_song_ids[record.current_index]
-                    if queue_song_ids and 0 <= record.current_index < len(queue_song_ids)
-                    else None
-                ),
-                "localQueueUpdatedAt": record.updated_at.timestamp(),
-            }
-
-        if all_song_ids:
-            for track in Track.select(Track, Artist).join(Artist).where(Track.id.in_(all_song_ids)):
-                song_meta[str(track.id)] = {
-                    "title": track.title,
-                    "artist": track.artist.get_artist_name(),
-                    "durationMs": (track.duration or 0) * 1000,
-                }
-
-    rows = []
+    rows = {}
     for device in devices:
-        session_id = device.get("sessionId")
-        client_id = device.get("clientId")
-        playback = playback_by_device.get((session_id, client_id), {})
-        queue = queue_by_session.get(session_id, {})
-        local_queue = local_queue_by_device.get((session_id, client_id), {})
-        row = dict(device)
-        row.update(
-            {
-                "playbackSourceClientId": playback.get("playbackSourceClientId"),
-                "state": playback.get("state"),
-                "trackId": playback.get("trackId"),
-                "positionMs": playback.get("positionMs"),
-                "volume": playback.get("volume"),
-                "playbackUpdatedAt": playback.get("playbackUpdatedAt"),
-                "queueSourceClientId": queue.get("sourceClientId"),
-                "queueSongIds": queue.get("queueSongIds") or [],
-                "queueCount": queue.get("queueCount"),
-                "currentIndex": queue.get("currentIndex"),
-                "queuePositionMs": queue.get("queuePositionMs"),
-                "currentQueueSongId": queue.get("currentQueueSongId"),
-                "queueUpdatedAt": queue.get("updatedAt"),
-                "localQueueSourceClientId": local_queue.get("localQueueSourceClientId"),
-                "localQueueSongIds": local_queue.get("localQueueSongIds") or [],
-                "localQueueCount": local_queue.get("localQueueCount"),
-                "localCurrentIndex": local_queue.get("localCurrentIndex"),
-                "localQueuePositionMs": local_queue.get("localQueuePositionMs"),
-                "localCurrentQueueSongId": local_queue.get("localCurrentQueueSongId"),
-                "localQueueUpdatedAt": local_queue.get("localQueueUpdatedAt"),
-            }
-        )
-        if row.get("trackId"):
-            row["trackLabel"] = song_meta.get(str(row["trackId"]), {}).get("title")
-            artist_name = song_meta.get(str(row["trackId"]), {}).get("artist")
-            row["durationMs"] = song_meta.get(str(row["trackId"]), {}).get("durationMs")
-            if row.get("trackLabel") and artist_name:
-                row["trackLabel"] = f"{row['trackLabel']} - {artist_name}"
-            row["trackCoverUrl"] = url_for("frontend.device_cover", eid=row["trackId"])
-        queue_labels = []
-        queue_entries = []
-        for song_id in row.get("queueSongIds") or []:
-            meta = song_meta.get(str(song_id))
-            if meta is None:
-                label = str(song_id)
-            elif meta.get("artist"):
-                label = f"{meta['title']} - {meta['artist']}"
-            else:
-                label = meta["title"]
-            queue_labels.append(label)
-            queue_entries.append(
-                {
-                    "songId": str(song_id),
-                    "label": label,
-                    "isCurrent": str(song_id) == str(row.get("currentQueueSongId")),
-                }
+        pair = (device["userName"], device["clientId"], device["deviceSessionId"])
+        volume = state.get_device_volume_state(*pair)
+        rows[pair] = {
+            key: device.get(key) for key in (
+                "userName", "clientId", "deviceSessionId", "alias", "deviceName",
+                "roles", "connectedAt", "lastSeenAt",
             )
-        row["queueSongLabels"] = queue_labels
-        row["queueEntries"] = queue_entries
-        if row.get("currentQueueSongId"):
-            current_meta = song_meta.get(str(row["currentQueueSongId"]))
-            if current_meta is not None:
-                row["currentQueueSongLabel"] = (
-                    f"{current_meta['title']} - {current_meta['artist']}"
-                    if current_meta.get("artist")
-                    else current_meta["title"]
-                )
-            row["currentQueueSongCoverUrl"] = url_for(
-                "frontend.device_cover", eid=row["currentQueueSongId"]
-            )
-        local_queue_labels = []
-        local_queue_entries = []
-        for song_id in row.get("localQueueSongIds") or []:
-            meta = song_meta.get(str(song_id))
-            if meta is None:
-                label = str(song_id)
-            elif meta.get("artist"):
-                label = f"{meta['title']} - {meta['artist']}"
-            else:
-                label = meta["title"]
-            local_queue_labels.append(label)
-            local_queue_entries.append(
-                {
-                    "songId": str(song_id),
-                    "label": label,
-                    "isCurrent": str(song_id) == str(row.get("localCurrentQueueSongId")),
-                }
-            )
-        row["localQueueSongLabels"] = local_queue_labels
-        row["localQueueEntries"] = local_queue_entries
-        if row.get("localCurrentQueueSongId"):
-            current_meta = song_meta.get(str(row["localCurrentQueueSongId"]))
-            if current_meta is not None:
-                row["localCurrentQueueSongLabel"] = (
-                    f"{current_meta['title']} - {current_meta['artist']}"
-                    if current_meta.get("artist")
-                    else current_meta["title"]
-                )
-            row["localCurrentQueueSongCoverUrl"] = url_for(
-                "frontend.device_cover", eid=row["localCurrentQueueSongId"]
-            )
-        update_times = [
-            row.get("playbackUpdatedAt"),
-            row.get("queueUpdatedAt"),
-            row.get("localQueueUpdatedAt"),
-        ]
-        row["lastUpdatedAt"] = max((value for value in update_times if value), default=None)
-        rows.append(row)
+        }
+        rows[pair].update({
+            "contexts": [], "state": None, "trackId": None, "positionMs": None,
+            "volume": volume["volume"] if volume else None,
+            "playbackUpdatedAt": None, "lastUpdatedAt": None,
+        })
+    if not rows:
+        return []
 
-    rows.sort(
-        key=lambda item: (
-            item.get("userName", ""),
-            item.get("sessionId", ""),
-            item.get("deviceName", ""),
-        )
+    context_ids = list(
+        EmoPlaybackContext.select(EmoPlaybackContext.playback_context_id)
+        .where(
+            (EmoPlaybackContext.lifecycle == "active")
+            & EmoPlaybackContext.user_name.in_({key[0] for key in rows})
+        ).tuples()
     )
-    return rows
+    track_ids = set()
+    for (context_id,) in context_ids:
+        snapshot = getPlaybackContextWithDeviceStates(context_id)
+        if not snapshot:
+            continue
+        context = snapshot["playbackContext"]
+        if context["lifecycle"] != "active":
+            continue
+        owner = (context["userName"], context["authorityClientId"], context["authorityDeviceSessionId"])
+        participants = {owner}
+        for feedback in snapshot["deviceStates"]:
+            device_key = (feedback["userName"], feedback["sourceClientId"], feedback["deviceSessionId"])
+            row = rows.get(device_key)
+            if row is None:
+                continue
+            participants.add(device_key)
+            # A device can have reported to more than one active Context.
+            sampled_at = feedback["positionSampledAtServerMs"] / 1000
+            if row["playbackUpdatedAt"] is None or sampled_at > row["playbackUpdatedAt"]:
+                row.update({
+                    "state": feedback["state"],
+                    "trackId": feedback["trackId"],
+                    "positionMs": feedback["positionMs"],
+                    "playbackUpdatedAt": sampled_at,
+                })
+                if feedback["trackId"]:
+                    track_ids.add(feedback["trackId"])
+        for key in participants.intersection(rows):
+            rows[key]["contexts"].append(context)
+            track_ids.update(context["queueSongIds"])
+
+    track_keys = {raw: uuid.UUID(raw) for raw in _valid_track_ids(track_ids)}
+    library_ids = list(set(track_keys.values()))
+    tracks = {}
+    for start in range(0, len(library_ids), 500):
+        query = Track.select(Track, Artist).join(Artist).where(Track.id.in_(library_ids[start:start + 500]))
+        for track in query:
+            artist = track.artist.get_artist_name()
+            tracks[track.id] = {
+                "label": f"{track.title} - {artist}" if artist else track.title,
+                "durationMs": (track.duration or 0) * 1000,
+            }
+
+    for row in rows.values():
+        track_id = row["trackId"]
+        if track_id:
+            track = tracks.get(track_keys.get(track_id), {})
+            row["trackLabel"] = track.get("label", track_id)
+            row["durationMs"] = track.get("durationMs")
+            row["trackCoverUrl"] = url_for("frontend.device_cover", eid=track_id) if track else None
+        contexts = []
+        for context in sorted(row["contexts"], key=lambda item: item["playbackContextId"]):
+            entries = [
+                {
+                    "label": tracks.get(track_keys.get(song_id), {}).get("label", song_id),
+                    "isCurrent": index == context["currentIndex"],
+                }
+                for index, song_id in enumerate(context["queueSongIds"])
+            ]
+            contexts.append({
+                "playbackContextId": context["playbackContextId"], "queueEntries": entries,
+                "authorityClientId": context["authorityClientId"], "updatedAt": context["updatedAt"],
+            })
+        row["contexts"] = contexts
+        row["queueCount"] = sum(len(item["queueEntries"]) for item in contexts) if contexts else None
+        row["lastUpdatedAt"] = max(
+            (value for value in [row["playbackUpdatedAt"], *(c["updatedAt"] for c in contexts)] if value),
+            default=None,
+        )
+    return list(rows.values())
 
 
 def getDeviceMonitorSummary(rows):
-    session_ids = {row.get("sessionId") for row in rows if row.get("sessionId")}
-    playing_devices = sum(1 for row in rows if row.get("state") == "playing")
-    recently_updated = sum(1 for row in rows if row.get("lastUpdatedAt"))
     return {
         "onlineDevices": len(rows),
-        "activeSessions": len(session_ids),
-        "playingDevices": playing_devices,
-        "recentlyUpdated": recently_updated,
+        "activeContexts": len({c["playbackContextId"] for row in rows for c in row["contexts"]}),
+        "playingDevices": sum(row["state"] == "playing" for row in rows),
+        "recentlyUpdated": sum(row["lastUpdatedAt"] is not None for row in rows),
     }
 
 
@@ -1601,24 +1487,8 @@ def admin_tasks_data():
 @frontend.route("/control")
 @login_only
 def control_index() -> str:
-    bootstrap = _emo_browser_bootstrap()
-    config = current_app.config["WEBAPP"]
-    core_ready = get_effective_profile_readiness(
-        config,
-        allow_local_test_evidence=is_local_test_evidence_allowed(config, current_app.testing),
-    )["core"]
-    strict_available = core_ready or bootstrap["protocol"] == "strict_v2"
-    protocol = request.args.get("protocol")
-    if protocol not in ("legacy", "strict_v2"):
-        protocol = "strict_v2" if core_ready else bootstrap["protocol"]
-    bootstrap["protocol"] = protocol if strict_available else "legacy"
-    template = (
-        "control_strict_v2.html"
-        if bootstrap["protocol"] == "strict_v2"
-        else "control.html"
-    )
     return render_template(
-        template, emo_web_bootstrap=bootstrap, strict_control_available=strict_available
+        "control_strict_v2.html", emo_web_bootstrap=_emo_browser_bootstrap()
     )
 
 
@@ -1669,13 +1539,9 @@ def _valid_track_ids(raw_ids):
 @frontend.route("/player")
 @login_only
 def player_index() -> str:
-    bootstrap = _emo_browser_bootstrap()
-    template = (
-        "player_strict_v2.html"
-        if bootstrap["protocol"] == "strict_v2"
-        else "player.html"
+    return render_template(
+        "player_strict_v2.html", emo_web_bootstrap=_emo_browser_bootstrap()
     )
-    return render_template(template, emo_web_bootstrap=bootstrap)
 
 
 @frontend.route("/player/search")

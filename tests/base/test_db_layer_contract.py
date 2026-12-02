@@ -58,9 +58,6 @@ class DbLayerContractTestCase(unittest.TestCase):
             "RecommendationAgentCache",
             "ClientPrefs",
             "MusicRequest",
-            "EmoSessionQueue",
-            "EmoLocalQueue",
-            "EmoPlaybackState",
             "EmoPlaybackContext",
             "EmoDevicePlaybackState",
             "EmoPlaybackControlTransaction",
@@ -237,9 +234,6 @@ class DbLayerContractTestCase(unittest.TestCase):
             "supysonic.db_layer.client_releases"
         )
 
-        self.assertIs(db_module.EmoSessionQueue, emo.EmoSessionQueue)
-        self.assertIs(db_module.EmoLocalQueue, emo.EmoLocalQueue)
-        self.assertIs(db_module.EmoPlaybackState, emo.EmoPlaybackState)
         self.assertIs(db_module.EmoPlaybackContext, emo.EmoPlaybackContext)
         self.assertIs(
             db_module.EmoDevicePlaybackState,

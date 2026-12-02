@@ -99,11 +99,6 @@ log_rotate = yes
 ; either setting in production. Default: off
 ;emo_strict_v2_allow_local_test_evidence = off
 
-; Select the browser implementation rendered by both /player and /control.
-; Allowed values: legacy, strict_v2. There is no automatic fallback.
-; Default: legacy
-;emo_web_realtime_protocol = legacy
-
 ; Lifetime of the same-origin, session-bound browser Socket.IO password.
 ; The credential is one-time use and is never written to browser storage.
 ; Default: 60 seconds

@@ -13,7 +13,7 @@
 <a class="nav-link active" aria-current="page" href="{{ url_for('frontend.device_index') }}"><span data-i18n-en="Devices" data-i18n-zh="设备">Devices</span></a>
 {% endblock %}
 {% block page_title %}<span data-i18n-en="Device monitor" data-i18n-zh="设备监控">Device monitor</span>{% endblock %}
-{% block page_subtitle %}<span data-i18n-en="Inspect per-device playback state, the shared room queue for its session, and that client's own local queue." data-i18n-zh="查看每台设备的播放状态、所属会话的共享队列，以及该客户端自己的本地队列。">Inspect per-device playback state, the shared room queue for its session, and that client's own local queue.</span>{% endblock %}
+{% block page_subtitle %}<span data-i18n-en="Inspect each device’s reported playback and its active playback contexts." data-i18n-zh="查看设备上报的播放状态和关联的播放上下文。">Inspect each device’s reported playback and its active playback contexts.</span>{% endblock %}
 {% block body %}
 <div class="row row-cols-1 row-cols-md-4 g-3 mb-3">
   <div class="col">
@@ -27,10 +27,10 @@
   </div>
   <div class="col">
     <div class="card text-center h-100 console-metric-card">
-      <div class="card-header"><span data-i18n-en="Active Sessions" data-i18n-zh="活跃会话">Active Sessions</span></div>
+      <div class="card-header"><span data-i18n-en="Active contexts" data-i18n-zh="活跃播放上下文">Active contexts</span></div>
       <div class="card-body">
-        <div class="console-metric-value" id="summary-sessions">{{ summary.activeSessions }}</div>
-        <div class="console-metric-caption" data-i18n-en="Unique session scopes currently represented online." data-i18n-zh="当前在线设备所覆盖的唯一会话范围。">Unique session scopes currently represented online.</div>
+        <div class="console-metric-value" id="summary-contexts">{{ summary.activeContexts }}</div>
+        <div class="console-metric-caption" data-i18n-en="Playback contexts associated with connected devices." data-i18n-zh="当前在线设备关联的播放上下文数量。">Playback contexts associated with connected devices.</div>
       </div>
     </div>
   </div>
@@ -69,7 +69,6 @@
           <button
             type="button"
             class="console-device-card {% if loop.first %}is-active{% endif %}"
-            data-client-id="{{ device.clientId }}"
           >
             <div class="console-device-card-top">
               <div>
@@ -82,7 +81,7 @@
               <span>{{ device.userName }}</span>
               <span>{{ device.roles|join(', ') }}</span>
             </div>
-            <div class="console-device-card-session">{{ device.sessionId }}</div>
+            <div class="console-device-card-session">{{ device.deviceSessionId }}</div>
           </button>
           {% else %}
           <div class="text-center text-body-secondary p-4" data-i18n-en="No devices connected." data-i18n-zh="暂无设备连接。">No devices connected.</div>
@@ -98,8 +97,7 @@
         <span data-i18n-en="Selected client details" data-i18n-zh="选中客户端详情">Selected client details</span>
         <div class="d-flex gap-2 flex-wrap">
           <span class="console-scope-badge scope-device" data-i18n-en="Device" data-i18n-zh="设备">Device</span>
-          <span class="console-scope-badge scope-session" data-i18n-en="Session" data-i18n-zh="会话">Session</span>
-          <span class="console-scope-badge scope-local" data-i18n-en="Local" data-i18n-zh="本地">Local</span>
+          <span class="console-scope-badge scope-session" data-i18n-en="Context" data-i18n-zh="播放上下文">Context</span>
         </div>
       </div>
       <div class="card-body" id="device-detail-panel">
@@ -113,7 +111,10 @@
   const initialDevices = {{ devices|tojson }};
   let devicesSummaryState = {{ summary|tojson }};
   let devicesState = initialDevices;
-  let selectedClientId = initialDevices.length ? initialDevices[0].clientId : null;
+  function deviceKey(device) {
+    return JSON.stringify([device.userName, device.clientId, device.deviceSessionId]);
+  }
+  let selectedDeviceKey = initialDevices.length ? deviceKey(initialDevices[0]) : null;
   let lastInteractionAt = 0;
 
   function formatTimestamp(timestamp) {
@@ -185,7 +186,7 @@
   function updateSummary(summary) {
     devicesSummaryState = summary || {};
     document.getElementById("summary-online").textContent = summary.onlineDevices || 0;
-    document.getElementById("summary-sessions").textContent = summary.activeSessions || 0;
+    document.getElementById("summary-contexts").textContent = summary.activeContexts || 0;
     document.getElementById("summary-playing").textContent = summary.playingDevices || 0;
     document.getElementById("summary-recent").textContent = summary.recentlyUpdated || 0;
     document.getElementById("last-refresh").textContent = new Date().toLocaleTimeString();
@@ -201,11 +202,11 @@
 
     list.innerHTML = devices.map((device) => {
       const status = device.state || "unknown";
-      const active = device.clientId === selectedClientId ? "is-active" : "";
+      const active = deviceKey(device) === selectedDeviceKey ? "is-active" : "";
       const roles = Array.isArray(device.roles) ? device.roles.join(", ") : "";
       const displayName = getDeviceDisplayName(device);
       return `
-        <button type="button" class="console-device-card ${active}" data-client-id="${escapeHtml(device.clientId || "")}">
+        <button type="button" class="console-device-card ${active}" data-device-key="${escapeHtml(deviceKey(device))}">
           <div class="console-device-card-top">
             <div>
               <div class="console-table-title">${escapeHtml(displayName)}</div>
@@ -217,7 +218,7 @@
             <span>${escapeHtml(device.userName || "")}</span>
             <span>${escapeHtml(roles)}</span>
           </div>
-          <div class="console-device-card-session">${escapeHtml(device.sessionId || "")}</div>
+          <div class="console-device-card-session">${escapeHtml(device.deviceSessionId || "")}</div>
         </button>
       `;
     }).join("");
@@ -261,13 +262,16 @@
       ? `<div class="console-track-preview">${device.trackCoverUrl ? `<img class="console-cover-thumb" src="${escapeHtml(device.trackCoverUrl)}" alt="${i18nText("cover art", "封面图")}">` : ""}<div class="console-queue-preview"><div><strong>${escapeHtml(device.trackLabel)}</strong></div><small class="console-muted">${escapeHtml(device.trackId || "")}</small></div></div>`
       : `<div class="text-body-secondary">${i18nText("No current track metadata.", "暂无当前曲目元数据。")}</div>`;
 
-    const currentQueueBlock = device.currentQueueSongLabel || device.currentQueueSongId
-      ? `<div class="console-track-preview mb-3">${device.currentQueueSongCoverUrl ? `<img class="console-cover-thumb" src="${escapeHtml(device.currentQueueSongCoverUrl)}" alt="${i18nText("current queue cover", "当前队列封面")}">` : ""}<div class="console-queue-preview"><div><strong>${escapeHtml(device.currentQueueSongLabel || device.currentQueueSongId)}</strong></div><small class="console-muted">${i18nText("Current queue item", "当前队列项目")}</small></div></div>`
-      : "";
-
-    const currentLocalQueueBlock = device.localCurrentQueueSongLabel || device.localCurrentQueueSongId
-      ? `<div class="console-track-preview mb-3">${device.localCurrentQueueSongCoverUrl ? `<img class="console-cover-thumb" src="${escapeHtml(device.localCurrentQueueSongCoverUrl)}" alt="${i18nText("current local queue cover", "当前本地队列封面")}">` : ""}<div class="console-queue-preview"><div><strong>${escapeHtml(device.localCurrentQueueSongLabel || device.localCurrentQueueSongId)}</strong></div><small class="console-muted">${i18nText("Current local queue item", "当前本地队列项目")}</small></div></div>`
-      : "";
+    const contexts = device.contexts.map((context) => `
+      <section class="mb-3">
+        <code>${escapeHtml(context.playbackContextId)}</code>
+        <ul class="console-info-list my-2">
+          <li><span>${i18nText("Authority device", "主控播放设备")}</span><code>${escapeHtml(context.authorityClientId)}</code></li>
+          <li><span>${i18nText("Queue size", "队列数量")}</span><strong>${context.queueEntries.length}</strong></li>
+          <li><span>${i18nText("Updated", "更新时间")}</span><strong>${formatTimestamp(context.updatedAt)}</strong></li>
+        </ul>
+        ${renderQueueEntries(context.queueEntries, i18nText("Queue is empty.", "队列为空。"))}
+      </section>`).join("");
 
     panel.innerHTML = `
       <div class="row g-3">
@@ -312,8 +316,7 @@
                   </div>
                 </div>
                 <ul class="console-info-list">
-                  <li><span>${i18nText("Session", "会话")}</span><code>${escapeHtml(device.sessionId || "")}</code></li>
-                  <li><span>${i18nText("Playback source", "播放来源")}</span><code>${escapeHtml(device.playbackSourceClientId || device.clientId || "")}</code></li>
+                  <li><span>${i18nText("Device session", "设备会话")}</span><code>${escapeHtml(device.deviceSessionId || "")}</code></li>
                   <li><span>${i18nText("Connected", "连接时间")}</span><strong>${formatTimestamp(device.connectedAt)}</strong></li>
                   <li><span>${i18nText("Last seen", "最后在线")}</span><strong>${formatTimestamp(device.lastSeenAt)}</strong></li>
                   <li><span>${i18nText("Playback update", "播放更新")}</span><strong>${formatTimestamp(device.playbackUpdatedAt)}</strong></li>
@@ -324,43 +327,12 @@
         </div>
         <div class="col-lg-6">
           <div class="card h-100">
-              <div class="card-header">${i18nText("Queue inspection", "队列检查")}</div>
-              <div class="card-body">
-                <div class="mb-4">
-                  <div class="console-panel-subhead">
-                    <strong>${i18nText("Shared room queue", "共享房间队列")}</strong>
-                    <span class="console-scope-badge scope-session">${i18nText("Session", "会话")}</span>
-                  </div>
-                  <p class="console-section-lead">${i18nText("Shared across devices that sit in the same room session.", "同一房间会话中的设备共享该队列。")}</p>
-                  <ul class="console-info-list mb-3">
-                    <li><span>${i18nText("Queue size", "队列数量")}</span><strong>${device.queueCount ?? "-"}</strong></li>
-                    <li><span>${i18nText("Current index", "当前索引")}</span><strong>${device.currentIndex ?? "-"}</strong></li>
-                    <li><span>${i18nText("Queue position", "队列位置")}</span><strong>${formatPosition(device.queuePositionMs)}</strong></li>
-                    <li><span>${i18nText("Queue source", "队列来源")}</span><code>${escapeHtml(device.queueSourceClientId || "")}</code></li>
-                    <li><span>${i18nText("Queue update", "队列更新")}</span><strong>${formatTimestamp(device.queueUpdatedAt)}</strong></li>
-                  </ul>
-                  ${currentQueueBlock}
-                  ${renderQueueEntries(device.queueEntries, i18nText("No shared room queue available for this session.", "该会话暂无共享房间队列。"))}
-                </div>
-                <div>
-                  <div class="console-panel-subhead">
-                    <strong>${i18nText("Device local queue", "设备本地队列")}</strong>
-                    <span class="console-scope-badge scope-local">${i18nText("Local", "本地")}</span>
-                  </div>
-                  <p class="console-section-lead">${i18nText("Private queue state that belongs only to this selected client.", "仅属于当前所选客户端的私有队列状态。")}</p>
-                  <ul class="console-info-list mb-3">
-                    <li><span>${i18nText("Queue size", "队列数量")}</span><strong>${device.localQueueCount ?? "-"}</strong></li>
-                    <li><span>${i18nText("Current index", "当前索引")}</span><strong>${device.localCurrentIndex ?? "-"}</strong></li>
-                    <li><span>${i18nText("Queue position", "队列位置")}</span><strong>${formatPosition(device.localQueuePositionMs)}</strong></li>
-                    <li><span>${i18nText("Queue source", "队列来源")}</span><code>${escapeHtml(device.localQueueSourceClientId || device.clientId || "")}</code></li>
-                    <li><span>${i18nText("Queue update", "队列更新")}</span><strong>${formatTimestamp(device.localQueueUpdatedAt)}</strong></li>
-                  </ul>
-                  ${currentLocalQueueBlock}
-                  ${renderQueueEntries(device.localQueueEntries, i18nText("No device local queue available for this client.", "该客户端暂无设备本地队列。"))}
-                </div>
-              </div>
+            <div class="card-header">${i18nText("Active playback contexts", "活跃播放上下文")}</div>
+            <div class="card-body">
+              ${contexts || i18nText("No active playback context.", "暂无活跃播放上下文。")}
             </div>
           </div>
+        </div>
       </div>
     `;
 
@@ -415,37 +387,33 @@
   }
 
   function refreshSelectedPlaybackProgress() {
-    if (!selectedClientId) {
+    if (!selectedDeviceKey) {
       return;
     }
-    const device = devicesState.find((item) => item.clientId === selectedClientId);
+    const device = devicesState.find((item) => deviceKey(item) === selectedDeviceKey);
     if (!device) {
       return;
     }
     updatePlaybackProgressDisplay(device);
   }
 
-  function bindCardClicks() {
-    document.querySelectorAll(".console-device-card").forEach((card) => {
-      card.addEventListener("click", () => {
-        lastInteractionAt = Date.now();
-        selectedClientId = card.dataset.clientId;
-        renderDeviceCards(devicesState);
-        renderDeviceDetail(devicesState.find((item) => item.clientId === selectedClientId));
-      });
-    });
-  }
+  document.getElementById("device-card-list").addEventListener("click", (event) => {
+    const card = event.target.closest(".console-device-card");
+    if (!card) return;
+    lastInteractionAt = Date.now();
+    selectedDeviceKey = card.dataset.deviceKey;
+    renderDevices(devicesState);
+  });
 
   function renderDevices(devices) {
     devicesState = devices;
     if (!devicesState.length) {
-      selectedClientId = null;
-    } else if (!devicesState.some((item) => item.clientId === selectedClientId)) {
-      selectedClientId = devicesState[0].clientId;
+      selectedDeviceKey = null;
+    } else if (!devicesState.some((item) => deviceKey(item) === selectedDeviceKey)) {
+      selectedDeviceKey = deviceKey(devicesState[0]);
     }
     renderDeviceCards(devicesState);
-    renderDeviceDetail(devicesState.find((item) => item.clientId === selectedClientId));
-    bindCardClicks();
+    renderDeviceDetail(devicesState.find((item) => deviceKey(item) === selectedDeviceKey));
   }
 
   async function refreshDevices() {

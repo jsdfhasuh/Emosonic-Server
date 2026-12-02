@@ -948,7 +948,6 @@ class EmoWebStrictV2TestCase(unittest.TestCase):
 
     def test_strict_pages_render_device_volume_controls(self):
         self.login()
-        self.app.config["WEBAPP"]["emo_web_realtime_protocol"] = "strict_v2"
 
         player_page = self.http.get("/player")
         control_page = self.http.get("/control")

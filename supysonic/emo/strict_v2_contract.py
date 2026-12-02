@@ -2943,13 +2943,3 @@ def validate_strict_output(
     if _contains_key(envelope, {"sessionId", "sourceSessionId", "targetClientId"}):
         _output_error("strict output contains a forbidden transport field")
     return deepcopy(envelope)
-
-
-def is_strict_registration_request(message: object) -> bool:
-    if not isinstance(message, dict) or message.get("action") != "device.register":
-        return False
-    payload = message.get("payload")
-    if not isinstance(payload, dict):
-        return False
-    capabilities = payload.get("capabilities")
-    return isinstance(capabilities, dict) and capabilities.get("playbackContextV2") is True

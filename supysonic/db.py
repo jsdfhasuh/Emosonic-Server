@@ -37,16 +37,13 @@ from .db_layer.emo import (
     EmoDevicePlaybackState,
     EmoCoreStartupRecovery,
     EmoFollowSafetyLease,
-    EmoLocalQueue,
     EmoPlaybackControlTransaction,
     EmoPlaybackContext,
     EmoPlaybackControlReconciliation,
     EmoPlaybackHandoff,
     EmoPlaybackLocalIntent,
     EmoPlaybackPrepareTransaction,
-    EmoPlaybackState,
     EmoPermanentDeviceDecommission,
-    EmoSessionQueue,
 )
 from .db_layer.library import (
     Album,

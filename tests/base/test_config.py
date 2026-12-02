@@ -86,7 +86,6 @@ class ConfigTestCase(unittest.TestCase):
         self.assertFalse(
             defaults["emo_strict_v2_allow_local_test_evidence"]
         )
-        self.assertEqual(defaults["emo_web_realtime_protocol"], "legacy")
         self.assertEqual(defaults["emo_browser_otp_ttl_seconds"], 60)
         self.assertEqual(defaults["emo_browser_otp_outstanding_per_session"], 4)
         self.assertFalse(defaults["emo_web_strict_v2_follow_enabled"])
@@ -108,7 +107,6 @@ class ConfigTestCase(unittest.TestCase):
                     "emo_strict_requests_per_connection_per_minute = 60\n"
                     "emo_strict_shutdown_grace_seconds = 3\n"
                     "emo_strict_v2_allow_local_test_evidence = on\n"
-                    "emo_web_realtime_protocol = strict_v2\n"
                     "emo_browser_otp_ttl_seconds = 45\n"
                     "emo_browser_otp_outstanding_per_session = 6\n"
                     "emo_web_strict_v2_follow_enabled = on\n"
@@ -144,7 +142,6 @@ class ConfigTestCase(unittest.TestCase):
                 conf.WEBAPP["emo_strict_v2_allow_local_test_evidence"]
             )
             self.assertEqual(conf.WEBAPP["emo_strict_shutdown_grace_seconds"], 3)
-            self.assertEqual(conf.WEBAPP["emo_web_realtime_protocol"], "strict_v2")
             self.assertEqual(conf.WEBAPP["emo_browser_otp_ttl_seconds"], 45)
             self.assertEqual(
                 conf.WEBAPP["emo_browser_otp_outstanding_per_session"],

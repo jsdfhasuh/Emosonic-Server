@@ -73,6 +73,10 @@ class StrictV2ManifestTestCase(unittest.TestCase):
 
                 self.assertEqual(validator.message_type, action_manifest["type"])
                 self.assertEqual(validator.required, required)
+                # r20 extends the frozen r19 registration schema only when
+                # the player advertises its Handoff restore support.
+                if action == "device.register":
+                    optional += ("handoffRestoreVersion",)
                 self.assertEqual(validator.optional, optional)
 
     def test_handoff_wire_shapes_match_flutter_contract(self):

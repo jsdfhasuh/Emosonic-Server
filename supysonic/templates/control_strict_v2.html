@@ -13,7 +13,6 @@
   <div class="strict-control-toolbar mb-3">
     <div class="d-flex flex-wrap align-items-center gap-2">
       <span class="console-scope-badge scope-device">PlaybackContext strict-v2 2.9.0</span>
-      <a class="btn btn-sm btn-outline-secondary" href="{{ url_for('frontend.control_index', protocol='legacy') }}"><span data-i18n-en="Control legacy players" data-i18n-zh="控制旧版播放器">Control legacy players</span></a>
       <span class="strict-control-state-pill" id="strict-control-context">no context</span>
       <span class="strict-control-state-pill" id="strict-control-broadcast">no broadcast</span>
       <span class="strict-control-state-pill" id="strict-control-handoff">no handoff</span>
@@ -40,6 +39,9 @@
     </div>
   </section>
 
+  {% if not emo_web_bootstrap.coreReady %}
+  <div class="alert alert-warning" role="status" data-i18n-en="Realtime control is unavailable until the server enables strict-v2 Core." data-i18n-zh="服务端启用 strict-v2 Core 后才可使用实时控制。">Realtime control is unavailable until the server enables strict-v2 Core.</div>
+  {% endif %}
   <div class="alert alert-danger d-none" id="strict-control-error" role="alert"></div>
 
   <div class="strict-control-grid">
@@ -790,7 +792,7 @@
       if (index === context.currentIndex) item.classList.add('is-current');
 
       const queueIndex = document.createElement('span');
-      queueIndex.className = 'player-queue-index';
+      queueIndex.className = 'strict-queue-index';
       queueIndex.textContent = index + 1;
       const copy = document.createElement('div');
       copy.className = 'strict-queue-copy';

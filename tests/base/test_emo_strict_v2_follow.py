@@ -1029,7 +1029,7 @@ class StrictV2FollowTestCase(EmoWebSocketTestCase):
 
                 self.assertEqual(
                     error["payload"]["code"],
-                    "capability_required",
+                    "unauthorized" if capability == CAPABILITY_PLAYBACK_CONTEXT_V2 else "capability_required",
                 )
                 self.assertIsNone(
                     getFollowSafetyLeaseForFollower(

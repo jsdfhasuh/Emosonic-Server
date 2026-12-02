@@ -117,9 +117,10 @@ class ContextStatusSnapshotTestCase(unittest.TestCase):
         self.harness.get_ack(self.harness.get_messages(self.observer), "subscribe")
         self.advance()
         self.harness.get_messages(self.observer)
-        sid = emo_ws.state.get_sid_for_client("observer", user_name="alice")
-        with self.harness.app.app_context():
-            emo_ws._push_playback_context_snapshot(sid, stale)
+        with self.harness.app.app_context(), mock.patch.object(
+            emo_ws.state, "get_playback_context", return_value=stale,
+        ):
+            emo_ws._broadcast_playback_context_state_v2("alice", self.context_id)
         pushed = next(m for m in self.harness.get_messages(self.observer)
                       if m["action"] == "playback.context.status")
         self.assert_snapshot(pushed, 2)

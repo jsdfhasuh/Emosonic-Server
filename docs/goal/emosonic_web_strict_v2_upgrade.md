@@ -1,6 +1,6 @@
 # Goal: EmoSonic 网页播放器与控制台 strict-v2 升级
 
-> 状态：Completed（2026-07-13）
+> 历史记录（2026-07-13）。当前网页统一使用 strict-v2，运行配置见 `docs/emosonic_web_strict_v2.rst`。
 >
 > 制定日期：2026-07-13
 >
@@ -52,7 +52,6 @@ strict validator，因此 Context、queue、control、feedback、Follow、Handof
 
 特别说明：
 
-- `docs/emosonic_web_player_goal.md` 描述的是 legacy 网页播放器，不定义 strict wire shape；
 - `docs/flutter_emo_socketio_integration.md` 当前仍包含 legacy `sessionId` 示例，不能作为本 Goal 的
   strict 请求依据；
 - `docs/goal/follow_play.md` 和 `docs/goal/broadcast.md` 是 superseded/legacy 方案；
