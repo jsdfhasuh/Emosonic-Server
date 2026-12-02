@@ -2457,11 +2457,30 @@ def _prepare_device_registration(user_name, payload):
     }
     if strict_v2:
         client_info["rawCapabilities"] = dict(capabilities)
+        if "handoffRestoreVersion" in payload:
+            if type(payload["handoffRestoreVersion"]) is not int or payload["handoffRestoreVersion"] != 1:
+                raise ValueError("handoffRestoreVersion must be integer 1")
+            if ("player" in roles and negotiated_capabilities.get(CAPABILITY_PLAYBACK_PREPARE)
+                    and negotiated_capabilities.get(CAPABILITY_EFFECTIVE_AT)):
+                client_info["handoffRestoreVersion"] = 1
     if not strict_v2:
         client_info["sessionId"] = device_session_id
 
     client_info["clientId"] = client_id
     return client_id, client_info
+
+
+def _strict_registration_ack_fields(client: dict, session_info: dict) -> dict:
+    restore = client.get("handoffRestoreVersion") == 1
+    fields = {
+        "negotiatedCapabilities": dict(client["capabilities"]),
+        "strictV2": get_strict_v2_registration_metadata(
+            (session_info or {}).get("connectionNonce"), handoff_restore=restore
+        ),
+    }
+    if restore:
+        fields["handoffRestoreVersion"] = 1
+    return fields
 
 
 def _register_device(sid, user_name, payload, *, prepared=None):
@@ -12441,6 +12460,7 @@ def _handle_handoff_start(
             playback_context_id,
             handoff,
             target_device_session_id,
+            restore_target_queue=strict_v2 and target_client.get("handoffRestoreVersion") == 1,
         )
     except Exception:
         state.discard_playback_handoff(handoff_id)
@@ -13534,14 +13554,7 @@ class EmoNamespace(Namespace):
                             "deviceSessionId": prepared_client[
                                 "deviceSessionId"
                             ],
-                            "negotiatedCapabilities": dict(
-                                prepared_client.get("capabilities") or {}
-                            ),
-                            "strictV2": get_strict_v2_registration_metadata(
-                                session_info.get("connectionNonce")
-                                if session_info
-                                else None
-                            ),
+                            **_strict_registration_ack_fields(prepared_client, session_info),
                         }
                         _send_ack(
                             request_id,
@@ -13617,16 +13630,7 @@ class EmoNamespace(Namespace):
                         ),
                     }
                     if _is_strict_playback_context_v2(current_client):
-                        ack_payload["negotiatedCapabilities"] = dict(
-                            current_client.get("capabilities") or {}
-                        )
-                        ack_payload[
-                            "strictV2"
-                        ] = get_strict_v2_registration_metadata(
-                            session_info.get("connectionNonce")
-                            if session_info
-                            else None
-                        )
+                        ack_payload.update(_strict_registration_ack_fields(current_client, session_info))
                     else:
                         ack_payload["client"] = current_client
                     _send_ack(request_id, ack_payload)

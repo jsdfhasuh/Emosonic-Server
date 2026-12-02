@@ -106,6 +106,7 @@
           "alias": {
             "$ref": "#/$defs/nonEmptyString"
           },
+          "handoffRestoreVersion": {"type": "integer", "const": 1},
           "roles": {
             "$ref": "#/$defs/strictRoles"
           },
@@ -260,6 +261,7 @@
               "negotiatedCapabilities": {
                 "$ref": "#/$defs/strictCapabilities"
               },
+              "handoffRestoreVersion": {"type": "integer", "const": 1},
               "strictV2": {
                 "$ref": "#/$defs/strictMetadata"
               }
@@ -271,6 +273,9 @@
               "negotiatedCapabilities",
               "strictV2"
             ],
+            "if": {"required": ["handoffRestoreVersion"]},
+            "then": {"properties": {"strictV2": {"properties": {"protocolVersion": {"const": "2.10.0"}}}}},
+            "else": {"properties": {"strictV2": {"properties": {"protocolVersion": {"not": {"const": "2.10.0"}}}}}},
             "additionalProperties": false
           }
         },

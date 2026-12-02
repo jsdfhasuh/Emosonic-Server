@@ -78,6 +78,20 @@ class EmoRegistrationDescriptorTestCase(unittest.TestCase):
     def test_descriptor_accepts_a_strict_registration_request(self):
         self.assertTrue(self.validator.is_valid(self._strict_register_request()))
 
+    def test_restore_registration_is_optional_and_versioned_only_for_its_recipient(self):
+        request = self._strict_register_request()
+        request["payload"]["handoffRestoreVersion"] = 1
+        self.assertTrue(self.validator.is_valid(request))
+        request["payload"]["handoffRestoreVersion"] = True
+        self.assertFalse(self.validator.is_valid(request))
+        ack = self._strict_register_ack()
+        ack["payload"]["handoffRestoreVersion"] = 1
+        self.assertFalse(self.validator.is_valid(ack))
+        ack["payload"]["strictV2"] = get_strict_v2_registration_metadata("speaker-session", handoff_restore=True)
+        self.assertTrue(self.validator.is_valid(ack))
+        del ack["payload"]["handoffRestoreVersion"]
+        self.assertFalse(self.validator.is_valid(ack))
+
     def test_descriptor_accepts_optional_finite_request_timestamp(self):
         for timestamp in (1, 1.5):
             request = self._strict_register_request()
