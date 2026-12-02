@@ -19,6 +19,7 @@ import wave
 from .broadcast import Broadcast
 from .config import client_identity, load_config, read_password, validate_audio_device
 from .follow import Follow
+from .handoff_restore import HandoffRecovery
 from .mpv import MpvError, MpvPlayer
 from .playback import Player, PlaybackError
 from .protocol import ProtocolClient, ProtocolError
@@ -118,14 +119,14 @@ async def run(config):
     password = read_password(config['password_file'])
     identity = client_identity(config['client_id_file'])
     state_dir = Path(config['state_dir'])
-    recovery_sessions = {sid for profile in (Follow, Broadcast)
+    recovery_sessions = {sid for profile in (Follow, Broadcast, HandoffRecovery)
                          if (sid := profile.recovery_session(
                              state_dir, config['server_url'], config['username'], identity))}
     if len(recovery_sessions) > 1:
         raise ValueError('inconsistent synchronized playback recovery sessions')
     session = recovery_sessions.pop() if recovery_sessions else 'instance-' + uuid.uuid4().hex
     wire = ProtocolClient(config['server_url'], config['username'], password, identity,
-                          session, config['device_name'])
+                          session, config['device_name'], offer_handoff_restore=True)
     media = MediaClient(config['server_url'], config['username'], password)
     engine = MpvPlayer(config['audio_device'], str(runtime))
     player = Player(wire, engine, media, state_dir)

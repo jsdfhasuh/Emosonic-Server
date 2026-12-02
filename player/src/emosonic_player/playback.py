@@ -63,7 +63,7 @@ class Player:
         self._track_retry_at = 0
         self.follow = Follow(self, state_dir)
         self.broadcast = Broadcast(self, state_dir)
-        self.handoff = Handoff(self)
+        self.handoff = Handoff(self, state_dir)
 
     @property
     def _other_audio(self):
@@ -232,25 +232,33 @@ class Player:
             self.last_sample = self.last_sample_time = None
             self.applied = self.sequence = self.volume_sequence = 0
             self.invalidated.clear()
-            context = await self._ensure_context()
-            self.context = copy.deepcopy(context)
-            self.executed = copy.deepcopy(context)
-            self.applied = context['controlVersion']
-            if context['state'] == 'stopped':
-                # mpv confirmed idle. Keep the selected track unloaded until play.
-                await self._report('passive', state='stopped')
-            elif context.get('queueSongIds'):
-                await self._load(context, paused=True)
-                await self._report('passive', state='paused')
-            elif getattr(self.wire, 'negotiated', {}).get('effectiveAtPlayback'):
-                await self._report('passive', state='idle')
+            context, restored = await self.handoff.recovery.bind()
+            if not restored:
+                if self.handoff.recovery.borrowed(context) and self.handoff.recovery.record.get('ending'):
+                    self.context = copy.deepcopy(context)
+                    if await self._finish_borrowed_queue():
+                        return
+                await self._resume_ordinary(context)
             self.error = None
 
-    async def _ensure_context(self):
+    async def _resume_ordinary(self, context):
+        self.context = copy.deepcopy(context)
+        self.executed = copy.deepcopy(context)
+        self.applied = context['controlVersion']
+        if context['state'] == 'stopped':
+            await self._report('passive', state='stopped')
+        elif context.get('queueSongIds'):
+            await self._load(context, paused=True)
+            await self._report('passive', state='paused')
+        elif getattr(self.wire, 'negotiated', {}).get('effectiveAtPlayback'):
+            await self._report('passive', state='idle')
+
+    async def _ensure_context(self, original=None):
         generation = self.wire.generation
-        response = await self.wire.request('playback.context.ensure', {
-            'deviceSessionId': self.wire.device_session_id, 'queueSongIds': [],
-            'positionMs': 0, 'state': 'idle'}, reply_actions={'playback.context.ensure'})
+        fields = {'deviceSessionId': self.wire.device_session_id, 'queueSongIds': [], 'positionMs': 0, 'state': 'idle'}
+        if original and original['queueSongIds']:
+            fields.update({k: original[k] for k in ('queueSongIds', 'currentIndex', 'positionMs', 'state')})
+        response = await self.wire.request('playback.context.ensure', fields, reply_actions={'playback.context.ensure'})
         context = response['payload']
         if (not self._accept_contexts or not self.wire.ready or self.wire.generation != generation
                 or not self._is_ours(context) or context['playbackContextId'] in self._closed_contexts):
@@ -272,14 +280,17 @@ class Player:
             if (generation != self.wire.generation or not self._accept_contexts or not self.wire.ready
                     or context_id != context.get('playbackContextId') or not self._is_ours(context)):
                 return
-            self.context = self.executed = self.run_id = None
-            self.last_sample = self.last_sample_time = None
-            self.applied = 0
-            self._standby_generation = generation
-            self.error = 'context_closed'
-            if not self._other_audio:
-                await self._safe_stop()
-            await self._restore_standby()
+            await self._release_closed_context(generation)
+
+    async def _release_closed_context(self, generation):
+        self.context = self.executed = self.run_id = None
+        self.last_sample = self.last_sample_time = None
+        self.applied = 0
+        self._standby_generation = generation
+        self.error = 'context_closed'
+        if not self._other_audio:
+            await self._safe_stop()
+        await self._restore_standby()
 
     async def _restore_standby(self):
         # Called under the execution lock. A synchronized role retains its own
@@ -289,17 +300,18 @@ class Player:
                 or self._other_audio or self.broadcast.occupied or self.handoff.source
                 or self.needs_engine_restart):
             return
-        if (self.executed and self.executed.get('queueSongIds')
+        if (not self.handoff.recovery.record and self.executed and self.executed.get('queueSongIds')
                 and self.executed['playbackContextId'] not in self._closed_contexts):
             self._standby_generation = None
             return
         try:
-            context = await self._ensure_context()
-            self.context = copy.deepcopy(context)
-            self.executed = copy.deepcopy(context)
-            self.applied = context['controlVersion']
-            if context['state'] == 'idle' and getattr(self.wire, 'negotiated', {}).get('effectiveAtPlayback'):
-                await self._report('passive', state='idle')
+            context, restored = await self.handoff.recovery.bind()
+            if not restored:
+                if self.handoff.recovery.borrowed(context) and self.handoff.recovery.record.get('ending'):
+                    self.context = copy.deepcopy(context)
+                    if await self._finish_borrowed_queue():
+                        return
+                await self._resume_ordinary(context)
         except Exception:
             if self._standby_generation == generation and self.wire.generation == generation:
                 self.error = 'standby_recovery_failed'
@@ -606,6 +618,9 @@ class Player:
                    'positionSampledAtServerMs': self.last_sample_time or self.wire.server_time_ms(),
                    'playbackRate': sample.get('speed') or 1.0, 'clientSeq': self.sequence,
                    'appliedControlVersion': self.applied}
+        if state == 'stopped' and context.get('state') == 'stopped' and self.run_id is None:
+            # An unloaded mpv has no playhead or rate for the selected song.
+            payload.update(positionMs=context['positionMs'], playbackRate=context.get('playbackRate', 1.0))
         if state != 'idle':
             payload['trackId'] = context['queueSongIds'][context['currentIndex']]
         if periodic:
@@ -686,7 +701,12 @@ class Player:
                     queue = self.executed['queueSongIds']
                     next_index = self.executed['currentIndex'] + 1
                     if next_index == len(queue):
-                        await self._report('passive', state='stopped')
+                        if self.handoff.recovery.borrowed(self.executed):
+                            recovery = self.handoff.recovery
+                            recovery.save(dict(recovery.record, ending=self._borrowed_selection(self.executed)))
+                            await self._finish_borrowed_queue()
+                        else:
+                            await self._report('passive', state='stopped')
                         continue
                     await self._sync_queue(queue, next_index)
                     await self._load(self.executed, paused=False)
@@ -696,6 +716,38 @@ class Player:
             except Exception:
                 self.error = 'queue_advance_failed'
                 await self._safe_stop()
+
+    @staticmethod
+    def _borrowed_selection(context):
+        return [context[key] for key in ('epoch', 'controlVersion', 'queueRevision', 'currentIndex')]
+
+    async def _finish_borrowed_queue(self):
+        """End only the queue occurrence whose native run reached its final EOF. Called under lock."""
+        recovery, context = self.handoff.recovery, self.context
+        if not recovery.borrowed(context) or not self.wire.ready:
+            return False
+        ending = recovery.record.get('ending')
+        if ending != self._borrowed_selection(context):
+            if ending:
+                record = dict(recovery.record)
+                del record['ending']
+                recovery.save(record)
+            return False
+        generation = self.wire.generation
+        context_id = context['playbackContextId']
+        try:
+            await self.wire.request('playback.context.close', {
+                'playbackContextId': context_id, 'expectedEpoch': context['epoch'], 'baseVersion': context['version']})
+        except ProtocolError:
+            # An update may have advanced the version, or the close ACK may have been lost.
+            if self.wire.ready and self.wire.generation == generation:
+                self._standby_generation = generation
+            return True
+        if (self.wire.ready and self.wire.generation == generation and self.context
+                and self.context['playbackContextId'] == context_id):
+            self._closed_contexts.add(context_id)
+            await self._release_closed_context(generation)
+        return True
 
     async def _sync_queue(self, queue, index, position_ms=0):
         context = copy.deepcopy(self.context)
