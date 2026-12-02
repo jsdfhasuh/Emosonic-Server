@@ -263,6 +263,14 @@ track_metadata_enrichment_log_payload = off
 ; aiDiscovery.autoSubmit is explicitly true in settings.json.
 ;auto_submit_hour = 20
 
+[bilibili_discovery]
+; Daily discovery for album_discovery.target_user, in Asia/Shanghai.
+enabled = off
+auto_download = off
+;history_api_url = https://history.example.invalid
+;history_api_token_file = /run/secrets/bili-history-token
+start_time = 04:30
+
 [musicbrainz]
 ; MusicBrainz is the default structured album enrichment source.
 ; Enrichment only fills empty album/track metadata and may create an
@@ -349,6 +357,17 @@ cache_ttl_seconds = 900
 ; See docs/openai-recommendations.md. No API calls are made by profile page reads.
 provider = compatible
 profile_enabled = off
+; Only used for OpenAI profile analysis. Set gpt-6-luna to use Luna here.
+profile_model = gpt-6.2-sol
+; Model for ordinary daily playlist ranking. Set gpt-6-luna for the short-context route.
+daily_model = gpt-6.2-sol
+; Model for China album discovery only. Sol supports up to 922,000 input tokens.
+discovery_model = gpt-6.2-sol
+; Allow signed-in users to generate an avatar on demand using the shared OpenAI budget.
+avatar_generation_enabled = on
+; One account can opt into automatic application after 08:00 Asia/Shanghai.
+; daily_avatar_username = listener
+; daily_avatar_subject = a music listener wearing headphones
 daily_selection_enabled = off
 profile_refresh_interval_seconds = 21600
 profile_batch_size = 2

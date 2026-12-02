@@ -137,6 +137,12 @@ class DefaultConfig:
         "enabled": False,
         "provider": "compatible",
         "profile_enabled": False,
+        "profile_model": "gpt-6.2-sol",
+        "daily_model": "gpt-6.2-sol",
+        "discovery_model": "gpt-6.2-sol",
+        "avatar_generation_enabled": True,
+        "daily_avatar_username": "",
+        "daily_avatar_subject": "a music listener wearing headphones",
         "daily_selection_enabled": False,
         "profile_refresh_interval_seconds": 21600,
         "profile_batch_size": 2,
@@ -161,6 +167,14 @@ class DefaultConfig:
         "oracle_access_token_file": None,
         "oracle_delivery_token_file": None,
         "auto_submit_hour": 20,
+    }
+    BILIBILI_DISCOVERY = {
+        "enabled": False,
+        "auto_download": False,
+        "auto_subscribe_artists": False,
+        "history_api_url": "",
+        "history_api_token_file": "",
+        "start_time": "04:30",
     }
     TRANSCODING = {}
     MIMETYPES = {}
@@ -197,7 +211,13 @@ class IniConfig(DefaultConfig):
             options = {
                 key: (
                     value
-                    if attribute == "ALBUM_DISCOVERY" and key != "auto_submit_hour"
+                    if (
+                        (attribute == "ALBUM_DISCOVERY" and key != "auto_submit_hour")
+                        or (
+                            attribute == "BILIBILI_DISCOVERY"
+                            and key in ("history_api_url", "history_api_token_file", "start_time")
+                        )
+                    )
                     else self.__try_parse(value)
                 )
                 for key, value in parser.items(section)

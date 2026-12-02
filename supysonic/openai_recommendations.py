@@ -17,13 +17,16 @@ from .db import Meta
 from .llm_client import LlmConfigError, _extract_upstream_error
 from .metadata_budget import BudgetExceeded, BudgetUnavailable, MetadataBudget
 from .metadata_pricing import (
-    MODEL, reserve_request_micro_usd, response_cost_micro_usd,
+    MAX_REQUEST_BYTES, MODEL, PROFILE_MODEL, ContextLimitExceeded,
+    reserve_request_micro_usd, response_cost_micro_usd, validated_request_size,
 )
 from .track_metadata_config import get_track_metadata_llm_config
 
 
 logger = logging.getLogger(__name__)
 STATE_KEY = "openai_recommendation_backoff"
+PROFILE_STATE_KEY = "openai_profile_sol_backoff"
+DAILY_SOL_STATE_KEY = "openai_daily_sol_backoff"
 DISCOVERY_STATE_KEY = "openai_album_discovery_backoff"
 BUDGET_FIELDS = (
     "monthly_budget_usd", "budget_safety_buffer_usd", "daily_budget_usd",
@@ -55,14 +58,39 @@ def recommendation_settings(config: object) -> dict:
     return settings
 
 
-def validate_recommendation_settings(config: object) -> dict:
+def profile_request_model(settings: Mapping) -> str:
+    return str(settings.get("profile_model") or settings.get("model") or "").strip()
+
+
+def daily_request_model(settings: Mapping) -> str:
+    return str(settings.get("daily_model") or PROFILE_MODEL).strip()
+
+
+def discovery_request_model(settings: Mapping) -> str:
+    return str(settings.get("discovery_model") or PROFILE_MODEL).strip()
+
+
+def validate_recommendation_settings(config: object, *, workload: str = "chat") -> dict:
     settings = recommendation_settings(config)
     if settings.get("provider") != "openai" or settings.get("enabled") is not True:
         raise OpenAIRecommendationError("OpenAI recommendations are disabled.", reason="config")
     if str(settings.get("api_base_url", "")).rstrip("/") != "https://api.openai.com/v1":
         raise OpenAIRecommendationError("OpenAI recommendations require the official endpoint.", reason="config")
-    if settings.get("model") != MODEL:
+    if workload == "profile":
+        settings["model"] = profile_request_model(settings)
+        supported_models = (MODEL, PROFILE_MODEL)
+    elif workload == "daily":
+        settings["model"] = daily_request_model(settings)
+        supported_models = (MODEL, PROFILE_MODEL)
+    elif workload == "album_discovery":
+        settings["model"] = discovery_request_model(settings)
+        supported_models = (MODEL, PROFILE_MODEL)
+    else:
+        supported_models = (MODEL,)
+    if settings.get("model") not in supported_models:
         raise OpenAIRecommendationError("Unsupported budgeted recommendation model.", reason="config")
+    if settings["model"] == PROFILE_MODEL and settings.get("reasoning_effort") == "none":
+        settings["reasoning_effort"] = "low"
     try:
         settings = get_track_metadata_llm_config(SimpleNamespace(TRACK_METADATA_LLM=settings))
         MetadataBudget(settings.get("_budget_config") or {})
@@ -160,6 +188,14 @@ def _pause(
 
 def _validate_json(value: object, schema: Mapping[str, object]) -> None:
     """Validate the deliberately small schema vocabulary used by these prompts."""
+    if "anyOf" in schema:
+        for variant in schema["anyOf"]:
+            try:
+                _validate_json(value, variant)
+                return
+            except ValueError:
+                continue
+        raise ValueError("No structured output variant matched.")
     kind = schema.get("type")
     valid = {
         "object": isinstance(value, dict), "array": isinstance(value, list),
@@ -179,7 +215,7 @@ def _validate_json(value: object, schema: Mapping[str, object]) -> None:
             if key in properties:
                 _validate_json(child, properties[key])
     elif kind == "array":
-        if not schema.get("minItems", 0) <= len(value) <= schema.get("maxItems", 256):
+        if not schema.get("minItems", 0) <= len(value) <= schema.get("maxItems", math.inf):
             raise ValueError("Invalid structured array length.")
         for child in value:
             _validate_json(child, schema["items"])
@@ -191,26 +227,80 @@ def _validate_json(value: object, schema: Mapping[str, object]) -> None:
             raise ValueError("Invalid structured number.")
 
 
+def _count_responses_input(settings: Mapping, payload: dict) -> int:
+    # These fields define the model input, including the structured output schema.
+    count_payload = {key: payload[key] for key in ("model", "input", "text", "reasoning")}
+    try:
+        response = requests.post(
+            "https://api.openai.com/v1/responses/input_tokens",
+            headers={"Authorization": "Bearer " + settings["api_key"]},
+            json=count_payload, timeout=settings["timeout_seconds"], allow_redirects=False,
+        )
+        try:
+            result = response.json() if response.status_code in (200, 400) else None
+            if response.status_code == 400:
+                error = result.get("error") if isinstance(result, dict) else None
+                if isinstance(error, dict) and error.get("code") == "context_length_exceeded":
+                    raise ContextLimitExceeded("Recommendation exceeds the Sol context window.")
+                result = None
+        finally:
+            response.close()
+    except (requests.RequestException, ValueError):
+        result = None
+    if (not isinstance(result, dict) or result.get("object") != "response.input_tokens"
+            or type(result.get("input_tokens")) is not int or result["input_tokens"] < 1):
+        raise OpenAIRecommendationError("OpenAI input token count unavailable.", reason="preflight")
+    return result["input_tokens"]
+
+
+def _structured_response_text(result: dict) -> str:
+    if result.get("status") != "completed" or result.get("error"):
+        raise ValueError
+    messages = [item for item in result["output"] if item["type"] == "message"
+                and item.get("phase") != "commentary"]
+    if (len(messages) != 1 or messages[0].get("role") != "assistant"
+            or messages[0].get("status", "completed") != "completed"):
+        raise ValueError
+    content = messages[0]["content"]
+    if not content or any(part["type"] != "output_text" for part in content):
+        raise ValueError
+    return "".join(part["text"] for part in content)
+
+
 def request_recommendation_json(config: object, messages: list, schema: dict, *,
-                                workload: str, max_output_tokens: int = 4096) -> dict:
-    """Authorize exactly one HTTP call; settle before parsing or exposing content."""
+                                workload: str, max_output_tokens: int = 4096,
+                                reasoning_effort: Optional[str] = None) -> dict:
+    """Authorize one generation and settle before parsing or exposing its content."""
     if workload not in ("profile", "daily", "chat", "album_discovery"):
         raise OpenAIRecommendationError("Invalid recommendation workload.", reason="config")
-    settings = validate_recommendation_settings(config)
+    settings = validate_recommendation_settings(config, workload=workload)
+    model = settings["model"]
     wrapped = dict(schema) if "schema" in schema else {
         "name": "music_" + workload, "strict": True, "schema": schema,
     }
-    payload = {
-        "model": settings["model"], "service_tier": "default", "store": False,
-        "messages": messages, "max_completion_tokens": max_output_tokens,
-        "reasoning_effort": settings.get("reasoning_effort", "low"),
-        "response_format": {"type": "json_schema", "json_schema": wrapped},
-    }
+    discovery = workload == "album_discovery"
+    use_responses = model == PROFILE_MODEL and workload in ("album_discovery", "daily")
+    kind = "responses" if use_responses else "text"
+    effort = settings.get("reasoning_effort", "low") if reasoning_effort is None else reasoning_effort
+    if effort not in ("none", "low", "medium", "high"):
+        raise OpenAIRecommendationError("Invalid recommendation reasoning effort.", reason="config")
+    payload = {"model": model, "service_tier": "default", "store": False}
+    if use_responses:
+        endpoint = "https://api.openai.com/v1/responses"
+        payload.update(input=messages, max_output_tokens=max_output_tokens, reasoning={"effort": effort},
+                       text={"format": {**wrapped, "type": "json_schema"}})
+    else:
+        endpoint = "https://api.openai.com/v1/chat/completions"
+        payload.update(messages=messages, max_completion_tokens=max_output_tokens, reasoning_effort=effort,
+                       response_format={"type": "json_schema", "json_schema": wrapped})
     try:
-        allowance = reserve_request_micro_usd(payload)
+        size = validated_request_size(payload, kind, model)
         budget = MetadataBudget(settings["_budget_config"])
-        discovery = workload == "album_discovery"
-        state_key = DISCOVERY_STATE_KEY if discovery else STATE_KEY
+        state_key = PROFILE_STATE_KEY if model == PROFILE_MODEL else STATE_KEY
+        if discovery:
+            state_key = DISCOVERY_STATE_KEY
+        elif workload == "daily" and use_responses:
+            state_key = DAILY_SOL_STATE_KEY
         provider_lease = "provider/album-discovery" if discovery else "provider"
         with recommendation_lease(provider_lease) as acquired:
             if not acquired:
@@ -221,14 +311,24 @@ def request_recommendation_json(config: object, messages: list, schema: dict, *,
                     "OpenAI recommendations are paused.", reason="paused", retry_at=shared_state["u"],
                 )
             state, state_version = (
-                _read_state(state_key) if discovery else (shared_state, shared_version)
+                _read_state(state_key) if state_key != STATE_KEY else (shared_state, shared_version)
             )
             if state["hard"] or state["u"] > int(time.time()):
                 raise OpenAIRecommendationError("OpenAI recommendations are paused.", reason="paused", retry_at=state["u"])
-            reservation = budget.reserve("recommendation_" + workload, allowance)
+            measured = _count_responses_input(settings, payload) if use_responses and size > MAX_REQUEST_BYTES else None
+            allowance = reserve_request_micro_usd(payload, kind, model=model, measured_input_tokens=measured)
+            try:
+                reservation = budget.reserve("recommendation_" + workload, allowance)
+            except BudgetExceeded:
+                if not use_responses or measured is not None:
+                    raise
+                # An exact count may fit when the small-request byte estimate did not.
+                measured = _count_responses_input(settings, payload)
+                allowance = reserve_request_micro_usd(payload, kind, model=model, measured_input_tokens=measured)
+                reservation = budget.reserve("recommendation_" + workload, allowance)
             try:
                 response = requests.post(
-                    "https://api.openai.com/v1/chat/completions",
+                    endpoint,
                     headers={"Authorization": "Bearer " + settings["api_key"],
                              "Content-Type": "application/json"},
                     json=payload, timeout=settings["timeout_seconds"],
@@ -252,7 +352,7 @@ def request_recommendation_json(config: object, messages: list, schema: dict, *,
                     result = None
             finally:
                 response.close()
-            cost = response_cost_micro_usd(result) if isinstance(result, dict) else None
+            cost = response_cost_micro_usd(result, model=model, kind=kind) if isinstance(result, dict) else None
             if cost is None:
                 _pause(STATE_KEY, shared_state, shared_version, accounting=True)
                 raise OpenAIRecommendationError("OpenAI usage could not be verified; reservation retained.", reason="accounting")
@@ -266,18 +366,29 @@ def request_recommendation_json(config: object, messages: list, schema: dict, *,
                 raise OpenAIRecommendationError("OpenAI usage exceeded its reservation.", reason="accounting")
             if state_version is not None:
                 Meta.delete().where(Meta.key == state_key, Meta.value == state_version).execute()
-            logger.info("openai_recommendation_accounted workload=%s cost_micro_usd=%s", workload, cost)
+            logger.info("openai_recommendation_accounted workload=%s cost_micro_usd=%s model=%s",
+                        workload, cost, model)
+            if (use_responses and result.get("status") == "incomplete"
+                    and isinstance(result.get("incomplete_details"), dict)
+                    and result["incomplete_details"].get("reason") == "max_output_tokens"):
+                raise OpenAIRecommendationError("OpenAI output token limit reached.", reason="output_limit")
             try:
-                choice = result["choices"][0]
-                if choice.get("finish_reason") != "stop" or choice["message"].get("refusal"):
-                    raise ValueError
-                parsed = json.loads(choice["message"]["content"])
+                if use_responses:
+                    content = _structured_response_text(result)
+                else:
+                    choice = result["choices"][0]
+                    if choice.get("finish_reason") != "stop" or choice["message"].get("refusal"):
+                        raise ValueError
+                    content = choice["message"]["content"]
+                parsed = json.loads(content)
                 _validate_json(parsed, wrapped["schema"])
                 if not isinstance(parsed, dict):
                     raise ValueError
                 return parsed
             except (ValueError, TypeError, KeyError, IndexError, AttributeError):
                 raise OpenAIRecommendationError("OpenAI returned invalid recommendation JSON.", reason="invalid_response") from None
+    except ContextLimitExceeded:
+        raise OpenAIRecommendationError("Recommendation exceeds the Sol context window.", reason="context_limit") from None
     except BudgetExceeded as exc:
         raise OpenAIRecommendationError("The shared OpenAI spending budget is exhausted.", reason="budget", retry_at=int(exc.reset_at.timestamp())) from None
     except (BudgetUnavailable, DatabaseError, LlmConfigError):

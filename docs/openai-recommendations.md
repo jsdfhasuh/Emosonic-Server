@@ -1,9 +1,9 @@
 # OpenAI music profiles and recommendations
 
-The opt-in `recommendation_agent.provider = openai` path uses the official API
-and the supported `gpt-6-luna` model. Playback history, counts, favorites and
-negative feedback remain authoritative database facts. AI produces musical
-interpretation and ordering, not replacements for those facts.
+The opt-in `recommendation_agent.provider = openai` path uses the official API.
+Music profiles and daily selection default to `gpt-6.2-sol`. Chat uses
+`gpt-6-luna`. The analysis and song ordering use playback history, counts,
+favorites and negative feedback from the database.
 
 ## Configuration
 
@@ -18,7 +18,10 @@ model = gpt-6-luna
 timeout_seconds = 120
 reasoning_effort = low
 profile_enabled = on
+profile_model = gpt-6.2-sol
+avatar_generation_enabled = on
 daily_selection_enabled = on
+daily_model = gpt-6.2-sol
 profile_refresh_interval_seconds = 21600
 profile_batch_size = 2
 cache_ttl_seconds = 900
@@ -36,13 +39,30 @@ must be nonempty. Both services may reference the same private key file, but
 credentials are never inherited from a different provider. Legacy compatible
 provider mode is unchanged and is not covered by this OpenAI budget path.
 
+## Music avatars
+
+The web profile's avatar editor offers GPT Image 2.6 Flare when the OpenAI provider and
+`avatar_generation_enabled` are enabled. The user can edit the description suggested by
+their listening tags and choose an art style. Clicking Generate sends the description
+and style to the Images API for one square image. The preview stays in the browser
+until the user chooses to save it through the account's avatar upload form.
+
+Each generation reserves funds from the same daily and monthly ledger. A verified
+response settles the reported token usage and logs `avatar_generation_accounted`.
+An interrupted request or an unverifiable usage report retains the reservation.
+
 ## Background behavior
 
 - A separate daemon profile job checks bounded users each tick. Successful
   profiles refresh no sooner than six hours; unchanged music facts are reused.
-  Failed attempts back off per user and retain the previous profile.
+  A model change takes effect at the next eligible refresh. Failed attempts
+  back off per user and retain the previous profile. Set
+  `profile_model = gpt-6-luna` to use Luna for profiles.
 - Daily playlists first recall at most 150 eligible local tracks. OpenAI ranks
-  request-local IDs. Repeated IDs keep their first position, and omitted IDs
+  request-local IDs. Sol compares the candidates' albums, credited artists and
+  available music tags with up to 90 days of listening history. Setting
+  `daily_model = gpt-6-luna` selects the compact ranking input for daily playlists.
+  Repeated IDs keep their first position, and omitted IDs
   caused by repeats are appended in local candidate order. Wrong lengths and
   unknown IDs are rejected.
   Listening/negative feedback eligibility and diversity are rechecked before save.
@@ -57,22 +77,20 @@ provider mode is unchanged and is not covered by this OpenAI budget path.
 
 ## Budget and failures
 
-All three workloads reserve spending through the existing `mb:*` ledger before
+These workloads reserve spending through the existing `mb:*` ledger before
 HTTP and settle before using output. Metadata and recommendations together have
 USD 57 admission capacity within the USD 60 monthly limit, and USD 2 daily pacing
 in Asia/Shanghai. Existing counters are not reset; unknown-outcome reservations
 are retained. Prices are conservative software estimates, not a provider invoice.
 
 No hidden retries, repair requests, browsing tools or fallback providers are used
-by the OpenAI recommendation path. A shared recommendation provider lease prevents
-concurrent calls. Transient failures persist a separate 5/10/20/30-minute backoff;
-an accounted success resets that streak. Metadata-only pauses do not disable
-recommendations. Authentication, quota and accounting errors pause fail-closed
-until the cause and exact persisted state are reviewed. Do not clear reservations
-or unrelated metadata pauses to recover a recommendation failure.
+by the OpenAI recommendation path. Daily ranking, profiles and chat share a
+provider lease. Album discovery uses a separate lease and draws from the same
+budget. Sol daily ranking has its own 5/10/20/30-minute transient-error backoff.
+An unverifiable charge pauses requests across workloads until reconciled.
 
 Logs use `openai_recommendation_accounted workload=profile|daily|chat` with
-micro-USD cost, without credentials or prompts. Local deterministic tests mock
+the model and micro-USD cost. Local deterministic tests mock
 OpenAI; a live deployment still requires bounded profile/daily/chat probes and
 separate user listening acceptance.
 

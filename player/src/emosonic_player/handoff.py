@@ -7,6 +7,7 @@ import math
 import uuid
 
 from .errors import PlaybackError
+from .handoff_restore import HandoffRecovery
 
 
 @dataclass
@@ -17,6 +18,7 @@ class Target:
     run: str = field(default_factory=lambda: uuid.uuid4().hex)
     phase: str = 'preparing'
     proof: dict | None = None
+    touched_engine: bool = False
 
 
 @dataclass
@@ -29,13 +31,14 @@ class Source:
 
 
 class Handoff:
-    def __init__(self, player):
+    def __init__(self, player, state_dir=None):
         self.player = player
         self.wire = player.wire
         self.target = None
         self.source = None
         self._timer = None
         self._terminal = deque(maxlen=32)
+        self.recovery = HandoffRecovery(player, state_dir)
 
     @property
     def busy(self):
@@ -62,22 +65,56 @@ class Handoff:
 
         self._timer = asyncio.create_task(after_delay())
 
-    async def _discard(self, target):
+    async def _discard(self, target, *, restore=True, server_terminal=False):
         if self.target is not target:
             return
-        target.phase = 'cancelled'
         self._clear_timer()
+        confirmed_cancel = server_terminal
+        if restore and self._current(target) and target.phase == 'confirming' and not server_terminal:
+            # Complete can have committed even if its event or ACK was lost.
+            try:
+                await self._adopt(target, await self._status(target.prepare['playbackContextId']))
+                if self.target is not target:
+                    return True
+                await self._cancel_failed_commit(target.prepare)
+                confirmed_cancel = True
+            except Exception:
+                # A completed transfer also rejects an obsolete cancel.
+                try:
+                    await self._adopt(target, await self._status(target.prepare['playbackContextId']))
+                except Exception:
+                    pass  # Keep the checkpoint until a binding can be read.
+                if self.target is not target:
+                    return True
+        uncertain = target.phase == 'confirming' and not confirmed_cancel
+        target.phase = 'cancelled'
         async with self.player.lock:
             if self.target is target:
-                await self.player._safe_stop()
                 self._terminal.append(target.prepare['handoffId'])
                 self.target = None
+                if target.touched_engine:
+                    await self.player._safe_stop()
+                    self.player.run_id = None
+                if (restore and self.recovery.record and self.player._accept_contexts
+                        and self.wire.ready and self.wire.generation == target.generation):
+                    try:
+                        if uncertain:
+                            self.player._standby_generation = self.wire.generation
+                            self.player.error = 'handoff_restore_pending'
+                        elif (self.player.context and self.player.context.get('playbackContextId') ==
+                              self.recovery.record['original'].get('playbackContextId')):
+                            await self.recovery.restore(self.player.context)
+                        else:
+                            await self.recovery.bind()
+                    except Exception:
+                        self.player._standby_generation = self.wire.generation
+                        self.player.error = 'handoff_restore_pending'
 
     async def reset(self):
         self._clear_timer()
         self.source = None
         if self.target:
-            await self._discard(self.target)
+            await self._discard(self.target, restore=False)
         self._terminal.clear()
 
     async def start(self, target_client_id):
@@ -155,9 +192,10 @@ class Handoff:
             return
         queue, index = p.get('queueSongIds'), p.get('currentIndex')
         context = player.context or {}
-        if (self.busy or player.follow.active or player.broadcast.occupied
-                or player.run_id or player.announcement or player._announcement_request
-                or context and (context.get('state') != 'idle' or not player._is_ours(context))
+        if (self.busy or self.recovery.record or player.follow.active or player.broadcast.occupied
+                or player.announcement or player._announcement_request
+                or context and not player._is_ours(context)
+                or not self.recovery.enabled and (player.run_id or context and context.get('state') != 'idle')
                 or p.get('sourceClientId') != p.get('authorityClientId') or not p.get('authorityDeviceSessionId')
                 or not isinstance(queue, list) or type(index) is not int or not 0 <= index < len(queue)
                 or p.get('trackId', queue[index]) != queue[index]):
@@ -169,6 +207,10 @@ class Handoff:
             async with player.lock:
                 if not self._current(t) or t.phase != 'preparing':
                     return
+                if self.recovery.enabled:
+                    await self.recovery.capture(p)
+                t.touched_engine = True
+                player.run_id = None
                 await player.engine.load(player.media.stream_url(queue[index]), t.run, position_ms=p['positionMs'])
                 sample = await player.engine.snapshot()
                 if sample['run_id'] != t.run or sample['paused'] is not True or sample['position_ms'] is None:
@@ -241,10 +283,15 @@ class Handoff:
                 await self._adopt(t, context)
         except Exception:
             if self._current(t) and t.phase != 'cancelled':
-                await self._discard(t)
-                await self.wire.request('playback.handoff.cancel', {
-                    'playbackContextId': p['playbackContextId'], 'handoffId': p['handoffId'],
-                    'reason': 'commit_failed', 'errorCode': 'commit_failed'})
+                was_confirming = t.phase == 'confirming'
+                adopted = await self._discard(t)
+                if not adopted and not was_confirming:
+                    await self._cancel_failed_commit(p)
+
+    async def _cancel_failed_commit(self, p):
+        return await self.wire.request('playback.handoff.cancel', {
+            'playbackContextId': p['playbackContextId'], 'handoffId': p['handoffId'],
+            'reason': 'commit_failed', 'errorCode': 'commit_failed'})
 
     def _project(self, commit, sample):
         elapsed = self.wire.server_time_ms() - commit['effectiveAtServerMs']
@@ -267,6 +314,9 @@ class Handoff:
                     or context['controlVersion'] < t.proof['appliedControlVersion']):
                 return
             player = self.player
+            if t.standby_id and t.standby_id != context['playbackContextId']:
+                # The commit retires our standby even when its closed event arrives later.
+                player._closed_contexts.add(t.standby_id)
             player.context = copy.deepcopy(context)
             player.applied = t.proof['appliedControlVersion']
             player.executed = dict(copy.deepcopy(context), queueSongIds=p['queueSongIds'], currentIndex=p['currentIndex'],
@@ -284,7 +334,7 @@ class Handoff:
         t = self.target
         if t and (handoff_id, context_id) == (t.prepare['handoffId'], t.prepare['playbackContextId']):
             if action == 'playback.handoff.cancel' or p.get('status') in ('failed', 'cancelled', 'timedOut'):
-                await self._discard(t)
+                await self._discard(t, server_terminal=True)
             return
         context = self.player.context or {}
         source = self.source

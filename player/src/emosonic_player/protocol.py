@@ -24,10 +24,17 @@ class ProtocolError(RuntimeError):
     """Safe error category; never contains server text or credentials."""
 
 
+class RateLimitedError(ProtocolError):
+    def __init__(self, retry_after_ms: int | None = None):
+        super().__init__("rate_limited")
+        delay_ms = retry_after_ms if type(retry_after_ms) is int and retry_after_ms > 0 else 1000
+        self.retry_after_seconds = min(delay_ms, 60_000) / 1000
+
+
 class ProtocolClient:
     def __init__(self, server_url, username, password, client_id,
                  device_session_id, device_name, on_event=None,
-                 on_disconnect=None, timeout=10, socket_factory=None):
+                 on_disconnect=None, timeout=10, socket_factory=None, *, offer_handoff_restore=False):
         parsed = urlsplit(server_url)
         if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
             raise ValueError("invalid server URL")
@@ -37,6 +44,8 @@ class ProtocolClient:
         self.username, self._password = username, password
         self.client_id, self.device_session_id = client_id, device_session_id
         self.device_name = device_name
+        self.offer_handoff_restore = offer_handoff_restore
+        self.handoff_restore = False
         self.on_event, self.on_disconnect = on_event, on_disconnect
         self.timeout, self._factory = timeout, socket_factory
         self.generation = 0
@@ -63,6 +72,7 @@ class ProtocolClient:
 
     def _invalidate(self):
         self.ready, self.nonce, self.epoch = False, None, None
+        self.handoff_restore = False
         self._clock_offset = None
         self._clock_samples.clear()
         self.negotiated = {}
@@ -112,11 +122,19 @@ class ProtocolClient:
             auth = await self.request("auth.login", {"u": self.username, "p": self._password}, type="auth")
             if auth["payload"].get("authenticated") is not True:
                 raise ProtocolError("authentication_failed")
-            registration = await self.request("device.register", {
+            fields = {
                 "clientId": self.client_id, "deviceSessionId": self.device_session_id,
                 "deviceName": self.device_name, "roles": ["player", "controller"],
                 "capabilities": dict(CAPABILITIES),
-            }, type="device")
+            }
+            offer = dict(fields, handoffRestoreVersion=1) if self.offer_handoff_restore else fields
+            try:
+                registration = await self.request("device.register", offer, type="device")
+            except ProtocolError as error:
+                if not self.offer_handoff_restore or str(error) != "bad_request":
+                    raise
+                # r19 deliberately rejects unknown registration fields.
+                registration = await self.request("device.register", fields, type="device")
             # The receive path sets provenance before any following events arrive.
             self._validate_registration(registration)
             for _ in range(3):
@@ -152,6 +170,8 @@ class ProtocolClient:
                 if generation == self.generation:
                     self._clock_samples.append(sample)
                     self._clock_offset = min(self._clock_samples)[1]
+            except RateLimitedError as exc:
+                await asyncio.sleep(exc.retry_after_seconds)
             except ProtocolError:
                 if generation == self.generation:
                     self._connection_lost()
@@ -160,9 +180,13 @@ class ProtocolClient:
     def _validate_registration(self, message):
         p = message.get("payload", {})
         metadata = p.get("strictV2", {})
+        restored = "handoffRestoreVersion" in p
+        if restored and (not self.offer_handoff_restore or type(p["handoffRestoreVersion"]) is not int
+                         or p["handoffRestoreVersion"] != 1):
+            raise ProtocolError("registration_mismatch")
         if (p.get("action") != "device.register" or p.get("clientId") != self.client_id
                 or p.get("deviceSessionId") != self.device_session_id
-                or metadata.get("protocolVersion") != "2.9.0"
+                or metadata.get("protocolVersion") != ("2.10.0" if restored else "2.9.0")
                 or type(metadata.get("connectionEpoch")) is not int
                 or metadata["connectionEpoch"] != 1
                 or not isinstance(metadata.get("connectionNonce"), str)
@@ -178,6 +202,7 @@ class ProtocolClient:
             raise ProtocolError("registration_provenance_mismatch")
         self.nonce, self.epoch = nonce, 1
         self.negotiated = dict(caps)
+        self.handoff_restore = restored
 
     def server_time_ms(self):
         if self._clock_offset is None:
@@ -285,9 +310,12 @@ class ProtocolClient:
                 future.set_exception(ProtocolError("reply_action_mismatch"))
             elif action == "system.error":
                 code = message["payload"].get("code", "server_error")
+                if code == "rate_limited":
+                    future.set_exception(RateLimitedError(message["payload"].get("retryAfterMs")))
+                    return
                 # Do not trust free-form server error text (may echo URL/token).
                 known = {"unauthorized", "bad_request", "not_found", "conflict",
-                         "forbidden", "rate_limited", "authority_offline",
+                         "forbidden", "authority_offline",
                          "restore_in_progress", "internal_error", "core_not_ready",
                          "strict_v2_core_not_ready", "capability_required", "clock_not_ready",
                          "queue_required", "not_supported", "effective_at_missed"}
