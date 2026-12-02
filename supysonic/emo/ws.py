@@ -4881,7 +4881,9 @@ def _strict_control_command_payload(transaction):
                 "queueRevision": accepted_target["queueRevision"],
             }
         )
-    elif action in {"player.play", "player.pause", "player.seek"}:
+    elif action == "player.seek" or (
+        action in {"player.play", "player.pause"} and "positionMs" in accepted_target
+    ):
         payload["positionMs"] = accepted_target["positionMs"]
     return payload
 
@@ -5142,8 +5144,6 @@ def _handle_strict_v2_context_control(
             position_ms = 0
         elif action == "player.prev":
             position_ms = 0
-        elif action == "player.play" and position_ms is None:
-            position_ms = context.get("positionMs", 0)
 
         dispatch_barrier = _ordinary_control_dispatch_barrier(
             playback_context_id

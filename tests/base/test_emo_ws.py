@@ -4138,26 +4138,10 @@ class EmoWebSocketTestCase(unittest.TestCase):
     self.get_messages(phone)
     self.get_messages(controller)
 
-    phone.emit(
-      "message",
-      {
-        "type": "event",
-        "action": "playback.update",
-        "requestId": "phone-paused-1",
-        "payload": {
-          "playbackContextId": "playback:alice:main",
-          "deviceSessionId": "root:phone",
-          "origin": "passive",
-          "appliedControlVersion": 1,
-          "state": "paused",
-          "trackId": "song-1",
-          "positionMs": 500,
-          "clientSeq": 1,
-        },
-      },
-      namespace="/emo",
+    self.report_strict_playback_context(
+      phone, "phone-paused-1", "playback:alice:main", "root:phone",
+      state="paused", position_ms=57996,
     )
-    self.get_messages(phone)
     context = get_state().get_playback_context("playback:alice:main")
 
     controller.emit(
@@ -4182,7 +4166,7 @@ class EmoWebSocketTestCase(unittest.TestCase):
     self.assertEqual(command["payload"]["playbackContextId"], "playback:alice:main")
     self.assertEqual(command["payload"]["sourceClientId"], "controller-1")
     self.assertEqual(command["payload"]["controlVersion"], context["controlVersion"] + 1)
-    self.assertEqual(command["payload"]["positionMs"], 0)
+    self.assertNotIn("positionMs", command["payload"])
     self.assertNotIn("baseControlVersion", command["payload"])
     self.assertNotIn("queueIndex", command["payload"])
     self.assertNotIn("trackId", command["payload"])
@@ -4190,6 +4174,7 @@ class EmoWebSocketTestCase(unittest.TestCase):
     self.assertEqual(ack["payload"], {"action": "player.play"})
     self.assertEqual(updated["state"], "playing")
     self.assertEqual(updated["positionMs"], 0)
+    self.assertEqual(getDevicePlaybackState("playback:alice:main", "phone-1")["positionMs"], 57996)
     self.assertIsNone(getPlaybackState("root:phone", "phone-1"))
 
   def test_v2_player_next_uses_context_queue(self):
