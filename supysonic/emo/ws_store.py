@@ -6311,8 +6311,10 @@ def mutateStrictPlaybackContextControl(
                 accepted_target = {
                     "action": action,
                     "state": target_state,
-                    "positionMs": target_position,
                 }
+                # Plain play and pause operate at the authority's current position.
+                if action not in {"player.play", "player.pause"} or position_ms is not None:
+                    accepted_target["positionMs"] = target_position
                 if target_track is not None:
                     accepted_target["trackId"] = target_track
                 if action in {

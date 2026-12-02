@@ -7743,6 +7743,16 @@ class StrictV2CoreTestCase(unittest.TestCase):
                 {"baseControlVersion": 6, "baseQueueRevision": 3, "queueIndex": 1},
                 (7, 4, 7, 1, "playing", 0),
             ),
+            (
+                "player.pause",
+                {"baseControlVersion": 7, "positionMs": 57996},
+                (8, 4, 8, 1, "paused", 57996),
+            ),
+            (
+                "player.play",
+                {"baseControlVersion": 8, "positionMs": 0},
+                (9, 4, 9, 1, "playing", 0),
+            ),
         )
         for index, (action, action_payload, expected) in enumerate(controls):
             with self.subTest(action=action):
@@ -7767,6 +7777,10 @@ class StrictV2CoreTestCase(unittest.TestCase):
                 self.assertNotIn("targetClientId", command)
                 self.assertNotIn("baseControlVersion", command["payload"])
                 self.assertNotIn("baseQueueRevision", command["payload"])
+                if "positionMs" in action_payload:
+                    self.assertEqual(command["payload"]["positionMs"], action_payload["positionMs"])
+                elif action in {"player.play", "player.pause"}:
+                    self.assertNotIn("positionMs", command["payload"])
                 persisted = getPlaybackContextState("context-1")
                 self.assertEqual(
                     (
