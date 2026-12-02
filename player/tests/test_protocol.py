@@ -11,6 +11,7 @@ class Socket:
         self.messages = []
         self.suppress = False
         self.bad_registration = False
+        self.restore_extension = True
         self.ping_seen = asyncio.Event()
         self.pong_nonce = 'nonce'
 
@@ -36,9 +37,16 @@ class Socket:
         if action == 'auth.login':
             payload['authenticated'] = True
         elif action == 'device.register':
+            if 'handoffRestoreVersion' in data['payload']:
+                if not self.restore_extension:
+                    reply.update(action='system.error', payload={'action': action, 'code': 'bad_request'})
+                    await self.handlers['message'](reply)
+                    return
+                payload['handoffRestoreVersion'] = 1
             payload.update(clientId='wrong' if self.bad_registration else 'box',
                            deviceSessionId='instance', negotiatedCapabilities=dict(CAPABILITIES),
-                           strictV2={'protocolVersion': '2.9.0', 'connectionNonce': 'nonce',
+                           strictV2={'protocolVersion': '2.10.0' if 'handoffRestoreVersion' in payload else '2.9.0',
+                                     'connectionNonce': 'nonce',
                                      'connectionEpoch': 1, 'schemaHash': 'irrelevant'})
             reply.update(connectionNonce='nonce', connectionEpoch=1)
         else:
@@ -52,6 +60,19 @@ class Socket:
 
 
 class ProtocolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_restore_offer_is_negotiated_per_physical_registration(self):
+        self.client.offer_handoff_restore = True
+        await self.client.connect()
+        self.assertTrue(self.client.handoff_restore)
+        await self.client.close()
+        self.assertFalse(self.client.handoff_restore)
+        self.socket.restore_extension = False
+        await self.client.connect()
+        self.assertTrue(self.client.ready)
+        self.assertFalse(self.client.handoff_restore)
+        requests = [m['payload'] for m in self.socket.messages if m['action'] == 'device.register']
+        self.assertEqual([r.get('handoffRestoreVersion') for r in requests], [None, 1, 1, None])
+
     async def asyncSetUp(self):
         self.socket = Socket()
         self.client = ProtocolClient('https://example.test', 'user', 'secret', 'box',
