@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, patch
 
 from emosonic_player.mpv import MpvError, PlaybackEvent
 from emosonic_player.playback import Player, PlaybackError
+from emosonic_player.protocol import ProtocolError, RateLimitedError
 
 
 def context():
@@ -477,6 +478,102 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
         count = len(self.wire.emitted)
         await self.player._execute(self.command('player.pause'), 1)
         self.assertEqual(len(self.wire.emitted), count)
+        self.assertEqual(len(self.engine.loads), 1)
+
+    async def test_rejected_progress_retries_with_new_sample_without_stopping(self):
+        await self.engine.play()
+        self.engine.sample['position_ms'] = 57996
+        self.player.executed['state'] = 'playing'
+        run = self.player.run_id
+        send = self.wire.send_confirmed
+        positions = []
+        delays = []
+
+        async def report(action, payload, *args, **kwargs):
+            self.assertEqual(action, 'playback.update')
+            positions.append(payload['positionMs'])
+            if len(positions) == 1:
+                raise RateLimitedError(2400)
+            if len(positions) == 2:
+                raise ProtocolError('canonical_timeout')
+            if len(positions) == 3:
+                raise ProtocolError('conflict')
+            return await send(action, payload, *args, **kwargs)
+
+        async def sleep(delay):
+            delays.append(delay)
+            self.assertFalse(self.player.lock.locked())
+            if len(delays) == 2:
+                self.assertEqual(self.player.executed['positionMs'], 57996)
+                self.engine.sample['position_ms'] = 60396
+            elif len(delays) == 4:
+                self.engine.sample['position_ms'] = 61396
+            elif len(delays) == 5:
+                self.engine.sample['position_ms'] = 62396
+            elif len(delays) == 6:
+                raise asyncio.CancelledError
+
+        with patch.object(self.wire, 'send_confirmed', side_effect=report), \
+                patch('emosonic_player.playback.asyncio.sleep', side_effect=sleep):
+            with self.assertRaises(asyncio.CancelledError):
+                await self.player._progress()
+        self.assertEqual(delays, [1, 2.4, 1, 1, 1, 1])
+        self.assertEqual(positions, [57996, 60396, 61396, 62396])
+        self.assertEqual(self.wire.requests, [])
+        self.assertEqual(self.engine.run, run)
+        self.assertEqual(self.player.run_id, run)
+        self.assertIsNone(self.player.error)
+        self.assertFalse(self.engine.sample['paused'])
+
+    async def test_progress_sample_at_eof_leaves_queue_advance_to_engine_event(self):
+        run = self.player.run_id
+        self.engine.eof_run_id = run
+        with patch.object(self.engine, 'snapshot', side_effect=MpvError('mpv_snapshot_superseded')):
+            await self.player._report('passive', periodic=True)
+        self.assertFalse(self.wire.emitted)
+        self.start_events()
+        await self.engine.events.put(PlaybackEvent('eof', run, 1))
+        await self.wait_for(lambda: len(self.engine.loads) == 2)
+        self.assertEqual(self.player.executed['currentIndex'], 1)
+
+    async def test_resume_without_a_loaded_track_uses_last_sample_even_if_report_was_limited(self):
+        await self.engine.play()
+        self.engine.sample['position_ms'] = 57996
+        with patch.object(self.wire, 'send_confirmed', side_effect=RateLimitedError(1000)):
+            with self.assertRaises(RateLimitedError):
+                await self.player._report('passive', periodic=True)
+        await self.engine.stop()
+        self.player.run_id = None
+        await self.player._execute(self.command('player.play'), 1)
+        self.assertEqual(len(self.engine.loads), 2)
+        self.assertEqual(self.engine.sample['position_ms'], 57996)
+        self.assertFalse(self.engine.sample['paused'])
+
+    async def test_plain_pause_and_resume_keep_actual_cursor_when_context_position_is_zero(self):
+        await self.engine.play()
+        self.engine.sample['position_ms'] = 57996
+        run = self.player.run_id
+        request = self.wire.request
+
+        async def stale_position(action, payload, **kwargs):
+            response = await request(action, payload, **kwargs)
+            if action == 'playback.context.status':
+                response['payload']['playbackContext']['positionMs'] = 0
+            return response
+
+        with patch.object(self.wire, 'request', side_effect=stale_position), \
+                patch.object(self.engine, 'seek', wraps=self.engine.seek) as seek:
+            for version, action in enumerate(('player.pause', 'player.play'), start=1):
+                await self.player._execute(self.command(action, version), 1)
+                self.assertEqual(self.engine.sample['paused'], action == 'player.pause')
+                self.assertEqual(self.engine.sample['position_ms'], 57996)
+                self.assertEqual(self.player.executed['positionMs'], 57996)
+                self.assertEqual(self.player.context['positionMs'], 0)
+                self.assertEqual(self.player.run_id, run)
+            seek.assert_not_awaited()
+            await self.player._execute(self.command('player.pause', 3, positionMs=0), 1)
+            seek.assert_awaited_once_with(0)
+            self.assertEqual(self.engine.sample['position_ms'], 0)
         self.assertEqual(len(self.engine.loads), 1)
 
     async def test_canonical_required_before_applied_cursor(self):
