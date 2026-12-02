@@ -6,14 +6,19 @@
 # Distributed under terms of the GNU AGPLv3 license.
 
 import os.path
+import shutil
+import tempfile
 import unittest
 import uuid
 
 from contextlib import closing
 from io import BytesIO
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import mediafile
 from mutagen.flac import FLAC
 from PIL import Image
-from unittest.mock import Mock, patch
 
 from supysonic.db import Folder, Artist, Album, Track
 
@@ -223,6 +228,77 @@ class MediaTestCase(ApiTestBase):
                 self.assertEqual(response.data, b"f")
             writer.assert_not_called()
         self.assertEqual(Track[track_id].play_count, 0)
+
+    def test_range_requests_reuse_media_info_until_file_changes(self):
+        track = Track[self.format_trackids["flac"]]
+        args = {"u": "alice", "p": "Alic3", "c": "tests", "id": str(track.id)}
+
+        def check_range(start, picture_count):
+            with closing(self.client.get(
+                "/rest/stream.view", query_string=args,
+                headers={"Range": f"bytes={start}-{start + 1}"},
+            )) as response:
+                self.assertEqual(response.status_code, 206)
+                self.assertEqual(response.data, path.read_bytes()[start:start + 2])
+                self.assertEqual(
+                    response.headers["Content-Range"],
+                    f"bytes {start}-{start + 1}/{path.stat().st_size}",
+                )
+                self.assertEqual(
+                    response.headers["EmoSonic-Source-Attached-Picture-Count"], picture_count
+                )
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "range.flac"
+            shutil.copyfile(track.path, path)
+            track.path = str(path)
+            track.save()
+            with patch(
+                "supysonic.api.media.mediafile.MediaFile", wraps=mediafile.MediaFile
+            ) as read_tag:
+                check_range(0, "1")
+                check_range(5, "1")
+                self.assertEqual(read_tag.call_count, 1)
+                changed = FLAC(path)
+                changed.clear_pictures()
+                changed.save()
+                check_range(10, "0")
+                self.assertEqual(read_tag.call_count, 2)
+
+    def test_stream_cache_uses_current_catalog_fallback(self):
+        track = Track[self.format_trackids["mp3"]]
+        args = {"u": "alice", "p": "Alic3", "c": "tests", "id": str(track.id)}
+        tag = Mock(
+            type="mp3", length=0, bitrate=0, samplerate=44100, bitdepth=0, channels=2, images=[]
+        )
+        with patch("supysonic.api.media.mediafile.MediaFile", return_value=tag) as read_tag:
+            for duration in (2, 5):
+                track.duration = duration
+                track.save()
+                with closing(self.client.get(
+                    "/rest/stream.view", query_string=args, headers={"Range": "bytes=0-0"},
+                )) as response:
+                    self.assertEqual(response.status_code, 206)
+                    self.assertEqual(
+                        response.headers["EmoSonic-Source-Audio-Duration-Ms"], str(duration * 1000)
+                    )
+            self.assertEqual(read_tag.call_count, 2)
+
+    def test_partial_flac_metadata_is_retried(self):
+        track = Track[self.format_trackids["flac"]]
+        args = {"u": "alice", "p": "Alic3", "c": "tests", "id": str(track.id)}
+        with patch(
+            "supysonic.api.media.FLAC", side_effect=[OSError(), FLAC(track.path)]
+        ) as read_flac:
+            for count in ("0", "1", "1"):
+                with closing(self.client.get(
+                    "/rest/stream.view", query_string=args, headers={"Range": "bytes=0-0"},
+                )) as response:
+                    self.assertEqual(response.status_code, 206)
+                    self.assertEqual(
+                        response.headers["EmoSonic-Source-Attached-Picture-Count"], count
+                    )
+            self.assertEqual(read_flac.call_count, 2)
 
     def test_stream_media_headers_tolerate_none_images(self):
         trackid = self.format_trackids["mp3"]

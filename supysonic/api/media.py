@@ -15,8 +15,10 @@ import shlex
 import shutil
 import subprocess
 import zlib
+from collections import OrderedDict
 from functools import partial
 from io import BytesIO
+from threading import Lock
 from typing import Dict, Optional, Tuple
 from xml.etree import ElementTree
 
@@ -49,6 +51,8 @@ logger = logging.getLogger(__name__)
 STREAM_VARIANT_ORIGINAL = "original"
 STREAM_VARIANT_FLAC_NO_PICTURE = "flac_no_picture"
 STREAM_VARIANT_TRANSCODE = "transcode"
+_MEDIA_INFO_CACHE_SIZE = 128
+_media_info_cache_lock = Lock()
 
 
 class MediaInfo:
@@ -122,10 +126,7 @@ def _image_details(image) -> Tuple[Optional[str], Optional[int], Optional[int]]:
 
 
 def _flac_picture_details(path: str) -> Tuple[int, Optional[str], Optional[int], Optional[int]]:
-    try:
-        pictures = FLAC(path).pictures
-    except (OSError, MutagenError):
-        return 0, None, None, None
+    pictures = FLAC(path).pictures
 
     if not pictures:
         return 0, None, None, None
@@ -170,7 +171,7 @@ def _track_duration_ms(track: Track) -> Optional[int]:
 
 
 def _read_media_info(track: Track, path: Optional[str] = None) -> MediaInfo:
-    media_path = path or track.path
+    media_path = os.path.abspath(path or track.path)
     container = track.suffix() or None
     audio_codec = container
     sample_rate = None
@@ -178,6 +179,22 @@ def _read_media_info(track: Track, path: Optional[str] = None) -> MediaInfo:
     channels = None
     bitrate = _track_bitrate_bps(track)
     duration_ms = _track_duration_ms(track)
+    # Range requests read different bytes of the same file. Cache only the
+    # parsed metadata, with every file and catalog value it depends on.
+    try:
+        stat = os.stat(media_path)
+    except OSError:
+        stat = None
+    if stat is not None:
+        key = (
+            media_path, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns,
+            stat.st_ctime_ns, container, bitrate, duration_ms, track.has_art,
+        )
+        with _media_info_cache_lock:
+            cache = current_app.extensions.setdefault("stream_media_info", OrderedDict())
+            if key in cache:
+                cache.move_to_end(key)
+                return cache[key]
     attached_picture_count = None
     attached_picture_codec = None
     attached_picture_width = None
@@ -198,6 +215,19 @@ def _read_media_info(track: Track, path: Optional[str] = None) -> MediaInfo:
             bitrate = tag.bitrate if tag.bitrate >= 10000 else tag.bitrate * 1000
         if tag.length:
             duration_ms = int(tag.length * 1000)
+    cacheable = stat is not None and tag is not None
+    if container == "flac":
+        try:
+            (
+                attached_picture_count,
+                attached_picture_codec,
+                attached_picture_width,
+                attached_picture_height,
+            ) = _flac_picture_details(media_path)
+        except (OSError, MutagenError):
+            attached_picture_count = 0
+            cacheable = False
+    elif tag is not None:
         images = tag.images or []
         attached_picture_count = len(images)
         if images:
@@ -206,14 +236,7 @@ def _read_media_info(track: Track, path: Optional[str] = None) -> MediaInfo:
                 attached_picture_width,
                 attached_picture_height,
             ) = _image_details(images[0])
-
-    if container == "flac":
-        (
-            attached_picture_count,
-            attached_picture_codec,
-            attached_picture_width,
-            attached_picture_height,
-        ) = _flac_picture_details(media_path)
+            cacheable = cacheable and attached_picture_width is not None
 
     if attached_picture_count is None:
         attached_picture_count = 1 if track.has_art else 0
@@ -223,7 +246,7 @@ def _read_media_info(track: Track, path: Optional[str] = None) -> MediaInfo:
     if audio_stream_count is not None:
         stream_count = audio_stream_count + attached_picture_count
 
-    return MediaInfo(
+    info = MediaInfo(
         container=container,
         audio_codec=audio_codec,
         sample_rate=sample_rate,
@@ -237,8 +260,15 @@ def _read_media_info(track: Track, path: Optional[str] = None) -> MediaInfo:
         attached_picture_codec=attached_picture_codec,
         attached_picture_width=attached_picture_width,
         attached_picture_height=attached_picture_height,
-        content_length=_file_content_length(media_path),
+        content_length=stat.st_size if stat is not None else _file_content_length(media_path),
     )
+    if cacheable:
+        with _media_info_cache_lock:
+            cache[key] = info
+            cache.move_to_end(key)
+            if len(cache) > _MEDIA_INFO_CACHE_SIZE:
+                cache.popitem(last=False)
+    return info
 
 
 def _info_headers(prefix: str, info: MediaInfo) -> Dict[str, str]:
