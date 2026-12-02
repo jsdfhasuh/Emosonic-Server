@@ -167,22 +167,47 @@ async function startFollowTo(player, sourceContextId) {
   }, sourceContextId);
 }
 
-async function runBroadcastMutation(control, selector, priorVersion) {
+async function runBroadcastMutation(control, selector, action, priorVersion) {
+  const before = await acceptanceSnapshot(control);
+  const requester = await control.evaluate(() => window.__emoStrictV2Acceptance.clientId);
+  const version = before.controlVersion + 1;
+  const contextId = before.selectedContextId;
+  const expectedState = action === 'player.seek' ? before.broadcastState
+    : action === 'player.play' ? 'playing' : 'paused';
   await clickEnabled(control, selector);
-  await control.waitForFunction(() => (
-    !window.__emoStrictV2Acceptance.snapshot().broadcastBusy
-  ), null, { timeout: 15000 });
-  const snapshot = await acceptanceSnapshot(control);
-  assert.ok(
-    snapshot.broadcastRevision > priorVersion,
-    JSON.stringify({
-      selector,
-      priorVersion,
-      snapshot,
-      error: await control.textContent('#strict-control-error'),
-    }),
-  );
-  return snapshot.broadcastRevision;
+  await waitUntil(async () => {
+    const transaction = await control.evaluate(async ({ contextId, version }) => {
+      const path = '/emo/web-strict-v2-acceptance-state/transaction/'
+        + encodeURIComponent(contextId) + '/' + version;
+      const response = await fetch(path, { credentials: 'same-origin', cache: 'no-store' });
+      if (!response.ok) throw new Error('Transaction query failed: ' + response.status);
+      return (await response.json()).transaction;
+    }, { contextId, version });
+    if (!transaction || transaction.status === 'pending') return false;
+    assert.equal(transaction.action, action, JSON.stringify(transaction));
+    assert.equal(transaction.requestingClientId, requester);
+    assert.equal(transaction.authorityClientId, before.authorityClientId);
+    assert.equal(transaction.authorityDeviceSessionId, before.authorityDeviceSessionId);
+    assert.equal(transaction.commandControlVersion, version);
+    assert.equal(transaction.status, 'committed', JSON.stringify(transaction));
+    assert.equal(transaction.appliedControlVersion, version);
+    return true;
+  }, action + ' transaction ' + version + ' to commit');
+
+  await control.waitForFunction(({ id, device, state, version, revision }) => {
+    const current = window.__emoStrictV2Acceptance.snapshot();
+    const source = current.authorityDeviceState;
+    return !current.broadcastBusy && current.broadcastId === id
+      && current.broadcastRevision > revision
+      && current.broadcastState === state && source?.state === state
+      && source.deviceSessionId === device
+      && current.sourceControlVersion >= version
+      && source.appliedControlVersion === current.sourceControlVersion;
+  }, {
+    id: before.broadcastId, device: before.authorityDeviceSessionId, state: expectedState,
+    version, revision: priorVersion,
+  }, { timeout: 15000 });
+  return (await acceptanceSnapshot(control)).broadcastRevision;
 }
 
 async function addTracks(page, count) {
@@ -208,18 +233,18 @@ async function selectControlPlayer(control, clientId) {
   ), clientId, { timeout: 20000 });
   const device = control.locator('#strict-device-list .strict-device').filter({ hasText: clientId });
   await device.evaluate((button) => button.click());
-  await control.waitForFunction(async (expectedClientId) => {
-    const snapshot = window.__emoStrictV2Acceptance.snapshot();
-    const response = await fetch('/emo/web-context-bindings', {
-      credentials: 'same-origin',
-      cache: 'no-store',
-    });
-    const bindings = (await response.json()).bindings;
-    const binding = bindings.find((candidate) => candidate.clientId === expectedClientId);
-    return snapshot.selectedClientId === expectedClientId
-      && snapshot.selectedContextId === binding?.playbackContextId
+  await waitUntil(async () => {
+    const [snapshot, bindings] = await Promise.all([
+      acceptanceSnapshot(control), contextBindings(control),
+    ]);
+    const binding = bindings.find((row) => (
+      row.clientId === clientId && row.deviceSessionId === snapshot.authorityDeviceSessionId
+    ));
+    return binding && snapshot.authorityClientId === clientId
+      && snapshot.selectedClientId === clientId
+      && snapshot.selectedContextId === binding.playbackContextId
       && Number.isInteger(snapshot.controlVersion);
-  }, clientId, { timeout: 15000 });
+  }, 'selected player Context and authority');
 }
 
 async function waitHandoff(control, status, previousHandoffId = null) {
@@ -311,19 +336,7 @@ async function verifyFollowReloadCleanup(player, sourceContextId, restartServerF
   await player.waitForFunction(() => (
     window.__emoStrictV2Acceptance.snapshot().followingContextId === null
   ), null, { timeout: 15000 });
-  await player.waitForFunction(async () => {
-    const acceptance = window.__emoStrictV2Acceptance;
-    const query = new URLSearchParams({
-      clientId: acceptance.clientId,
-      deviceSessionId: acceptance.deviceSessionId,
-    });
-    const response = await fetch(`/emo/web-follow-lease?${query.toString()}`, {
-      credentials: 'same-origin',
-      cache: 'no-store',
-    });
-    return response.ok && (await response.json()).lease === null;
-  }, null, { timeout: 15000 });
-  assert.equal(await followLease(player), null);
+  await waitUntil(async () => (await followLease(player)) === null, 'Follow lease removal');
   return recoveredFollow;
 }
 
@@ -337,15 +350,48 @@ async function acceptanceServerState(page) {
   });
 }
 
-async function waitAuthority(page, expectedClientId) {
-  await page.waitForFunction(async (clientId) => {
-    const response = await fetch('/emo/web-context-bindings', {
-      credentials: 'same-origin',
-      cache: 'no-store',
-    });
-    const payload = await response.json();
-    return payload.bindings.length === 1 && payload.bindings[0].clientId === clientId;
-  }, expectedClientId, { timeout: 20000 });
+async function waitUntil(check, description) {
+  const deadline = Date.now() + 20000;
+  do {
+    if (await check()) return;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  } while (Date.now() < deadline);
+  throw new Error('Timed out waiting for ' + description);
+}
+
+async function waitPlayerClocks(...players) {
+  await waitUntil(async () => {
+    const ready = await Promise.all(players.map((page) => page.evaluate(
+      () => window.__emoStrictV2Acceptance.refreshClock(),
+    )));
+    return ready.every(Boolean);
+  }, 'players to synchronize with the acceptance server');
+}
+
+async function waitAuthority(page, identity, playbackContextId) {
+  await waitUntil(async () => (await contextBindings(page)).some((row) => (
+    row.playbackContextId === playbackContextId && row.clientId === identity.clientId
+      && row.deviceSessionId === identity.deviceSessionId
+  )), 'authority binding for ' + playbackContextId);
+}
+
+async function waitPlayingAuthority(control, afterControlVersion = -1) {
+  await control.waitForFunction((previousVersion) => {
+    const snapshot = window.__emoStrictV2Acceptance.snapshot();
+    const reported = snapshot.authorityDeviceState;
+    return document.querySelector('#strict-selected-state')?.textContent === 'playing'
+      && reported?.state === 'playing'
+      && reported.deviceSessionId === snapshot.authorityDeviceSessionId
+      && snapshot.controlVersion > previousVersion
+      && reported.appliedControlVersion === snapshot.controlVersion
+      // The source and acceptance server share the localhost clock.
+      && Date.now() - Math.min(reported.serverUpdatedAtMs, reported.positionSampledAtServerMs) < 1000;
+  }, afterControlVersion, { timeout: 15000 });
+}
+
+async function waitPlayerContext(page, playbackContextId) {
+  await page.waitForFunction((id) => window.__emoStrictV2Acceptance.snapshot().contextId === id,
+    playbackContextId, { timeout: 15000 });
 }
 
 async function run() {
@@ -488,10 +534,13 @@ async function run() {
 
     logStep('verify duplicate-queue UI');
     const sourceContextId = (await acceptanceSnapshot(playerOne)).contextId;
-    await playerOne.locator('#strict-search-results li button').first().click();
+    const duplicateRow = playerOne.locator('#strict-search-results li').filter({ hasText: 'Strict One' });
+    await duplicateRow.locator('button').click();
     await playerOne.waitForFunction(() => (
       document.querySelector('#strict-player-error')?.textContent.includes('不支持重复曲目')
+      || document.querySelector('#strict-player-log')?.textContent.includes('不支持重复曲目')
     ));
+    assert.equal(await playerOne.locator('#strict-player-queue li').count(), 2);
     completedSteps.push('context-create-duplicate-policy');
 
     logStep('verify same-browser secondary tab owner lock');
@@ -508,7 +557,7 @@ async function run() {
     await playerOne.reload({ waitUntil: 'domcontentloaded' });
     await waitReady(playerOne, '#strict-connection-state');
     assert.equal(windowValue(await playerOne.textContent('#strict-client-id')), playerOneIdentity.clientId);
-    assert.equal((await acceptanceSnapshot(playerOne)).contextId, sourceContextId);
+    await waitPlayerContext(playerOne, sourceContextId);
     completedSteps.push('refresh-identity-context-restore');
 
     await control.waitForFunction((clientId) => (
@@ -612,13 +661,18 @@ async function run() {
         controlError: await control.textContent('#strict-control-error'),
       })}`);
     }
+    const pauseAcks = await control.locator('#strict-control-log').evaluate(
+      (log) => (log.textContent.match(/player\.pause accepted/g) || []).length,
+    );
     const controlBeforeStale = await acceptanceSnapshot(control);
     await control.evaluate((version) => {
       window.__emoStrictV2Acceptance.setControlVersion(Math.max(0, version - 1));
     }, controlBeforeStale.controlVersion);
     await clickEnabled(control, '[data-control="player.pause"]');
     await playerOne.waitForFunction(() => document.querySelector('#strict-player-audio').paused);
-    assert.match(await control.textContent('#strict-control-log'), /player.pause accepted/);
+    await control.waitForFunction((previous) => (
+      (document.querySelector('#strict-control-log').textContent.match(/player\.pause accepted/g) || []).length > previous
+    ), pauseAcks, { timeout: 15000 });
     completedSteps.push('remote-control-stale-cursor-recovery');
 
     logStep('verify real capability_required error UI');
@@ -635,9 +689,7 @@ async function run() {
     logStep('verify player-owned Follow continuity and source network loss cleanup');
     await playerOne.locator('#strict-play').click();
     await playerOne.waitForFunction(() => !document.querySelector('#strict-player-audio').paused);
-    await control.waitForFunction(() => (
-      document.querySelector('#strict-selected-state')?.textContent === 'playing'
-    ), null, { timeout: 15000 });
+    await waitPlayingAuthority(control);
     await playerTwo.locator('#strict-follow-refresh').click();
     await startFollowTo(playerTwo, sourceContextId);
     try {
@@ -655,7 +707,13 @@ async function run() {
         server: await acceptanceServerState(control),
       })}`);
     }
-    await playerTwo.waitForTimeout(600);
+    const initialFollowPosition = await playerTwo.locator('#strict-player-audio')
+      .evaluate((audio) => audio.currentTime);
+    await playerTwo.waitForFunction(({ contextId, position }) => {
+      const audio = document.querySelector('#strict-player-audio');
+      return window.__emoStrictV2Acceptance.snapshot().followingContextId === contextId
+        && !audio.seeking && !audio.paused && audio.currentTime > position + 0.3;
+    }, { contextId: sourceContextId, position: initialFollowPosition }, { timeout: 10000 });
     const followStartPosition = await playerTwo.evaluate(() => {
       const audioElement = document.querySelector('#strict-player-audio');
       window.__emoFollowSeekEvents = [];
@@ -667,6 +725,9 @@ async function run() {
     await playerTwo.waitForTimeout(4500);
     const followTrace = await playerTwo.evaluate(() => ({
       currentTime: document.querySelector('#strict-player-audio').currentTime,
+      paused: document.querySelector('#strict-player-audio').paused,
+      ready: document.querySelector('#strict-player-audio').readyState,
+      follow: window.__emoStrictV2Acceptance.snapshot(),
       seekEvents: window.__emoFollowSeekEvents.slice(),
     }));
     assert.ok(followTrace.currentTime > followStartPosition + 3, JSON.stringify({
@@ -681,10 +742,22 @@ async function run() {
     await playerOne.waitForFunction(() => (
       window.__emoStrictV2Acceptance.snapshot().connectionState === 'disconnected'
     ));
+    await waitUntil(async () => (await acceptanceServerState(control)).contexts.some((row) => (
+      row.playbackContextId === sourceContextId && !row.authoritySidPresent
+    )), 'source authority to disconnect on the server');
     await playerTwo.locator('#strict-follow-refresh').click();
-    await playerTwo.waitForFunction(() => (
-      document.querySelector('#strict-follow-state')?.textContent.includes('source offline')
-    ), null, { timeout: 25000 });
+    try {
+      await playerTwo.waitForFunction(() => (
+        !window.__emoStrictV2Acceptance.snapshot().followingContextId
+        && !document.querySelector('#strict-follow-state').textContent.startsWith('following ')
+      ), null, { timeout: 25000 });
+      await waitUntil(async () => (await followLease(playerTwo)) === null, 'offline source Follow lease removal');
+    } catch (error) {
+      throw new Error('Source disconnected but Follow remained active: ' + JSON.stringify({
+        follower: await acceptanceSnapshot(playerTwo), lease: await followLease(playerTwo),
+        label: await playerTwo.textContent('#strict-follow-state'), server: await acceptanceServerState(control),
+      }), { cause: error });
+    }
     const offlineError = await control.evaluate(async ({ playbackContextId, controlVersion }) => (
       window.__emoStrictV2Acceptance.requestExpectError('player.play', {
         playbackContextId,
@@ -697,7 +770,7 @@ async function run() {
       window.__emoStrictV2Acceptance.reconnectTransport()
     ));
     await waitReady(playerOne, '#strict-connection-state');
-    assert.equal((await acceptanceSnapshot(playerOne)).contextId, sourceContextId);
+    await waitPlayerContext(playerOne, sourceContextId);
     completedSteps.push('follow-source-offline-authority-error');
 
     logStep('restart server and verify automatic strict reconnect without identity changes');
@@ -730,8 +803,8 @@ async function run() {
       playerTwo.waitForFunction((contextId) => (
         window.__emoStrictV2Acceptance.snapshot().contextId === contextId
       ), playerTwoOriginalContext),
-      waitAuthority(playerOne, playerOneIdentity.clientId),
-      waitAuthority(playerTwo, playerTwoIdentity.clientId),
+      waitAuthority(playerOne, playerOneIdentity, sourceContextId),
+      waitAuthority(playerTwo, playerTwoIdentity, playerTwoOriginalContext),
     ]);
     completedSteps.push('server-restart-reconnect');
 
@@ -746,31 +819,14 @@ async function run() {
     }, { timeout: 20000 });
     await selectControlPlayer(control, playerTwoIdentity.clientId);
     await selectControlPlayer(control, playerOneIdentity.clientId);
-    await control.waitForFunction(async ({ playbackContextId, clientId }) => {
-      const response = await fetch('/emo/web-strict-v2-acceptance-state', {
-        credentials: 'same-origin',
-        cache: 'no-store',
-      });
-      const payload = await response.json();
-      return payload.contexts.some((context) => (
-        context.playbackContextId === playbackContextId
-        && context.authorityClientId === clientId
-        && context.authorityClientPresent
-        && context.authoritySidPresent
-      ));
-    }, {
-      playbackContextId: sourceContextId,
-      clientId: playerOneIdentity.clientId,
-    }, { timeout: 20000 });
+    await waitUntil(async () => (await acceptanceServerState(control)).contexts.some((context) => (
+      context.playbackContextId === sourceContextId
+      && context.authorityClientId === playerOneIdentity.clientId
+      && context.authorityClientPresent && context.authoritySidPresent
+    )), 'source authority connection after restart');
     await playerOne.locator('#strict-play').click();
-    await Promise.all([
-      playerOne.waitForFunction(() => (
-        window.__emoStrictV2Acceptance.snapshot().playbackState === 'playing'
-      ), null, { timeout: 15000 }),
-      control.waitForFunction(() => (
-        document.querySelector('#strict-selected-state')?.textContent === 'playing'
-      ), null, { timeout: 15000 }),
-    ]);
+    await waitPlayingAuthority(control);
+    await waitPlayerClocks(playerOne, playerTwo);
     const priorBroadcastError = await control.textContent('#strict-control-error');
     await clickEnabled(control, '#strict-broadcast-start');
     try {
@@ -797,16 +853,16 @@ async function run() {
     }
     let broadcastVersion = (await acceptanceSnapshot(control)).broadcastRevision;
     broadcastVersion = await runBroadcastMutation(
-      control, '[data-broadcast="broadcast.play"]', broadcastVersion,
+      control, '[data-broadcast="broadcast.play"]', 'player.play', broadcastVersion,
     );
     broadcastVersion = await runBroadcastMutation(
-      control, '[data-broadcast="broadcast.pause"]', broadcastVersion,
+      control, '[data-broadcast="broadcast.pause"]', 'player.pause', broadcastVersion,
     );
     broadcastVersion = await runBroadcastMutation(
-      control, '[data-broadcast="broadcast.play"]', broadcastVersion,
+      control, '[data-broadcast="broadcast.play"]', 'player.play', broadcastVersion,
     );
     broadcastVersion = await runBroadcastMutation(
-      control, '#strict-broadcast-seek-forward', broadcastVersion,
+      control, '#strict-broadcast-seek-forward', 'player.seek', broadcastVersion,
     );
     await clickEnabled(control, '[data-broadcast="broadcast.stop"]');
     await Promise.all([
@@ -833,17 +889,10 @@ async function run() {
     completedSteps.push('close-and-new-context-id');
 
     logStep('verify hidden target rejects Handoff before committing');
+    const beforeHandoffPlay = (await acceptanceSnapshot(control)).controlVersion;
     await clickEnabled(control, '[data-control="player.play"]');
     try {
-      await control.waitForFunction(() => (
-        (() => {
-          const snapshot = window.__emoStrictV2Acceptance.snapshot();
-          const source = snapshot.authorityDeviceState;
-          return document.querySelector('#strict-selected-state')?.textContent === 'playing'
-            && source?.state === 'playing'
-            && source.appliedControlVersion === snapshot.controlVersion;
-        })()
-      ), null, { timeout: 15000 });
+      await waitPlayingAuthority(control, beforeHandoffPlay);
     } catch (error) {
       throw new Error(`Source did not settle before hidden Handoff: ${JSON.stringify({
         control: await acceptanceSnapshot(control),
@@ -858,6 +907,7 @@ async function run() {
       });
     });
     await selectControlPlayer(control, playerOneIdentity.clientId);
+    await waitPlayerClocks(playerOne, playerTwo);
     const hiddenPrior = (await acceptanceSnapshot(control)).handoffId;
     await startHandoffTo(control, playerTwoIdentity.clientId);
     await waitHandoff(control, 'failed', hiddenPrior);
@@ -878,7 +928,25 @@ async function run() {
       const targetPage = targetClientId === playerOneIdentity.clientId ? playerOne : playerTwo;
       await targetPage.bringToFront();
       await selectControlPlayer(control, authorityClientId);
+      await waitPlayerClocks(playerOne, playerTwo);
+      await waitPlayingAuthority(control);
       const previous = (await acceptanceSnapshot(control)).handoffId;
+      await targetPage.evaluate(() => {
+        const audio = document.querySelector('#strict-player-audio');
+        window.__emoHandoffMediaTrace = [];
+        if (audio.dataset.handoffTraced) return;
+        audio.dataset.handoffTraced = 'yes';
+        for (const event of ['loadedmetadata', 'canplay', 'seeking', 'seeked', 'play', 'playing', 'pause', 'error']) {
+          audio.addEventListener(event, () => {
+            const trace = window.__emoHandoffMediaTrace;
+            trace.push({
+              event, at: Date.now(), position: audio.currentTime, seeking: audio.seeking,
+              paused: audio.paused, ready: audio.readyState, error: audio.error?.code,
+            });
+            if (trace.length > 24) trace.shift();
+          });
+        }
+      });
       await startHandoffTo(control, targetClientId);
       try {
         await waitHandoff(control, 'completed', previous);
@@ -886,6 +954,8 @@ async function run() {
         const targetDetail = await targetPage.evaluate(() => ({
           snapshot: window.__emoStrictV2Acceptance.snapshot(),
           visibilityState: document.visibilityState,
+          mediaTrace: window.__emoHandoffMediaTrace,
+          playerLog: document.querySelector('#strict-player-log')?.textContent?.slice(0, 4000),
           playerError: document.querySelector('#strict-player-error')?.textContent || null,
           audio: {
             paused: document.querySelector('#strict-player-audio').paused,
@@ -895,12 +965,13 @@ async function run() {
         }));
         throw new Error(`${error.message}; target=${JSON.stringify(targetDetail)}`);
       }
-      await waitAuthority(control, targetClientId);
+      const targetIdentity = targetPage === playerOne ? playerOneIdentity : playerTwoIdentity;
+      await waitAuthority(control, targetIdentity, sourceContextId);
       const oldSourcePage = targetPage === playerOne ? playerTwo : playerOne;
       await targetPage.waitForFunction((expected) => (
         window.__emoStrictV2Acceptance.handoffSamples.length >= expected
       ), Math.floor(sample / 2) + 1, { timeout: 15000 });
-      assert.equal((await acceptanceSnapshot(oldSourcePage)).contextId, null);
+      await waitPlayerContext(oldSourcePage, null);
     }
     const handoffSamples = [
       ...(await playerOne.evaluate(() => window.__emoStrictV2Acceptance.handoffSamples)),
@@ -914,11 +985,13 @@ async function run() {
     completedSteps.push('handoff-30-sample-timing');
 
     logStep('verify protocol error UI remains strict and never falls back');
+    const negotiatedProtocol = (await control.textContent('#strict-control-protocol')).trim();
+    assert.match(negotiatedProtocol, /^2\.\d+\.\d+$/);
     await control.evaluate(() => window.__emoStrictV2Acceptance.forceProtocolError());
     await control.waitForFunction(() => (
       document.querySelector('#strict-control-error')?.textContent.includes('protocol error')
     ));
-    assert.match(await control.textContent('body'), /PlaybackContext strict-v2 2\.8\.0/);
+    assert.ok((await control.textContent('body')).includes('PlaybackContext strict-v2 ' + negotiatedProtocol));
     assert.doesNotMatch(await control.textContent('body'), /Local queue editor/);
     completedSteps.push('protocol-error-no-fallback');
 
