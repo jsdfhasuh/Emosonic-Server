@@ -24,6 +24,7 @@
     <div class="strict-control-metric">
       <span data-i18n-en="Connection" data-i18n-zh="连接">Connection</span>
       <strong id="strict-control-connection">disconnected</strong>
+      <button id="strict-retry-connection" type="button" class="btn btn-sm btn-outline-secondary" hidden data-i18n-en="Retry connection" data-i18n-zh="重试连接">重试连接</button>
     </div>
     <div class="strict-control-metric">
       <span data-i18n-en="Players online" data-i18n-zh="在线播放器">Players online</span>
@@ -40,7 +41,7 @@
   </section>
 
   {% if not emo_web_bootstrap.coreReady %}
-  <div class="alert alert-warning" role="status" data-i18n-en="Realtime control is unavailable until the server enables strict-v2 Core." data-i18n-zh="服务端启用 strict-v2 Core 后才可使用实时控制。">Realtime control is unavailable until the server enables strict-v2 Core.</div>
+  <div id="strict-core-unavailable" class="alert alert-warning" role="status" data-i18n-en="Realtime control is unavailable until the server enables strict-v2 Core." data-i18n-zh="服务端启用 strict-v2 Core 后才可使用实时控制。">Realtime control is unavailable until the server enables strict-v2 Core.</div>
   {% endif %}
   <div class="alert alert-danger d-none" id="strict-control-error" role="alert"></div>
 
@@ -1329,6 +1330,12 @@
   }
 
   function bindUi() {
+    document.getElementById('strict-retry-connection').addEventListener('click', () => {
+      if (state.client?.canRetryConnection) {
+        clearError();
+        try { state.client.retryConnection(); } catch (error) { showError(error.message); }
+      }
+    });
     document.getElementById('strict-library-search').addEventListener('submit', event => {
       event.preventDefault();
       searchLibrary();
@@ -1406,6 +1413,9 @@
         capabilities,
       },
       onState(connectionState, detail) {
+        document.getElementById('strict-retry-connection').hidden = !state.client.canRetryConnection;
+        const unavailable = document.getElementById('strict-core-unavailable');
+        if (unavailable && connectionState === 'ready') unavailable.hidden = true;
         if (['offline', 'disconnected', 'protocol_error'].includes(connectionState)) {
           clearPendingPrepare();
           text('strict-initial-status', '');

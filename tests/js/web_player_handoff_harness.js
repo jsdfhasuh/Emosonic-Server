@@ -103,11 +103,19 @@ async function createPage(options = {}) {
   await vm.runInContext(await fs.readFile(path.join(ROOT, 'supysonic/static/js/emo_strict_v2_client.js'), 'utf8'), context);
   let client;
   const RealClient = context.EmoStrictV2.StrictV2Client;
-  context.EmoStrictV2.PlayerOwnerLock = class { async acquire() { return true; } release() {} };
+  let ownerLock;
+  context.EmoStrictV2.PlayerOwnerLock = class {
+    constructor(config) { this.onLost = config.onLost; ownerLock = this; }
+    async acquire() { this.acquired = true; return true; }
+    release() { this.acquired = false; }
+  };
   context.EmoStrictV2.StrictV2Client = class extends RealClient {
     connect() {
       client = this;
-      this.state = 'ready';
+      this.connectCount = (this.connectCount || 0) + 1;
+      this.bootstrapGeneration += 1;
+      this._notifyState('connected');
+      this._notifyState('ready');
       this.connectionNonce = 'test-physical-nonce';
       this.connectionEpoch = 1;
       this.negotiatedCapabilities = this.registration.capabilities;
@@ -161,6 +169,7 @@ async function createPage(options = {}) {
   return {
     audio, client, sent, store, document, push, flush, advance,
     now: () => now,
+    loseOwnership() { ownerLock.release(); ownerLock.onLost(); },
     snapshot: () => context.__emoStrictV2Acceptance.snapshot(),
     requests: (action) => sent.filter((message) => message.action === action),
     close() { client.disconnect(); timers.clear(); },

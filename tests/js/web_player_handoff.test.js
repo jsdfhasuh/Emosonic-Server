@@ -52,6 +52,42 @@ test('actual page complete proves non-default rate and keeps N+1 provisional', a
   assert.equal(page.snapshot().contextId, prepared.playbackContextId);
 });
 
+for (const outcome of ['seeked', 'cancel', 'disconnect', 'timeout', 'error']) {
+  test(`Handoff waits for a seek still in flight after play resolves: ${outcome}`, async (t) => {
+    const page = await createPage(); t.after(() => page.close());
+    const prepared = prepare();
+    const command = commit(prepared);
+    page.push('playback.prepare', prepared); await page.flush();
+    page.audio.addEventListener('play', () => { page.audio.seeking = true; });
+    page.push('player.play', command); await page.flush(); await page.advance(250);
+    assert.equal(page.audio.paused, false);
+    assert.equal(page.requests('playback.handoff.complete').length, 0);
+    assert.equal(page.requests('playback.handoff.cancel').length, 0);
+    page.audio.dispatch('seeked'); await page.flush();
+    assert.equal(page.requests('playback.handoff.complete').length, 0);
+    if (outcome === 'cancel') {
+      page.push('playback.handoff.cancel', { playbackContextId: prepared.playbackContextId,
+        handoffId: prepared.handoffId, reason: 'user', controlVersion: prepared.controlVersion });
+    } else if (outcome === 'disconnect') page.client.disconnect();
+    else if (outcome === 'error') page.audio.dispatch('error');
+    await page.advance(outcome === 'timeout' ? 1001 : 40);
+    page.audio.seeking = false;
+    page.audio.currentTime = (command.positionMs + 40) / 1000;
+    page.audio.dispatch('seeked'); await page.flush();
+    const proofs = page.requests('playback.handoff.complete');
+    if (outcome === 'seeked') {
+      assert.equal(proofs.length, 1);
+      assert.equal(proofs[0].payload.positionSampledAtServerMs, command.effectiveAtServerMs + 40);
+      assert.equal(proofs[0].payload.positionMs, command.positionMs + 40);
+    } else {
+      assert.equal(proofs.length, 0);
+      assert.equal(page.audio.paused, true);
+      assert.equal(page.requests('playback.handoff.cancel').length,
+        outcome === 'timeout' || outcome === 'error' ? 1 : 0);
+    }
+  });
+}
+
 for (const event of ['cancel', 'disconnect', 'replacement']) {
   test(`prepare metadata await invalidated by ${event}`, async (t) => {
     const wait = deferred(); const page = await createPage({ metaWait: wait }); t.after(() => page.close());

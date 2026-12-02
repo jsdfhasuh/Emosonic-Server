@@ -63,6 +63,7 @@ class WebStrictV2FrontendTestCase(FrontendTestBase):
             self.assertEqual(response.status_code, 200)
             self.assertIn("emo_strict_v2_client.js", response.data)
             self.assertIn("PlaybackContext strict-v2 2.9.0", response.data)
+            self.assertIn('id="strict-retry-connection"', response.data)
             for action in FORBIDDEN_STRICT_ACTIONS:
                 self.assertNotIn(action, response.data)
             self.assertNotIn('"sessionId"', response.data)
@@ -170,7 +171,7 @@ class WebStrictV2FrontendTestCase(FrontendTestBase):
             "suspendTransientFollow('connection lost')",
             "await state.client.request('follow.stop', { sourcePlaybackContextId });",
             "suspendTransientFollow('stop failed')",
-            "if (!state.followingContextId) await applyContext(response.payload.playbackContext)",
+            "if (!state.followingContextId && !keepLocalMediaDuringHandshake(context)) await applyContext(context)",
         ):
             self.assertIn(evidence, response.data)
         self.assertNotIn(

@@ -5,7 +5,7 @@
 ## 1. 全局壳子、现有缺陷与安全止血 (`web-shell-and-theme` / `web-admin-and-metadata` / `web-playlists-and-discovery`)
 
 - [ ] 1.1 `layout.html` 保留 6 个日常入口（概览、播放器、歌单、推荐、点歌板、控制台），管理员独立管理菜单（设备、元数据、文件夹、用户、任务、按 `mount_emosonic` 展示日志）。实际 URL 使用 `url_for`，保留直接打开空闲播放器/控制台的入口。统一首屏主题/语言引导、精确主题控件选择器、`emosonic:language-change` 文本更新通知，保留 `getLanguage` / `i18nText` 与原存储键。
-- [ ] 1.2 `/player`、`/control` 分别固定渲染 `player_strict_v2.html`、`control_strict_v2.html`，移除其他播放/控制模板及其模式切换链接。清理 `_emo_web_protocol()`、`emo_web_realtime_protocol` 的默认项/示例和 URL 协议选择分支。已有配置值或书签里的 `protocol` 参数均不影响页面选择。两页的 `_emo_browser_bootstrap()` 统一声明 `strict_v2`，保留浏览器凭据、CSRF、注册 ACK、核心就绪检查和各可选能力门禁。接入失败时页面显示原因和重试入口，不发送播放命令。
+- [x] 1.2 `/player`、`/control` 分别固定渲染 `player_strict_v2.html`、`control_strict_v2.html`，移除其他播放/控制模板及其模式切换链接。清理 `_emo_web_protocol()`、`emo_web_realtime_protocol` 的默认项/示例和 URL 协议选择分支。已有配置值或书签里的 `protocol` 参数均不影响页面选择。两页的 `_emo_browser_bootstrap()` 统一声明 `strict_v2`，保留浏览器凭据、CSRF、注册 ACK、核心就绪检查和各可选能力门禁。接入失败时页面显示原因和重试入口，不发送播放命令。
 - [ ] 1.3 修复 `.table-responsive` 横向滚动、卡片重复边框/阴影、深色模式按钮/表格/输入框/自定义卡片、中文可读性与 Bootstrap 弹窗遮挡。复用 Bootstrap 主题变量和已有状态样式，不建立新全站图标/Token 体系。`supysonic.js` 只对确认 modal 绑定确认目标，处理缺失 `relatedTarget` 或 `.btn-ok`；统一非阻塞 Toast 与带目标对象名的确认。保留现有复制工具，有问题才修。
 - [ ] 1.4 获取可信的 Socket.IO 4.7.5 静态发布资产及许可，保存至现有 static 目录，替换网页播放器和控制台的 CDN 引用。核对 `MANIFEST.in`/构建与部署包可提供资源，局域网无 CDN 时验证 V2 连接。
 - [ ] 1.5 优先修复 `frontend/playlist.py` 私有歌单详情/导出权限，普通列表排除系统情绪歌单（沿用现有推荐/情绪分类函数）；隐藏未实现导入入口并友好处理原路由。明确 Web 读策略 owner/public/admin，Web 写 owner-only，系统生成歌单仅通过授权专用入口播放/保存副本；保持既有 Subsonic API 权限语义。

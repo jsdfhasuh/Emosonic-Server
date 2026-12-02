@@ -265,6 +265,22 @@
       }
     }
 
+    get canRetryConnection() {
+      return ['disconnected', 'offline', 'protocol_error'].includes(this.state);
+    }
+
+    retryConnection() {
+      if (!this.canRetryConnection) return false;
+      this._notifyState('connecting');
+      try {
+        this.connect();
+        return true;
+      } catch (error) {
+        this._notifyState('offline', error);
+        throw error;
+      }
+    }
+
     connect() {
       if (!this.ioFactory) {
         throw new Error('Socket.IO client factory is unavailable');

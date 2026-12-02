@@ -828,7 +828,7 @@ test('registration requires the fixed remote volume capability field', () => {
   );
 });
 
-test('bootstrap fetches a fresh browser OTP and reaches ready with exact registration', async () => {
+async function verifyBootstrapReconnect(reconnect) {
   const socket = new FakeSocket();
   let credentialCalls = 0;
   const states = [];
@@ -946,9 +946,17 @@ test('bootstrap fetches a fresh browser OTP and reaches ready with exact registr
   client.rememberSubscription('ctx-closed');
   client.rememberSubscription('ctx-1');
   assert.equal(client.nextClientSeq(), 1);
-  socket.connected = false;
-  socket.trigger('disconnect', 'network');
-  socket.connect();
+  assert.equal(client.retryConnection(), false);
+  if (reconnect === 'manual retry') {
+    client._protocolError('unexpected response');
+    assert.equal(client.state, 'protocol_error');
+    assert.equal(client.retryConnection(), true);
+    assert.equal(client.retryConnection(), false);
+  } else {
+    socket.connected = false;
+    socket.trigger('disconnect', 'network');
+    socket.connect();
+  }
   await waitFor(() => socket.sent.length === 7, 'reconnect auth request');
   const reconnectAuth = socket.sent[6];
   assert.equal(reconnectAuth.payload.p, 'browser-otp:credential-2');
@@ -1056,7 +1064,12 @@ test('bootstrap fetches a fresh browser OTP and reaches ready with exact registr
   assert.equal(client.nextClientSeq(), 1);
   assert.equal(JSON.stringify(debug).includes('browser-otp:'), false);
   client.disconnect();
-});
+}
+
+for (const reconnect of ['automatic', 'manual retry']) {
+  test(`bootstrap fetches a fresh browser OTP and reaches ready after ${reconnect}`,
+    () => verifyBootstrapReconnect(reconnect));
+}
 
 test('context cursors are canonical and physical reconnect resets clientSeq', () => {
   let monotonicMs = 100;
