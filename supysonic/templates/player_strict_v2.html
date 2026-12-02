@@ -38,6 +38,9 @@
     <span id="strict-broadcast-state">no broadcast</span>
     <span id="strict-handoff-state">no handoff</span>
   </div>
+  {% if not emo_web_bootstrap.coreReady %}
+  <div class="alert alert-warning" role="status" data-i18n-en="Realtime control is unavailable until the server enables strict-v2 Core." data-i18n-zh="服务端启用 strict-v2 Core 后才可使用实时控制。">Realtime control is unavailable until the server enables strict-v2 Core.</div>
+  {% endif %}
   <div class="alert alert-danger d-none" id="strict-player-error" role="alert"></div>
   <div class="alert alert-warning d-none" id="strict-owner-warning" role="alert">网页播放器已在另一个标签页运行。</div>
 

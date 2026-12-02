@@ -152,12 +152,6 @@ Configuration relative to the HTTP server.
 
    Defaults to ``on``.
 
-``emo_web_realtime_protocol``
-   Selects the realtime client rendered by both :file:`/player` and
-   :file:`/control`. The only accepted values are ``legacy`` and ``strict_v2``.
-   Invalid values fail back to the explicit legacy page; a strict-v2 protocol
-   failure never causes an automatic runtime downgrade. Defaults to ``legacy``.
-
 ``emo_strict_v2_allow_local_test_evidence``
    Deprecated compatibility setting. It no longer affects connection or
    capability negotiation. Defaults to ``off``.
@@ -247,8 +241,6 @@ Sample configuration::
    ; Enable the administrative web interface. Default: on
    ;mount_webui = on
 
-   ; Render both /player and /control with legacy or strict-v2 realtime logic.
-   ;emo_web_realtime_protocol = legacy
 
    ; Deprecated compatibility setting; does not affect capability negotiation.
    ;emo_strict_v2_allow_local_test_evidence = off

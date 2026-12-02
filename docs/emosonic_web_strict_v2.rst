@@ -1,17 +1,10 @@
 EmoSonic strict-v2 web player and control console
 ==================================================
 
-The ``/player`` and ``/control`` pages can use the PlaybackContext strict-v2
-``2.8.0`` protocol. Both pages are switched together with:
-
-.. code-block:: ini
-
-   [webapp]
-   emo_web_realtime_protocol = strict_v2
-
-The default remains ``legacy`` so deployment is explicit. A strict-v2 error is
-shown in the page and closes that connection; the browser does not resend a
-legacy request automatically.
+The ``/player`` and ``/control`` pages use PlaybackContext strict-v2. The
+player registers the player role and the control console registers the
+controller role. Both pages show when Core is unavailable. Registration and
+negotiated capabilities determine which realtime operations are available.
 
 Shared client
 -------------
@@ -90,7 +83,7 @@ Verification
 The request inventory lives in
 :file:`tests/fixtures/emo_web_strict_v2/requests.json`. Python integration tests
 exercise browser OTP, exact web registration and Core routing, Context binding
-isolation, page switching, and legacy retention. Node's built-in test runner
+isolation and V2-only page routing. Node's built-in test runner
 executes the real shared JavaScript state machine without third-party npm
 dependencies.
 

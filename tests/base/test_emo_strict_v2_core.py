@@ -970,9 +970,9 @@ class StrictV2CoreTestCase(unittest.TestCase):
             wraps=emo_ws._register_device,
         ) as register_device, mock.patch.object(
             emo_ws,
-            "_broadcast_clients",
-            side_effect=RuntimeError("injected post-ACK device-list failure"),
-        ) as broadcast_clients:
+            "_emit_strict_broadcast_participant_registration",
+            side_effect=RuntimeError("injected post-ACK replay failure"),
+        ) as push:
             first = self.register(
                 client,
                 "register-post-ack-failure",
@@ -988,7 +988,7 @@ class StrictV2CoreTestCase(unittest.TestCase):
         self.assertEqual([message["action"] for message in retry], ["system.ack"])
         self.assertEqual(retry[0], first[0])
         self.assertEqual(register_device.call_count, 1)
-        self.assertEqual(broadcast_clients.call_count, 1)
+        self.assertEqual(push.call_count, 1)
 
     def test_reused_register_request_id_with_different_payload_conflicts(self):
         client = self.connect()
@@ -4203,7 +4203,7 @@ class StrictV2CoreTestCase(unittest.TestCase):
     def test_context_list_requires_negotiated_playback_context_capability(self):
         client = self.connect()
         self.authenticate(client)
-        self.register(
+        registration = self.register(
             client,
             "register-legacy-controller",
             {
@@ -4215,6 +4215,7 @@ class StrictV2CoreTestCase(unittest.TestCase):
             },
         )
 
+        self.assertEqual(registration[0]["payload"]["code"], "bad_request")
         response = self.emit_strict(
             client,
             "state",
@@ -4226,7 +4227,7 @@ class StrictV2CoreTestCase(unittest.TestCase):
             },
         )
 
-        self.assertEqual(response[0]["payload"]["code"], "capability_required")
+        self.assertEqual(response[0]["payload"]["code"], "unauthorized")
         self.assertNotIn("connectionNonce", response[0])
 
     def test_binding_events_fan_out_to_same_user_strict_controllers_only(self):

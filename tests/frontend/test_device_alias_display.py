@@ -1,7 +1,7 @@
 import unittest
 from pathlib import Path
 
-from supysonic.db import User
+from supysonic.db import EmoDevicePlaybackState, EmoPlaybackContext, User
 from supysonic.emo.ws_state import get_state
 
 from .frontendtestbase import FrontendTestBase
@@ -14,49 +14,32 @@ def read_project_file(*parts):
     return (ROOT.joinpath(*parts)).read_text(encoding="utf-8")
 
 
-def clear_emo_state():
-    state = get_state()
-    state._sessions.clear()
-    state._client_to_sid.clear()
-    state._clients.clear()
-    state._queues.clear()
-    state._local_queues.clear()
-    state._playback_states.clear()
-    state._playback_timelines.clear()
-    state._session_subscriptions.clear()
-    state._broadcasts.clear()
-    state._broadcast_participants.clear()
-    state._broadcast_playback_states.clear()
-    state._client_active_broadcast.clear()
-    state._follow_relationships.clear()
-
-
 class DeviceAliasDisplayTestCase(FrontendTestBase):
     def setUp(self):
         super().setUp()
-        clear_emo_state()
         alice = User.get(User.name == "alice")
         with self.client.session_transaction() as session:
             session["userid"] = str(alice.id)
 
-    def tearDown(self):
-        clear_emo_state()
-        super().tearDown()
-
-    def test_devices_page_prefers_alias_for_visible_device_name(self):
+    def register_device(self, name="alice"):
+        sid = f"sid-{name}"
+        get_state().register_session(sid)
+        self.addCleanup(get_state().unregister_session, sid)
         get_state().register_client(
-            "sid-player-1",
+            sid,
             "player-1",
             {
-                "userName": "alice",
+                "userName": name,
                 "deviceName": "Windows Player",
                 "alias": "\u5ba2\u5385\u64ad\u653e\u5668",
                 "roles": ["player"],
-                "sessionId": "sess-main",
+                "deviceSessionId": "device-main",
                 "capabilities": {},
             },
         )
 
+    def test_devices_page_prefers_alias_for_visible_device_name(self):
+        self.register_device()
         response = self.client.get("/devices")
 
         self.assertEqual(response.status_code, 200)
@@ -65,64 +48,46 @@ class DeviceAliasDisplayTestCase(FrontendTestBase):
             response.data,
         )
 
-    def test_control_template_uses_alias_display_helper(self):
-        template = read_project_file("supysonic", "templates", "control.html")
-
-        self.assertIn("function getDeviceDisplayName(device)", template)
-        self.assertIn("return alias || deviceName || clientId || '-';", template)
-        self.assertIn(
-            "target ? getDeviceDisplayName(target) : '-'",
-            template,
+    def test_monitor_matches_active_contexts_and_feedback_to_the_physical_device(self):
+        for user in ("alice", "bob"):
+            self.register_device(user)
+        for context_id, user, device, lifecycle in (
+            ("alice-one", "alice", "device-main", "active"),
+            ("alice-two", "alice", "device-main", "active"),
+            ("alice-closed", "alice", "device-main", "closed"),
+            ("wrong-device", "alice", "other-device", "active"),
+            ("bob-one", "bob", "device-main", "active"),
+        ):
+            EmoPlaybackContext.create(
+                playback_context_id=context_id, user_name=user, authority_client_id="player-1",
+                authority_device_session_id=device, lifecycle=lifecycle, queue_json='["missing-track"]',
+            )
+        EmoDevicePlaybackState.create(
+            playback_context_id="alice-one", owner_client_id="player-1", user_name="alice",
+            device_session_id="device-main", state="playing", track_id="missing-track",
+            position_ms=1250, context_epoch=1, applied_control_version=1, client_seq=1,
         )
-        self.assertIn(
-            "const displayName = getDeviceDisplayName(device);",
-            template,
+        response = self.client.get("/devices/data")
+        self.assertEqual(response.status_code, 200)
+        rows = {row["userName"]: row for row in response.json["devices"]}
+        self.assertEqual(response.json["summary"]["activeContexts"], 3)
+        self.assertEqual(response.json["summary"]["playingDevices"], 1)
+        self.assertEqual(rows["alice"]["positionMs"], 1250)
+        self.assertIsNone(rows["bob"]["state"])
+        self.assertEqual(
+            [c["playbackContextId"] for c in rows["alice"]["contexts"]],
+            ["alice-one", "alice-two"],
         )
+        self.assertEqual(rows["bob"]["contexts"][0]["playbackContextId"], "bob-one")
+        self.assertEqual(rows["alice"]["contexts"][0]["queueEntries"],
+                         [{"label": "missing-track", "isCurrent": True}])
+        self.assertNotIn("sessionId", rows["alice"])
+        self.assertNotIn("localQueueCount", rows["alice"])
 
-    def test_control_template_exposes_follow_playback_panel(self):
-        template = read_project_file("supysonic", "templates", "control.html")
-
-        self.assertIn('id="control-follow-panel"', template)
-        self.assertIn("function startFollowPlayback()", template)
-        self.assertIn("function renderFollowPanel()", template)
-        self.assertIn("action: 'follow.start'", template)
-        self.assertIn("sourceClientId: target.clientId", template)
-        self.assertIn("action: 'follow.stop'", template)
-        self.assertIn("payload.sourceClientId === controlState.follow.followSourceClientId", template)
-        self.assertIn("clientId: controlState.selectedClientId", template)
-        self.assertIn("pendingFollow", template)
-        self.assertIn("message.requestId === controlState.pendingFollow.requestId", template)
-        self.assertIn("sendSessionAction('session.unsubscribe', offlineFollowSessionId)", template)
-
-    def test_control_template_exposes_broadcast_playback_panel(self):
-        template = read_project_file("supysonic", "templates", "control.html")
-
-        self.assertIn('id="control-broadcast-panel"', template)
-        self.assertIn("roles: ['controller']", template)
-        self.assertIn("function startBroadcastPlayback(targetMode)", template)
-        self.assertIn("function renderBroadcastPanel()", template)
-        self.assertIn("function sendBroadcastQueueSync()", template)
-        self.assertIn("function sendBroadcastPlayItem(index)", template)
-        self.assertIn("sendBroadcastMessage('broadcast.start', 'command', payload)", template)
-        self.assertIn("startBroadcastPlayback('allOnlinePlayers')", template)
-        self.assertIn("startBroadcastPlayback('selectedClients')", template)
-        self.assertIn("baseControlVersion: controlState.broadcast.broadcast?.controlVersion", template)
-        self.assertIn("baseVersion: controlState.broadcast.broadcast?.version", template)
-        self.assertIn("baseQueueRevision: currentQueue?.queueRevision", template)
-        self.assertIn("sendBroadcastTransport('broadcast.seek', { positionMs })", template)
-
-    def test_control_template_session_queue_sync_uses_selected_player_owner(self):
-        template = read_project_file("supysonic", "templates", "control.html")
-        start = template.index("function sendQueueSync()")
-        end = template.index("function sendLocalQueue()", start)
-        body = template[start:end]
-
-        self.assertIn(
-            "!controlState.selectedSessionId || !controlState.selectedClientId",
-            body,
-        )
-        self.assertIn("clientId: controlState.selectedClientId", body)
-        self.assertIn("baseQueueRevision: currentQueue?.queueRevision", body)
+    def test_control_lists_players_by_alias(self):
+        response = self.client.get("/control")
+        self.assertIn("device?.alias?.trim() || device?.deviceName?.trim()", response.data)
+        self.assertIn("name.textContent = displayName(device)", response.data)
 
     def test_devices_template_uses_alias_display_helper_for_refreshes(self):
         template = read_project_file("supysonic", "templates", "devices.html")

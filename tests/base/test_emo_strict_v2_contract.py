@@ -8,7 +8,6 @@ from supysonic.emo.strict_v2_contract import (
     STRICT_OUTPUT_ACTIONS,
     StrictOutputValidationError,
     StrictRequestValidationError,
-    is_strict_registration_request,
     validate_strict_output,
     validate_strict_request,
 )
@@ -854,16 +853,6 @@ class StrictV2ContractTestCase(unittest.TestCase):
             validate_strict_request(request)
 
         self.assertEqual(context.exception.code, "not_supported")
-
-    def test_identifies_strict_registration_without_accepting_other_messages(self):
-        self.assertTrue(is_strict_registration_request(self._register_request()))
-        login = {
-            "type": "auth",
-            "action": "auth.login",
-            "requestId": "auth-1",
-            "payload": {"u": "alice", "p": "secret"},
-        }
-        self.assertFalse(is_strict_registration_request(login))
 
     def _output(self, msg_type, action, payload, request_id=None):
         message = {

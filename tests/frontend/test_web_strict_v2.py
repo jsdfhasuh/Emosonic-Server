@@ -25,10 +25,6 @@ class WebStrictV2FrontendTestCase(FrontendTestBase):
         super().setUp()
         self._login("alice", "Alic3")
 
-    def set_protocol(self, protocol):
-        with self.app_context():
-            current_app.config["WEBAPP"]["emo_web_realtime_protocol"] = protocol
-
     def set_optional_profiles(self, enabled):
         with self.app_context():
             current_app.config["WEBAPP"].update(
@@ -61,18 +57,7 @@ class WebStrictV2FrontendTestCase(FrontendTestBase):
                 if path:
                     os.remove(path)
 
-    def test_legacy_mode_remains_default_and_uses_browser_credential(self):
-        player = self.client.get("/player")
-        control = self.client.get("/control")
-        self.assertIn("'queue.local.get'", player.data)
-        self.assertIn("'session.subscribe'", control.data)
-        self.assertIn("authPasswordUrl", player.data)
-        self.assertIn("oneTimePassword", player.data)
-        self.assertIn("authPasswordUrl", control.data)
-        self.assertNotIn("payload: {}", player.data[player.data.index("async function authenticateBrowserSocket"):])
-
     def test_strict_mode_renders_shared_client_without_legacy_action_surface(self):
-        self.set_protocol("strict_v2")
         for path in ("/player", "/control"):
             response = self.client.get(path)
             self.assertEqual(response.status_code, 200)
@@ -84,31 +69,29 @@ class WebStrictV2FrontendTestCase(FrontendTestBase):
             self.assertNotIn('"sourceSessionId"', response.data)
             self.assert_inline_scripts_parse(response.data)
 
-    def test_ready_core_selects_modern_control_without_changing_local_player(self):
-        self.set_protocol("legacy")
+    def test_retired_selectors_cannot_restore_the_old_protocol(self):
+        with self.app_context():
+            current_app.config["WEBAPP"]["emo_web_realtime_protocol"] = "legacy"
+        for path in ("/player?protocol=legacy", "/control?protocol=legacy"):
+            response = self.client.get(path)
+            self.assertEqual(response.status_code, 200)
+            self.assertIn("emo_strict_v2_client.js", response.data)
+            self.assertIn("Realtime control is unavailable", response.data)
+            self.assertNotIn("?protocol=", response.data)
+            for action in FORBIDDEN_STRICT_ACTIONS:
+                self.assertNotIn(action, response.data)
+
+    def test_ready_core_exposes_context_controls(self):
         with self.app_context():
             current_app.config["WEBAPP"]["emo_strict_v2_core_enabled"] = True
-
         response = self.client.get("/control")
-        self.assertIn('id="strict-control-root"', response.data)
-        self.assertIn("/control?protocol=legacy", response.data)
+        self.assertNotIn("Realtime control is unavailable", response.data)
         self.assertIn('data-search-url="/player/search"', response.data)
         self.assertIn("initialQueueSongIds: ids", response.data)
         self.assertIn("playback.context.prepared", response.data)
         self.assertIn('id="strict-initial-submit"', response.data)
-        legacy = self.client.get("/control?protocol=legacy")
-        self.assertIn("'session.subscribe'", legacy.data)
-        self.assertIn("/control?protocol=strict_v2", legacy.data)
-        self.assertIn("'queue.local.get'", self.client.get("/player").data)
-
-    def test_disabled_core_leaves_legacy_control_as_the_only_mode(self):
-        self.set_protocol("legacy")
-        response = self.client.get("/control?protocol=strict_v2")
-        self.assertIn("'session.subscribe'", response.data)
-        self.assertNotIn('id="strict-control-root"', response.data)
 
     def test_strict_player_exposes_context_follow_broadcast_handoff_and_owner_lock(self):
-        self.set_protocol("strict_v2")
         response = self.client.get("/player")
         for evidence in (
             "new api.PlayerOwnerLock",
@@ -156,7 +139,6 @@ class WebStrictV2FrontendTestCase(FrontendTestBase):
         self.assertIn("broadcast.status", response.data)
 
     def test_strict_player_loads_primary_track_and_syncs_first_queue_item(self):
-        self.set_protocol("strict_v2")
 
         response = self.client.get("/player")
 
@@ -175,7 +157,6 @@ class WebStrictV2FrontendTestCase(FrontendTestBase):
         )
 
     def test_strict_player_recovers_durable_follow_before_context_and_stops_reliably(self):
-        self.set_protocol("strict_v2")
         response = self.client.get("/player")
 
         self.assertEqual(response.status_code, 200)
@@ -216,7 +197,6 @@ class WebStrictV2FrontendTestCase(FrontendTestBase):
         )
 
     def test_strict_control_uses_context_cursor_and_disables_unsupported_operations(self):
-        self.set_protocol("strict_v2")
         response = self.client.get("/control")
         for evidence in (
             "fetchContextBindings",
@@ -245,7 +225,6 @@ class WebStrictV2FrontendTestCase(FrontendTestBase):
         self.assertIn('"broadcast": false', response.data)
 
     def test_strict_control_renders_professional_workspace_and_contextless_diagnostics(self):
-        self.set_protocol("strict_v2")
         response = self.client.get("/control")
 
         self.assertEqual(response.status_code, 200)
@@ -271,19 +250,12 @@ class WebStrictV2FrontendTestCase(FrontendTestBase):
         self.assertIn('aria-current="page"', response.data)
 
     def test_optional_web_profiles_require_explicit_configuration(self):
-        self.set_protocol("strict_v2")
         self.set_optional_profiles(True)
         player = self.client.get("/player")
         control = self.client.get("/control")
         for profile in ('"broadcast": true', '"follow": true', '"handoff": true'):
             self.assertIn(profile, player.data)
         self.assertIn('"broadcast": true', control.data)
-
-    def test_invalid_protocol_value_falls_back_to_explicit_legacy_mode(self):
-        self.set_protocol("future")
-        response = self.client.get("/player")
-        self.assertIn("'queue.local.get'", response.data)
-        self.assertNotIn("emo_strict_v2_client.js", response.data)
 
 
 if __name__ == "__main__":

@@ -107,7 +107,6 @@ def create_acceptance_application(state_dir: Path, port: int):
             "emo_strict_v2_follow_enabled": True,
             "emo_strict_v2_handoff_enabled": True,
             "emo_strict_v2_broadcast_enabled": True,
-            "emo_web_realtime_protocol": "strict_v2",
             "emo_web_strict_v2_follow_enabled": True,
             "emo_web_strict_v2_handoff_enabled": True,
             "emo_web_strict_v2_broadcast_enabled": True,

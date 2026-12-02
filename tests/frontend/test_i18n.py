@@ -46,7 +46,7 @@ class I18nTemplateTestCase(unittest.TestCase):
             "adduser.html": ("新增用户", "data-i18n-attr=\"placeholder\""),
             "addfolder.html": ("新增文件夹", "媒体根目录"),
             "admin-tasks.html": ("后台任务", 'data-i18n-en="just now"'),
-            "control.html": ("控制台", "i18nText('No player selected.'"),
+            "control_strict_v2.html": ("控制台", 'data-i18n-en="Selected target"'),
             "devices.html": ("设备", 'i18nText("No devices connected."'),
             "shares.html": ("分享", "setCopyButtonLabel('Copied'"),
             "metadata-workspace.html": ("元数据", "data-i18n-en=\"Inbox\""),

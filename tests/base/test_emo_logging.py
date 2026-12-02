@@ -1,15 +1,19 @@
 import io
+import logging
 import os
 import shutil
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
 from supysonic.db import release_database
 from supysonic.emo.ws import socketio
+from supysonic.logging_manager import _close_managed_handlers
 from supysonic.managers.user import UserManager
 from supysonic.web import create_application
 
+from tests.base.test_emo_ws import STRICT_V2_CAPABILITIES
 from tests.testbase import TestConfig
 
 
@@ -23,6 +27,9 @@ class EmoLoggingTestCase(unittest.TestCase):
         self.config.WEBAPP["log_dir"] = self._dir
         self.config.WEBAPP["log_level"] = "INFO"
         self.config.WEBAPP["mount_emosonic"] = True
+        self.config.WEBAPP["emo_strict_v2_core_enabled"] = True
+        self.config.WEBAPP["emo_development_mode"] = True
+        self.config.WEBAPP["emo_strict_v2_allow_local_test_evidence"] = True
         self.uploadDir = os.path.join(self._dir, "uploaded-emo-logs")
         self.config.WEBAPP["emo_log_upload_dir"] = self.uploadDir
         self.app = create_application(self.config)
@@ -36,6 +43,7 @@ class EmoLoggingTestCase(unittest.TestCase):
             if client.is_connected(namespace="/emo"):
                 client.disconnect(namespace="/emo")
         release_database()
+        _close_managed_handlers(logging.getLogger("supysonic"))
         shutil.rmtree(self._dir)
         os.close(self._db[0])
         os.remove(self._db[1])
@@ -44,80 +52,49 @@ class EmoLoggingTestCase(unittest.TestCase):
         with open(os.path.join(self._dir, "emo.log"), "r", encoding="utf-8") as f:
             return f.read()
 
-    def connectDevice(self, userName, password, clientId, sessionId, roles):
+    def request(self, client, kind, action, request_id, payload):
+        client.emit("message", {
+            "type": kind, "action": action, "requestId": request_id,
+            "payload": payload,
+        }, namespace="/emo")
+        messages = []
+        for event in client.get_received("/emo"):
+            if event["name"] == "message":
+                args = event["args"]
+                messages.append(args[0] if isinstance(args, list) else args)
+        return messages
+
+    def connect_device(self, client_id="player-1", roles=("player",)):
         client = socketio.test_client(self.app, namespace="/emo", flask_test_client=self.http_client)
         self.clients.append(client)
-
-        client.emit(
-            "message",
-            {
-                "type": "auth",
-                "action": "auth.login",
-                "requestId": f"auth-{clientId}",
-                "payload": {"u": userName, "p": password},
-            },
-            namespace="/emo",
-        )
-        client.get_received("/emo")
-
-        client.emit(
-            "message",
-            {
-                "type": "device",
-                "action": "device.register",
-                "requestId": f"register-{clientId}",
-                "payload": {
-                    "clientId": clientId,
-                    "deviceName": clientId,
-                    "roles": roles,
-                    "sessionId": sessionId,
-                },
-            },
-            namespace="/emo",
-        )
-        client.get_received("/emo")
+        auth = self.request(client, "auth", "auth.login", "auth-" + client_id, {
+            "u": "alice", "p": "Alic3",
+        })
+        self.assertEqual(auth[0]["action"], "system.ack")
+        replies = self.request(client, "device", "device.register", "register-" + client_id, {
+            "clientId": client_id, "deviceName": client_id, "roles": list(roles),
+            "deviceSessionId": "device:" + client_id,
+            "capabilities": STRICT_V2_CAPABILITIES,
+        })
+        self.assertTrue(any(
+            msg["action"] == "system.ack" and msg["payload"]["action"] == "device.register"
+            for msg in replies
+        ), replies)
         return client
 
+    def ensure_context(self, player):
+        replies = self.request(player, "command", "playback.context.ensure", "ensure", {
+            "deviceSessionId": "device:player-1", "queueSongIds": ["private-song"],
+            "currentIndex": 0, "positionMs": 0, "state": "paused",
+        })
+        return next(msg["payload"] for msg in replies if msg["action"] == "playback.context.ensure")
+
     def test_logs_auth_login_and_device_register_to_emo_log(self):
-        client = socketio.test_client(self.app, namespace="/emo", flask_test_client=self.http_client)
-        self.clients.append(client)
-
-        client.emit(
-            "message",
-            {
-                "type": "auth",
-                "action": "auth.login",
-                "requestId": "auth-1",
-                "payload": {"u": "alice", "p": "Alic3"},
-            },
-            namespace="/emo",
-        )
-        client.get_received("/emo")
-
-        client.emit(
-            "message",
-            {
-                "type": "device",
-                "action": "device.register",
-                "requestId": "register-1",
-                "payload": {
-                    "clientId": "player-1",
-                    "deviceName": "player-1",
-                    "roles": ["player"],
-                    "sessionId": "sess-1",
-                },
-            },
-            namespace="/emo",
-        )
-        client.get_received("/emo")
-
+        self.connect_device()
         content = self.readEmoLog()
-
-        self.assertIn("emo event=auth_login result=success user=alice client_request_id=auth-1", content)
-        self.assertIn(
-            "emo event=device_register result=success user=alice client_id=player-1 session_id=sess-1 roles=player client_request_id=register-1",
-            content,
-        )
+        self.assertIn("emo event=auth_login result=success user=alice client_request_id=auth-player-1", content)
+        self.assertIn("emo event=device_register result=success", content)
+        self.assertIn("client_request_id=register-player-1", content)
         self.assertNotIn("Alic3", content)
 
     def test_logs_failed_auth_without_password(self):
@@ -249,100 +226,19 @@ class EmoLoggingTestCase(unittest.TestCase):
         self.assertIn("result=not_found", content)
         self.assertIn("filename=missing.log", content)
 
-    def test_logs_session_subscribe_and_unsubscribe(self):
-        self.connectDevice("alice", "Alic3", "player-1", "sess-1", ["player"])
-        observer = self.connectDevice("alice", "Alic3", "observer-1", "observer-room", ["controller"])
-
-        observer.emit(
-            "message",
-            {
-                "type": "state",
-                "action": "session.subscribe",
-                "requestId": "subscribe-1",
-                "payload": {"sessionId": "sess-1"},
-            },
-            namespace="/emo",
-        )
-        observer.get_received("/emo")
-
-        observer.emit(
-            "message",
-            {
-                "type": "state",
-                "action": "session.unsubscribe",
-                "requestId": "unsubscribe-1",
-                "payload": {"sessionId": "sess-1"},
-            },
-            namespace="/emo",
-        )
-        observer.get_received("/emo")
-
-        content = self.readEmoLog()
-
-        self.assertIn("emo event=session_subscribe", content)
-        self.assertIn("client_request_id=subscribe-1", content)
-        self.assertIn("session_id=sess-1", content)
-        self.assertIn("client_id=observer-1", content)
-        self.assertIn("emo event=session_unsubscribe", content)
-        self.assertIn("client_request_id=unsubscribe-1", content)
-
-    def test_logs_control_forward_summary(self):
-        self.connectDevice("alice", "Alic3", "player-1", "sess-1", ["player"])
-        controller = self.connectDevice("alice", "Alic3", "controller-1", "sess-1", ["controller"])
-
-        controller.emit(
-            "message",
-            {
-                "type": "command",
-                "action": "player.pause",
-                "requestId": "pause-1",
-                "targetClientId": "player-1",
-                "payload": {"sessionId": "sess-1"},
-            },
-            namespace="/emo",
-        )
-        controller.get_received("/emo")
-
-        content = self.readEmoLog()
-
-        self.assertIn("emo event=control_forward", content)
-        self.assertIn("action=player.pause", content)
-        self.assertIn("source_client_id=controller-1", content)
-        self.assertIn("target_client_id=player-1", content)
-        self.assertIn("client_request_id=pause-1", content)
-
-    def test_logs_queue_local_set_summary_without_song_ids(self):
-        self.connectDevice("alice", "Alic3", "player-1", "sess-1", ["player"])
-        controller = self.connectDevice("alice", "Alic3", "controller-1", "sess-1", ["controller"])
-
-        controller.emit(
-            "message",
-            {
-                "type": "state",
-                "action": "queue.local.set",
-                "requestId": "local-set-1",
-                "payload": {
-                    "sessionId": "sess-1",
-                    "queueSongIds": ["song-1", "song-2"],
-                    "currentIndex": 1,
-                    "positionMs": 0,
-                },
-            },
-            namespace="/emo",
-        )
-        controller.get_received("/emo")
-
-        content = self.readEmoLog()
-
-        self.assertIn("emo event=queue_local_set", content)
-        self.assertIn("queue_size=2", content)
-        self.assertIn("current_index=1", content)
-        self.assertIn("position_ms=0", content)
-        self.assertIn("session_id=sess-1", content)
-        self.assertIn("source_client_id=controller-1", content)
-        self.assertIn("client_request_id=local-set-1", content)
-        self.assertNotIn("song-1", content)
-        self.assertNotIn("song-2", content)
+    def test_logs_context_subscription_and_unsubscription(self):
+        context = self.ensure_context(self.connect_device())
+        observer = self.connect_device("observer", ("controller",))
+        for action in ("subscribe", "unsubscribe"):
+            messages = self.request(observer, "state", "playback.context." + action, action, {
+                "playbackContextId": context["playbackContextId"],
+            })
+            self.assertTrue(any(msg["action"] == "system.ack" for msg in messages), messages)
+            line = next(line for line in self.readEmoLog().splitlines()
+                        if "event=playback_context_" + action + " " in line)
+            self.assertIn("result=success", line)
+            self.assertIn("source_client_id=observer", line)
+            self.assertIn("client_request_id=" + action, line)
 
     def test_logs_bad_message_when_action_is_missing(self):
         client = socketio.test_client(self.app, namespace="/emo", flask_test_client=self.http_client)
@@ -375,8 +271,7 @@ class EmoLoggingTestCase(unittest.TestCase):
                 "type": "command",
                 "action": "player.pause",
                 "requestId": "unauthorized-1",
-                "targetClientId": "player-1",
-                "payload": {"sessionId": "sess-1"},
+                "payload": {"playbackContextId": "test-context", "baseControlVersion": 1},
             },
             namespace="/emo",
         )
@@ -390,7 +285,7 @@ class EmoLoggingTestCase(unittest.TestCase):
         self.assertIn("client_request_id=unauthorized-1", content)
 
     def test_logs_unsupported_action(self):
-        controller = self.connectDevice("alice", "Alic3", "controller-1", "sess-1", ["controller"])
+        controller = self.connect_device("controller-1", ("controller",))
 
         controller.emit(
             "message",
@@ -406,198 +301,59 @@ class EmoLoggingTestCase(unittest.TestCase):
 
         content = self.readEmoLog()
 
-        self.assertIn("emo event=unsupported_action", content)
+        self.assertIn("emo event=strict_v2_contract_rejected result=not_supported", content)
         self.assertIn("action=player.shuffleEverything", content)
         self.assertIn("client_request_id=unsupported-1", content)
 
-    def test_logs_playback_update_summary(self):
-        player = self.connectDevice("alice", "Alic3", "player-1", "sess-1", ["player"])
-
-        player.emit(
-            "message",
-            {
-                "type": "event",
-                "action": "playback.update",
-                "requestId": "playback-1",
-                "payload": {
-                    "sessionId": "sess-1",
-                    "state": "paused",
-                    "trackId": "track-1",
-                    "positionMs": 81234,
-                },
-            },
-            namespace="/emo",
-        )
-        player.get_received("/emo")
-
+    def test_logs_context_feedback_and_queue_changes_without_track_ids(self):
+        player = self.connect_device()
+        context = self.ensure_context(player)
+        context_id = context["playbackContextId"]
+        now = round(time.time() * 1000)
+        self.request(player, "event", "playback.update", "feedback", {
+            "playbackContextId": context_id, "deviceSessionId": "device:player-1",
+            "origin": "passive", "appliedControlVersion": context["controlVersion"],
+            "trackId": "private-song", "state": "paused", "positionMs": 0,
+            "positionSampledAtServerMs": now, "playbackRate": 1, "clientSeq": 1,
+        })
+        self.request(player, "state", "queue.context.sync", "sync", {
+            "playbackContextId": context_id, "deviceSessionId": "device:player-1",
+            "queueSongIds": ["private-song", "second-private-song"], "currentIndex": 0,
+            "positionMs": 0, "positionSampledAtServerMs": now,
+            "baseQueueRevision": context["queueRevision"],
+        })
         content = self.readEmoLog()
+        for expected, request_id in (("playback_update result=passive", "feedback"),
+                                     ("queue_context_sync result=success", "sync")):
+            line = next(line for line in content.splitlines() if "event=" + expected in line)
+            self.assertIn("source_client_id=player-1", line)
+            self.assertIn("client_request_id=" + request_id, line)
+        self.assertNotIn("private-song", content)
 
-        self.assertIn("emo event=playback_update", content)
-        self.assertIn("result=success", content)
-        self.assertIn("session_id=sess-1", content)
-        self.assertIn("source_client_id=player-1", content)
-        self.assertIn("playback_state=paused", content)
-        self.assertIn("track_id=track-1", content)
-        self.assertIn("position_ms=81234", content)
-        self.assertIn("client_request_id=playback-1", content)
+    def test_logs_dispatched_context_control(self):
+        player = self.connect_device()
+        context = self.ensure_context(player)
+        controller = self.connect_device("controller", ("controller",))
+        replies = self.request(controller, "command", "player.pause", "pause-1", {
+            "playbackContextId": context["playbackContextId"],
+            "baseControlVersion": context["controlVersion"],
+        })
+        self.assertTrue(any(
+            msg["action"] == "system.ack" and msg["requestId"] == "pause-1"
+            for msg in replies
+        ), replies)
+        line = next(line for line in self.readEmoLog().splitlines() if "event=control_forward" in line)
+        self.assertIn("action=player.pause", line)
+        self.assertIn("result=success", line)
+        self.assertIn("client_request_id=pause-1", line)
+        self.assertIn("source_client_id=controller", line)
 
-    def test_logs_queue_local_get_summary_without_song_ids(self):
-        player = self.connectDevice("alice", "Alic3", "player-1", "sess-1", ["player"])
-
-        player.emit(
-            "message",
-            {
-                "type": "state",
-                "action": "queue.local.set",
-                "requestId": "local-set-before-get-1",
-                "payload": {
-                    "sessionId": "sess-1",
-                    "queueSongIds": ["song-1", "song-2"],
-                    "currentIndex": 0,
-                    "positionMs": 42,
-                },
-            },
-            namespace="/emo",
-        )
-        player.get_received("/emo")
-
-        player.emit(
-            "message",
-            {
-                "type": "state",
-                "action": "queue.local.get",
-                "requestId": "local-get-1",
-                "payload": {
-                    "sessionId": "sess-1",
-                    "clientId": "player-1",
-                },
-            },
-            namespace="/emo",
-        )
-        player.get_received("/emo")
-
+    def test_logs_missing_control_context(self):
+        controller = self.connect_device("controller", ("controller",))
+        self.request(controller, "command", "player.pause", "missing-context", {
+            "playbackContextId": "missing", "baseControlVersion": 1,
+        })
         content = self.readEmoLog()
-
-        self.assertIn("emo event=queue_local_get", content)
-        self.assertIn("result=hit", content)
-        self.assertIn("session_id=sess-1", content)
-        self.assertIn("source_client_id=player-1", content)
-        self.assertIn("queue_size=2", content)
-        self.assertIn("position_ms=42", content)
-        self.assertIn("client_request_id=local-get-1", content)
-        self.assertNotIn("song-1", content)
-        self.assertNotIn("song-2", content)
-
-    def test_logs_queue_session_sync_summary_without_song_ids(self):
-        controller = self.connectDevice("alice", "Alic3", "controller-1", "sess-1", ["controller"])
-
-        controller.emit(
-            "message",
-            {
-                "type": "state",
-                "action": "queue.session.sync",
-                "requestId": "queue-sync-1",
-                "payload": {
-                    "sessionId": "sess-1",
-                    "queueSongIds": ["song-1", "song-2", "song-3"],
-                    "currentIndex": 2,
-                    "positionMs": 8000,
-                },
-            },
-            namespace="/emo",
-        )
-        controller.get_received("/emo")
-
-        content = self.readEmoLog()
-
-        self.assertIn("emo event=queue_session_sync", content)
-        self.assertIn("result=success", content)
-        self.assertIn("session_id=sess-1", content)
-        self.assertIn("source_client_id=controller-1", content)
-        self.assertIn("queue_size=3", content)
-        self.assertIn("current_index=2", content)
-        self.assertIn("position_ms=8000", content)
-        self.assertIn("client_request_id=queue-sync-1", content)
-        self.assertNotIn("song-1", content)
-        self.assertNotIn("song-2", content)
-        self.assertNotIn("song-3", content)
-
-    def test_logs_queue_ready_complete_summary_without_song_ids(self):
-        controller = self.connectDevice("alice", "Alic3", "controller-1", "sess-1", ["controller"])
-
-        controller.emit(
-            "message",
-            {
-                "type": "state",
-                "action": "queue.ready.complete",
-                "requestId": "queue-ready-1",
-                "payload": {
-                    "sessionId": "sess-1",
-                    "queueType": "session",
-                    "queueSongIds": ["song-1", "song-2"],
-                },
-            },
-            namespace="/emo",
-        )
-        controller.get_received("/emo")
-
-        content = self.readEmoLog()
-
-        self.assertIn("emo event=queue_ready_complete", content)
-        self.assertIn("result=broadcast", content)
-        self.assertIn("session_id=sess-1", content)
-        self.assertIn("source_client_id=controller-1", content)
-        self.assertIn("queue_type=session", content)
-        self.assertIn("queue_size=2", content)
-        self.assertIn("client_request_id=queue-ready-1", content)
-        self.assertNotIn("song-1", content)
-        self.assertNotIn("song-2", content)
-
-    def test_logs_control_forward_target_not_found(self):
-        controller = self.connectDevice("alice", "Alic3", "controller-1", "sess-1", ["controller"])
-
-        controller.emit(
-            "message",
-            {
-                "type": "command",
-                "action": "player.pause",
-                "requestId": "pause-missing-1",
-                "targetClientId": "missing-player",
-                "payload": {"sessionId": "sess-1"},
-            },
-            namespace="/emo",
-        )
-        controller.get_received("/emo")
-
-        content = self.readEmoLog()
-
-        self.assertIn("emo event=control_forward", content)
         self.assertIn("result=not_found", content)
         self.assertIn("action=player.pause", content)
-        self.assertIn("client_request_id=pause-missing-1", content)
-
-    def test_logs_queue_session_sync_bad_request(self):
-        controller = self.connectDevice("alice", "Alic3", "controller-1", "sess-1", ["controller"])
-
-        controller.emit(
-            "message",
-            {
-                "type": "state",
-                "action": "queue.session.sync",
-                "requestId": "queue-sync-bad-1",
-                "payload": {
-                    "sessionId": "sess-1",
-                    "queueSongIds": ["song-1"],
-                    "currentIndex": 3,
-                    "positionMs": 0,
-                },
-            },
-            namespace="/emo",
-        )
-        controller.get_received("/emo")
-
-        content = self.readEmoLog()
-
-        self.assertIn("emo event=queue_session_sync", content)
-        self.assertIn("result=bad_request", content)
-        self.assertIn("client_request_id=queue-sync-bad-1", content)
+        self.assertIn("client_request_id=missing-context", content)

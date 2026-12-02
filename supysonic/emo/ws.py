@@ -85,7 +85,6 @@ from .strict_v2_acceptance import consume_binding_emit_failure
 from .strict_v2_contract import (
     ACTION_SCHEMAS,
     StrictRequestValidationError,
-    is_strict_registration_request,
     validate_strict_output,
     validate_strict_request,
 )
@@ -130,15 +129,11 @@ from .ws_store import (
     closeStrictPlaybackContextState,
     commitStrictPlaybackHandoff,
     completeStrictPlaybackHandoff,
-    createPlaybackContextState,
     createStrictPlaybackHandoff,
     ensureStrictPlaybackContextState,
     createPlaybackPrepareTransaction,
     failActivePlaybackHandoffsForRestart,
     getActivePlaybackHandoffs,
-    getLocalQueueState,
-    getLocalQueueStates,
-    getDevicePlaybackStates,
     getDevicePlaybackState,
     getPlaybackContextState,
     getPlaybackContextStateForUser,
@@ -148,9 +143,6 @@ from .ws_store import (
     getPlaybackHandoff,
     getPlaybackHandoffByRequest,
     getPlaybackPrepareTransaction,
-    getPlaybackState,
-    getPlaybackStates,
-    getQueueState,
     listActivePlaybackContextBindings,
     listActivePlaybackHandoffsForPhysicalGeneration,
     listActivePlaybackPrepareTransactions,
@@ -165,12 +157,7 @@ from .ws_store import (
     requirePlaybackHandoffTargetResourceAvailable,
     mutateStrictPlaybackContextQueue,
     recoverPendingPlaybackControlsForStartup,
-    saveDevicePlaybackState,
-    saveLocalQueueState,
-    savePlaybackContextState,
     savePlaybackHandoff,
-    savePlaybackState,
-    saveQueueState,
     serializeDevicePlaybackStateV2,
     serializePlaybackContextV2,
     settlePlaybackPrepareTransaction,
@@ -178,18 +165,11 @@ from .ws_store import (
     strictPlaybackContextLockSet,
     applyStrictPlaybackUpdate,
     terminateStrictPlaybackHandoff,
-    updatePlaybackContextState,
 )
 from .ws_state import (
-    BroadcastInactiveError,
-    BroadcastVersionMismatchError,
     ClientSeqStaleError,
     DEFAULT_CLIENT_STALE_SECONDS,
-    DEFAULT_FOLLOW_DELAY_MS,
     PlaybackAuthorityMismatchError,
-    PlaybackContextConflictError,
-    PlaybackControlVersionMismatchError,
-    QueueRevisionMismatchError,
     get_state,
     strictPhysicalGenerationLockSet,
 )
@@ -538,19 +518,6 @@ def _finish_decommissioned_pair_revoke(revocation):
         "playback.handoff.cancel",
     )
     _disconnect_strict_recipient(sid)
-    client_info = revocation.get("client")
-    session_info = revocation.get("session")
-    user_name = (
-        client_info.get("userName")
-        if client_info is not None
-        else (
-            None
-            if session_info is None
-            else session_info.get("userName")
-        )
-    )
-    if user_name and has_app_context():
-        _broadcast_clients(user_name)
     return True
 
 
@@ -848,11 +815,8 @@ CONTROL_ACTIONS = {
     "player.next",
     "player.prev",
     "player.seek",
-    "player.setVolume",
-    "player.requestState",
     "queue.playItem",
 }
-SESSION_ACTIONS = {"session.subscribe", "session.unsubscribe"}
 FOLLOW_ACTIONS = {"follow.start", "follow.stop"}
 HANDOFF_ACTIONS = {
     "playback.handoff.start",
@@ -862,7 +826,6 @@ HANDOFF_ACTIONS = {
 BROADCAST_ACTIONS = {
     "broadcast.start",
     "broadcast.stop",
-    "broadcast.queue.sync",
     "broadcast.playItem",
     "broadcast.play",
     "broadcast.pause",
@@ -875,8 +838,6 @@ ACTION_EVENT_NAMES = {
     "device.register": "device_register",
     "device.setVolume": "device_set_volume",
     "device.volume.update": "device_volume_update",
-    "session.subscribe": "session_subscribe",
-    "session.unsubscribe": "session_unsubscribe",
     "follow.start": "follow_start",
     "follow.stop": "follow_stop",
     "playback.ready": "playback_ready",
@@ -893,13 +854,8 @@ ACTION_EVENT_NAMES = {
     "playback.handoff.complete": "playback_handoff_complete",
     "playback.update": "playback_update",
     "queue.context.sync": "queue_context_sync",
-    "queue.local.get": "queue_local_get",
-    "queue.local.set": "queue_local_set",
-    "queue.session.sync": "queue_session_sync",
-    "queue.ready.complete": "queue_ready_complete",
     "broadcast.start": "broadcast_start",
     "broadcast.stop": "broadcast_stop",
-    "broadcast.queue.sync": "broadcast_queue_sync",
     "broadcast.playItem": "broadcast_play_item",
     "broadcast.play": "broadcast_play",
     "broadcast.pause": "broadcast_pause",
@@ -943,11 +899,7 @@ STRICT_V2_REQUIRED_CAPABILITIES = (
     CAPABILITY_SUPPORTS_BROADCAST,
 )
 STRICT_V2_OPTIONAL_CAPABILITIES = (CAPABILITY_REMOTE_VOLUME_CONTROL,)
-PROTOCOL_LEGACY = "legacy"
-PROTOCOL_SINGLE_FUTURE = "single_future"
-PROTOCOL_TWO_PHASE = "two_phase"
 TWO_PHASE_COMMIT_LEAD_MS = 350
-SINGLE_PHASE_COMMIT_LEAD_MS = 700
 PREPARE_TIMEOUT_MS = 1200
 CONTEXT_PREPARE_TIMEOUT_MS = 10000
 DEFAULT_CONTROL_EXECUTION_TIMEOUT_MS = 15000
@@ -1020,7 +972,7 @@ class FollowControlForbiddenError(PermissionError):
 
 
 def _log_emo_event(level, event, **fields):
-    if has_request_context() and getattr(g, "emo_strict_request", False):
+    if has_request_context() and hasattr(g, "emo_request_started_at"):
         allowed_fields = {
             "action",
             "authority_client_id",
@@ -1047,30 +999,6 @@ def _log_emo_event(level, event, **fields):
                 int((time.monotonic() - started_at) * 1000),
             )
     logger.log(level, format_log_event("emo", event, **fields))
-
-
-def _build_queue_summary(session_id, source_client_id, queue_song_ids, current_index, position_ms, **extra):
-    fields = {
-        "session_id": session_id,
-        "source_client_id": source_client_id,
-        "queue_size": len(queue_song_ids),
-        "current_index": current_index,
-        "position_ms": position_ms,
-    }
-    fields.update(extra)
-    return fields
-
-
-def _build_playback_summary(session_id, source_client_id, payload, **extra):
-    fields = {
-        "session_id": session_id,
-        "source_client_id": source_client_id,
-        "playback_state": payload.get("state") or "-",
-        "track_id": payload.get("trackId") or "-",
-        "position_ms": payload.get("positionMs", 0),
-    }
-    fields.update(extra)
-    return fields
 
 
 def _get_action_event_name(action):
@@ -1104,12 +1032,9 @@ def _get_control_execution_timeout_ms():
     return value if value > 0 else DEFAULT_CONTROL_EXECUTION_TIMEOUT_MS
 
 
-def _list_clients(user_name=None, session_id=None):
+def _list_clients(user_name=None):
     _prune_stale_profile_clients(_get_client_stale_seconds())
-    return state.list_clients(
-        user_name=user_name,
-        session_id=session_id,
-    )
+    return state.list_clients(user_name=user_name)
 
 
 def _serialize_client_info_v2(client, target_client=None):
@@ -1153,12 +1078,10 @@ def _serialize_client_info_v2(client, target_client=None):
 
 
 def _serialize_clients_for_target(clients, target_client):
-    if _is_strict_playback_context_v2(target_client):
-        return [
-            _serialize_client_info_v2(client, target_client)
-            for client in sorted(clients, key=lambda item: item.get("clientId") or "")
-        ]
-    return clients
+    return [
+        _serialize_client_info_v2(client, target_client)
+        for client in sorted(clients, key=lambda item: item.get("clientId") or "")
+    ]
 
 
 def _build_action_log_context(action, request_id, current_user_name, current_client, payload, message):
@@ -1170,9 +1093,6 @@ def _build_action_log_context(action, request_id, current_user_name, current_cli
         context["user"] = current_user_name
     if current_client is not None:
         context["source_client_id"] = current_client.get("clientId")
-        context["session_id"] = payload.get("sessionId") or current_client.get("sessionId")
-    elif payload.get("sessionId"):
-        context["session_id"] = payload.get("sessionId")
 
     target_client_id = message.get("targetClientId")
     if target_client_id:
@@ -1223,12 +1143,6 @@ def init_socketio(app):
             logger.warning(
                 "Marked %d active Emo handoffs failed after restart",
                 len(failed_handoffs),
-            )
-        stopped_broadcasts = state.stop_active_broadcasts_for_restart()
-        if stopped_broadcasts:
-            logger.warning(
-                "Marked %d active strict Emo broadcasts stopped after restart",
-                len(stopped_broadcasts),
             )
         stopped_persistent_broadcasts = stopNonterminalBroadcastsForRestart()
         if stopped_persistent_broadcasts:
@@ -1347,15 +1261,7 @@ def _message_for_recipient(message, target_sid, recipient_client=None):
     target_client = recipient_client
     if target_client is None:
         target_client = state.get_client_for_sid(target_sid)
-    strict_target = _is_strict_playback_context_v2(target_client)
-    strict_request_reply = (
-        has_request_context()
-        and target_sid == request.sid
-        and getattr(g, "emo_strict_request", False)
-    )
-    if not strict_target and not strict_request_reply:
-        return message
-
+    strict_target = target_client is not None
     outgoing = dict(message)
     if outgoing.get("action") not in {"system.ack", "system.error", "system.pong", "device.list"}:
         outgoing.pop("targetClientId", None)
@@ -1539,52 +1445,28 @@ def _new_handoff_id():
 def _device_session_id(client):
     if not isinstance(client, dict):
         return None
-    return client.get("deviceSessionId") or client.get("sessionId")
-
-
-def _resolve_device_session_id(payload, current_client):
-    return (
-        payload.get("deviceSessionId")
-        or payload.get("sessionId")
-        or _device_session_id(current_client)
-    )
-
-
-def _resolve_playback_context_id(payload, current_client):
-    return (
-        payload.get("playbackContextId")
-        or payload.get("sessionId")
-        or _device_session_id(current_client)
-    )
-
-
-def _is_context_payload(payload):
-    return "playbackContextId" in payload or "deviceSessionId" in payload
-
-
-def _is_follow_context_payload(payload):
-    return "sourcePlaybackContextId" in payload or "playbackContextId" in payload
+    return client.get("deviceSessionId")
 
 
 def _is_strict_playback_context_v2(client):
     return _client_supports(client, CAPABILITY_PLAYBACK_CONTEXT_V2)
 
 
-def _reject_session_id_for_strict_v2(payload, strict_v2):
-    if strict_v2 and "sessionId" in payload:
+def _reject_session_id(payload):
+    if "sessionId" in payload:
         raise ValueError("sessionId is not allowed in PlaybackContext v2 payload")
 
 
-def _resolve_v2_device_session_id(payload, current_client, strict_v2=False):
-    _reject_session_id_for_strict_v2(payload, strict_v2)
+def _resolve_v2_device_session_id(payload, current_client):
+    _reject_session_id(payload)
     current_device_session_id = None
     if isinstance(current_client, dict):
         current_device_session_id = current_client.get("deviceSessionId")
     return payload.get("deviceSessionId") or current_device_session_id
 
 
-def _resolve_v2_playback_context_id(payload, strict_v2=False):
-    _reject_session_id_for_strict_v2(payload, strict_v2)
+def _resolve_v2_playback_context_id(payload):
+    _reject_session_id(payload)
     return payload.get("playbackContextId")
 
 
@@ -1595,38 +1477,6 @@ def _client_capabilities(client):
 
 def _client_supports(client, capability):
     return _client_capabilities(client).get(capability) is True
-
-
-def _select_playback_protocol(client_ids, user_name=None):
-    if not client_ids:
-        return PROTOCOL_LEGACY
-
-    clients = []
-    for client_id in client_ids:
-        client = state.get_client(client_id, user_name=user_name)
-        if client is None or not _has_role(client, "player"):
-            return PROTOCOL_LEGACY
-        clients.append(client)
-
-    if all(
-        _client_supports(client, CAPABILITY_EFFECTIVE_AT)
-        and _client_supports(client, CAPABILITY_PLAYBACK_PREPARE)
-        for client in clients
-    ):
-        return PROTOCOL_TWO_PHASE
-    if all(_client_supports(client, CAPABILITY_EFFECTIVE_AT) for client in clients):
-        return PROTOCOL_SINGLE_FUTURE
-    return PROTOCOL_LEGACY
-
-
-def _commit_lead_ms(protocol):
-    if protocol == PROTOCOL_SINGLE_FUTURE:
-        return SINGLE_PHASE_COMMIT_LEAD_MS
-    return TWO_PHASE_COMMIT_LEAD_MS
-
-
-def _effective_at_server_ms(protocol):
-    return _server_time_ms() + _commit_lead_ms(protocol)
 
 
 def _send_ack(request_id=None, payload=None, recipient_client=None):
@@ -1681,14 +1531,6 @@ def _closed_context_cursor_fields(playback_context, user_name):
 
 
 def _send_error(code, message, request_id=None, **fields):
-    current_client = (
-        state.get_client_for_sid(request.sid) if has_request_context() else None
-    )
-    if _is_strict_playback_context_v2(current_client):
-        if code == "stale_client_seq":
-            code = "client_sequence_conflict"
-        elif code == "follow_control_forbidden":
-            code = "forbidden"
     payload = {"code": code, "message": message}
     payload.update({key: value for key, value in fields.items() if value is not None})
     _emit_message(_build_message("system", "system.error", payload, requestId=request_id))
@@ -1833,20 +1675,6 @@ def _authenticate(payload: Dict[str, object]) -> Optional[User]:
         close_connection()
 
 
-def _broadcast_clients(user_name: str) -> None:
-    """Broadcast topology snapshots only to legacy clients."""
-    clients = _list_clients(user_name=user_name)
-    for target_sid, target_client in state.list_sids(user_name=user_name):
-        if target_client is None or _is_strict_playback_context_v2(target_client):
-            continue
-        message = _build_message(
-            "state",
-            "device.list",
-            {"devices": _serialize_clients_for_target(clients, target_client)},
-        )
-        _emit_message(message, target_sid)
-
-
 def _disconnect_strict_recipient(target_sid):
     try:
         socketio.server.disconnect(target_sid, namespace="/emo")
@@ -1951,47 +1779,6 @@ def _broadcast_playback_context_bindings_changed(
         )
 
 
-def _broadcast_queue(user_name, session_id):
-    queue_state = state.get_queue(session_id)
-    if queue_state is None:
-        return
-    message = _build_message("state", "queue.session.sync", queue_state)
-    target_sids = {
-        sid for sid, _ in state.list_sids(user_name=user_name, session_id=session_id)
-    }
-    target_sids.update(state.list_subscribers(session_id, user_name=user_name))
-    for target_sid in target_sids:
-        _emit_message(message, target_sid)
-
-
-def _broadcast_playback_state(user_name, session_id):
-    playback_states = state.list_playback_states(session_id)
-    if not playback_states:
-        return
-    target_sids = {
-        sid for sid, _ in state.list_sids(user_name=user_name, session_id=session_id)
-    }
-    target_sids.update(state.list_subscribers(session_id, user_name=user_name))
-    for playback_state in playback_states:
-        message = _build_message("state", "playback.update", playback_state)
-        for target_sid in target_sids:
-            _emit_message(message, target_sid)
-
-
-def _broadcast_playback_context_queue(user_name, playback_context_id):
-    context = state.get_playback_context(playback_context_id)
-    if context is None:
-        return
-    message = _build_message("state", "queue.session.sync", context)
-    for target_sid, target_client in state.list_sids(user_name=user_name):
-        if (
-            target_client is not None
-            and _is_strict_playback_context_v2(target_client)
-        ):
-            continue
-        _emit_message(message, target_sid)
-
-
 def _broadcast_context_queue_v2(user_name, playback_context_id):
     context = state.get_playback_context(playback_context_id)
     if context is None:
@@ -2051,18 +1838,6 @@ def _build_context_queue_payload_v2(context):
     if timeline_id is not None:
         payload["timelineId"] = timeline_id
     return payload
-
-
-def _broadcast_playback_context_state(user_name, playback_context_id):
-    context = state.get_playback_context(playback_context_id)
-    if context is None:
-        return
-    message = _build_message("state", "playback.update", context)
-    target_sids = {
-        sid for sid, _ in state.list_sids(user_name=user_name)
-    }
-    for target_sid in target_sids:
-        _emit_message(message, target_sid)
 
 
 def _broadcast_playback_context_state_v2(user_name, playback_context_id):
@@ -2188,285 +1963,38 @@ def _broadcast_playback_context_closed_v2(user_name, playback_context_id):
         _emit_message(message, target_sid)
 
 
-def _save_playback_state_snapshot(user_name, playback_state):
-    if not playback_state:
-        return
-    session_id = playback_state.get("sessionId")
-    source_client_id = playback_state.get("sourceClientId")
-    if not session_id or not source_client_id:
-        return
-    savePlaybackState(session_id, user_name, source_client_id, playback_state)
-
-
-def _save_playback_context_snapshot(user_name, playback_context):
-    if not playback_context:
-        return
-    playback_context_id = playback_context.get("playbackContextId")
-    if not playback_context_id:
-        return
-    savePlaybackContextState(playback_context_id, user_name, playback_context)
-
-
-def _create_playback_context_snapshot(user_name, playback_context):
-    if not playback_context:
-        return False
-    playback_context_id = playback_context.get("playbackContextId")
-    if not playback_context_id:
-        return False
-    return createPlaybackContextState(playback_context_id, user_name, playback_context)
-
-
-def _update_playback_context_snapshot(user_name, playback_context):
-    if not playback_context:
-        return False
-    playback_context_id = playback_context.get("playbackContextId")
-    if not playback_context_id:
-        return False
-    return updatePlaybackContextState(playback_context_id, user_name, playback_context)
-
-
-def _save_device_playback_state_snapshot(user_name, device_state):
-    if not device_state:
-        return
-    playback_context_id = device_state.get("playbackContextId")
-    device_session_id = device_state.get("deviceSessionId") or device_state.get("sessionId")
-    source_client_id = device_state.get("sourceClientId")
-    if not playback_context_id or not device_session_id or not source_client_id:
-        return
-    saveDevicePlaybackState(
-        playback_context_id,
-        device_session_id,
-        user_name,
-        source_client_id,
-        device_state,
-        is_authority=device_state.get("isAuthority") is True,
-        mode=device_state.get("mode") or "normal",
-    )
-
-
-def _broadcast_local_queue(user_name, session_id, client_id):
-    local_queue = state.get_local_queue(session_id, client_id)
-    if local_queue is None:
-        return
-    message = _build_message("state", "queue.local.set", local_queue)
-    target_sids = {
-        sid for sid, _ in state.list_sids(user_name=user_name, session_id=session_id)
-    }
-    target_sids.update(state.list_subscribers(session_id, user_name=user_name))
-    for target_sid in target_sids:
-        _emit_message(message, target_sid)
-
-
-def _broadcast_local_queue_to_client(user_name, target_client_id, session_id, client_id):
-    local_queue = state.get_local_queue(session_id, client_id)
-    if local_queue is None:
-        return
-    payload = dict(local_queue)
-    message = _build_message("state", "queue.local.set", payload)
-    message["targetClientId"] = target_client_id
-    target_sid = state.get_sid_for_client(target_client_id, user_name=user_name)
-    if target_sid:
-        _emit_message(message, target_sid)
-
-
-def _broadcast_queue_ready_complete(user_name, session_id, ready_payload, exclude_sid=None):
-    message = _build_message("state", "queue.ready.complete", ready_payload)
-    target_sids = {
-        sid for sid, _ in state.list_sids(user_name=user_name, session_id=session_id)
-    }
-    target_sids.update(state.list_subscribers(session_id, user_name=user_name))
-    if exclude_sid is not None:
-        target_sids.discard(exclude_sid)
-    for target_sid in target_sids:
-        _emit_message(message, target_sid)
-
-
-def _push_session_snapshot(sid, session_id):
-    _restorePersistedState(sid, session_id)
-
-
-def _restorePersistedState(sid, session_id):
-    client_info = state.get_client_for_sid(sid)
-    client_id = None if client_info is None else client_info.get("clientId")
-
-    queue_state = state.get_queue(session_id)
-    if queue_state is None:
-        queue_state = getQueueState(session_id)
-        if queue_state is not None:
-            queue_state = state.restore_queue(
-                session_id,
-                queue_state,
-            )
-
-    if queue_state is not None:
-        _emit_message(_build_message("state", "queue.session.sync", queue_state), sid)
-
-    local_queues = state.list_local_queues(session_id)
-    if not local_queues:
-        local_queues = getLocalQueueStates(session_id)
-        restored_local_queues = []
-        for local_queue in local_queues:
-            restored_local_queues.append(
-                state.restore_local_queue(
-                    session_id,
-                    local_queue.get("sourceClientId"),
-                    local_queue,
-                )
-            )
-        local_queues = [
-            local_queue
-            for local_queue in restored_local_queues
-            if local_queue is not None
-        ]
-    logger.debug("First Restoring %d local queues for session %s, sid %s", len(local_queues), session_id, sid)
-    for local_queue in local_queues:
-        logger.debug(
-            "Restoring local_queue sourceClientId=%s, client_id=%s",
-            local_queue.get("sourceClientId"),
-            client_id,
-        )
-        if client_id and local_queue.get("sourceClientId") == client_id:
-            continue  # Skip sending the local queue back to its own client, as it should already have the latest state
-        _emit_message(_build_message("state", "queue.local.set", local_queue), sid)
-
-    if client_id:
-        active_broadcast_id = state.get_active_broadcast_for_client(client_id)
-        active_broadcast = (
-            None if active_broadcast_id is None else state.get_broadcast(active_broadcast_id)
-        )
-        if active_broadcast is not None:
-            participant_state = (
-                state.get_broadcast_participant_state(active_broadcast_id, client_id)
-                or {}
-            )
-            state.update_broadcast_participant_state(
-                active_broadcast_id,
-                client_id,
-                session_id,
-                participant_state,
-                online=True,
-            )
-            _emit_message(
-                _build_message(
-                    "state",
-                    "broadcast.status",
-                    _build_broadcast_status_payload(active_broadcast),
-                ),
-                sid,
-            )
-
-    playback_states = state.list_playback_states(session_id)
-    if not playback_states:
-        playback_states = getPlaybackStates(session_id)
-        restored_playback_states = []
-        for playback_state in playback_states:
-            restored_playback_states.append(
-                state.restore_playback_state(
-                    session_id,
-                    playback_state.get("sourceClientId"),
-                    playback_state,
-                )
-            )
-        playback_states = [
-            playback_state
-            for playback_state in restored_playback_states
-            if playback_state is not None
-        ]
-
-    for playback_state in playback_states:
-        _emit_message(_build_message("state", "playback.update", playback_state), sid)
-
-
 def _prepare_device_registration(user_name, payload):
-    client_id = payload.get("clientId")
-    if not isinstance(client_id, str) or not client_id:
-        raise ValueError("clientId must be a non-empty string")
-
-    roles = payload.get("roles")
-    if roles is None:
-        roles = []
-    if not isinstance(roles, list):
-        raise ValueError("roles must be a list")
-
-    device_name = payload.get("deviceName")
-    capabilities = payload.get("capabilities") or {}
-    strict_v2 = (
-        isinstance(capabilities, dict)
-        and capabilities.get(CAPABILITY_PLAYBACK_CONTEXT_V2) is True
+    roles = payload["roles"]
+    capabilities = payload["capabilities"]
+    if not strict_v2_safety.startup_recovery_complete():
+        raise CoreProfileNotReady("strict-v2 Core startup recovery is not complete")
+    negotiated = negotiate_capabilities(
+        capabilities,
+        roles,
+        current_app.config["WEBAPP"],
+        allow_local_test_evidence=is_local_test_evidence_allowed(
+            current_app.config["WEBAPP"], current_app.testing,
+        ),
     )
-    if strict_v2:
-        if not strict_v2_safety.startup_recovery_complete():
-            raise CoreProfileNotReady(
-                "strict-v2 Core startup recovery is not complete"
-            )
-        if not roles or len(roles) > 2 or len(set(roles)) != len(roles):
-            raise ValueError("strict-v2 roles must contain distinct player/controller values")
-        if not all(role in {"player", "controller"} for role in roles):
-            raise ValueError("strict-v2 roles contain an unsupported value")
-        roles = [role for role in ("player", "controller") if role in roles]
-        for capability in STRICT_V2_REQUIRED_CAPABILITIES:
-            if type(capabilities.get(capability)) is not bool:
-                raise ValueError(
-                    f"strict-v2 capabilities.{capability} must be a boolean"
-                )
-        if not isinstance(device_name, str) or not device_name.strip():
-            raise ValueError("strict-v2 deviceName must be a non-empty string")
-        negotiated_capabilities = negotiate_capabilities(
-            capabilities,
-            roles,
-            current_app.config["WEBAPP"],
-            allow_local_test_evidence=is_local_test_evidence_allowed(
-                current_app.config["WEBAPP"],
-                current_app.testing,
-            ),
-        )
-    else:
-        if device_name is None:
-            device_name = client_id
-        if not isinstance(device_name, str):
-            raise ValueError("deviceName must be a string")
-        device_name = device_name.strip() or client_id
-
-    device_name = device_name.strip()
-    alias = payload.get("alias")
-    if alias is None:
-        alias = payload.get("deviceAlias")
-    if alias is None:
-        alias = device_name
-
-    if not isinstance(alias, str):
-        raise ValueError("alias must be a string")
-    if strict_v2 and not alias.strip():
+    client_id = payload["clientId"]
+    device_name = payload["deviceName"]
+    alias = payload.get("alias", device_name).strip()
+    if not alias:
         raise ValueError("strict-v2 alias must be a non-empty string")
-    alias = alias.strip() or device_name
-    if strict_v2:
-        _reject_session_id_for_strict_v2(payload, strict_v2=True)
-        device_session_id = payload.get("deviceSessionId")
-    else:
-        device_session_id = payload.get("deviceSessionId") or payload.get("sessionId") or client_id
-    if not isinstance(device_session_id, str) or not device_session_id:
-        raise ValueError("deviceSessionId must be a non-empty string")
-
     client_info = {
+        "clientId": client_id,
         "userName": user_name,
         "deviceName": device_name,
         "alias": alias,
-        "roles": roles,
-        "deviceSessionId": device_session_id,
-        "capabilities": negotiated_capabilities if strict_v2 else capabilities,
+        "roles": [role for role in ("player", "controller") if role in roles],
+        "deviceSessionId": payload["deviceSessionId"],
+        "capabilities": negotiated,
+        "rawCapabilities": dict(capabilities),
     }
-    if strict_v2:
-        client_info["rawCapabilities"] = dict(capabilities)
-        if "handoffRestoreVersion" in payload:
-            if type(payload["handoffRestoreVersion"]) is not int or payload["handoffRestoreVersion"] != 1:
-                raise ValueError("handoffRestoreVersion must be integer 1")
-            if ("player" in roles and negotiated_capabilities.get(CAPABILITY_PLAYBACK_PREPARE)
-                    and negotiated_capabilities.get(CAPABILITY_EFFECTIVE_AT)):
-                client_info["handoffRestoreVersion"] = 1
-    if not strict_v2:
-        client_info["sessionId"] = device_session_id
-
-    client_info["clientId"] = client_id
+    if (payload.get("handoffRestoreVersion") == 1 and "player" in roles
+            and negotiated.get(CAPABILITY_PLAYBACK_PREPARE)
+            and negotiated.get(CAPABILITY_EFFECTIVE_AT)):
+        client_info["handoffRestoreVersion"] = 1
     return client_id, client_info
 
 
@@ -2490,59 +2018,10 @@ def _register_device(sid, user_name, payload, *, prepared=None):
     return state.register_client(sid, client_id, client_info)
 
 
-def _route_command(sender, message):
-    target_client_id, target_sid, target_client = _resolve_control_target(sender, message)
-
-    outgoing = _build_message(
-        "command",
-        message["action"],
-        message["payload"],
-        requestId=message.get("requestId"),
-        sourceClientId=sender["clientId"],
-        targetClientId=target_client_id,
-    )
-    _emit_message(outgoing, target_sid)
-
-
-def _resolve_control_target(sender, message):
-    target_client_id = message.get("targetClientId")
-    if not target_client_id:
-        raise ValueError("Missing targetClientId")
-
-    user_name = sender.get("userName")
-    target_sid = state.get_sid_for_client(target_client_id, user_name=user_name)
-    target_client = state.get_client(target_client_id, user_name=user_name)
-    if target_client is None and state.get_client(target_client_id) is not None:
-        raise PermissionError("Cross-user control is not allowed")
-    if target_sid is None or target_client is None:
-        raise LookupError("Target client is offline")
-
-    if target_client.get("userName") != sender.get("userName"):
-        raise PermissionError("Cross-user control is not allowed")
-
-    _ensure_not_follow_source_control(sender, target_client_id, message["action"])
-
-    return target_client_id, target_sid, target_client
-
-
 def _get_active_follow_relationship(client_id):
     if not client_id:
         return None
     return state.get_follow_relationship(client_id)
-
-
-def _ensure_not_follow_source_control(current_client, target_client_id, action):
-    if current_client is None:
-        return
-    relationship = _get_active_follow_relationship(current_client.get("clientId"))
-    if relationship is None:
-        return
-    if relationship.get("sourceClientId") != target_client_id:
-        return
-    if action in CONTROL_ACTIONS:
-        raise FollowControlForbiddenError(
-            "Follow participants cannot control the source timeline"
-        )
 
 
 def _ensure_not_follow_source_context_control(current_client, playback_context_id, action):
@@ -2559,82 +2038,12 @@ def _ensure_not_follow_source_context_control(current_client, playback_context_i
         )
 
 
-def _ensure_not_follow_source_queue_update(current_client, session_id, owner_client_id=None):
-    if current_client is None:
-        return
-    relationship = _get_active_follow_relationship(current_client.get("clientId"))
-    if relationship is None:
-        return
-    if (
-        relationship.get("sourceSessionId") == session_id
-        or (
-            owner_client_id is not None
-            and relationship.get("sourceClientId") == owner_client_id
-        )
-    ):
-        raise FollowControlForbiddenError(
-            "Follow participants cannot control the source timeline"
-        )
-
-
 def _new_broadcast_id():
     return f"broadcast-{uuid.uuid4().hex[:12]}"
 
 
-def _is_non_negative_int(value):
-    return type(value) is int and value >= 0
-
-
 def _is_int(value):
     return type(value) is int
-
-
-def _build_broadcast_core_payload(broadcast, extra=None):
-    server_time_ms = _server_time_ms()
-    server_updated_at_ms = broadcast.get("serverUpdatedAtMs")
-    if server_updated_at_ms is None and isinstance(broadcast.get("updatedAt"), (int, float)):
-        server_updated_at_ms = int(broadcast["updatedAt"] * 1000)
-    payload = {
-        "broadcastId": broadcast.get("broadcastId"),
-        "timelineId": broadcast.get("timelineId") or f"broadcast:{broadcast.get('broadcastId')}",
-        "authorityClientId": broadcast.get("authorityClientId") or "server",
-        "originClientId": broadcast.get("originClientId") or broadcast.get("updatedByClientId"),
-        "ownerClientId": broadcast.get("ownerClientId"),
-        "participants": list(broadcast.get("participants") or []),
-        "queueSongIds": list(broadcast.get("queueSongIds") or []),
-        "currentIndex": broadcast.get("currentIndex", 0),
-        "trackId": broadcast.get("trackId"),
-        "positionMs": broadcast.get("positionMs", 0),
-        "state": broadcast.get("state") or "stopped",
-        "version": broadcast.get("version", 0),
-        "epoch": broadcast.get("epoch", 0),
-        "queueRevision": broadcast.get("queueRevision", 0),
-        "controlVersion": broadcast.get("controlVersion", broadcast.get("version", 0)),
-        "serverUpdatedAtMs": server_updated_at_ms,
-        "serverTimeMs": server_time_ms,
-        "playbackRate": broadcast.get("playbackRate", 1.0),
-        "followDelayMs": broadcast.get("followDelayMs", DEFAULT_FOLLOW_DELAY_MS),
-        "updatedByClientId": broadcast.get("updatedByClientId"),
-        "controlPolicy": broadcast.get("controlPolicy"),
-        "updatedAt": None if server_updated_at_ms is None else server_updated_at_ms / 1000,
-    }
-    if broadcast.get("playbackContextId") is not None:
-        payload["playbackContextId"] = broadcast.get("playbackContextId")
-        payload["contextType"] = "broadcast"
-    if broadcast.get("effectiveAtServerMs") is not None:
-        payload["effectiveAtServerMs"] = broadcast.get("effectiveAtServerMs")
-    if extra:
-        payload.update(extra)
-    return payload
-
-
-def _build_broadcast_status_payload(broadcast):
-    return {
-        "broadcast": _build_broadcast_core_payload(broadcast),
-        "participantStates": state.list_broadcast_participant_states(
-            broadcast.get("broadcastId")
-        ),
-    }
 
 
 def _strict_broadcast_client_online(user_name, client_id):
@@ -2645,216 +2054,6 @@ def _strict_broadcast_client_online(user_name, client_id):
     )
 
 
-def _get_broadcast_from_payload(current_user_name, payload):
-    broadcast_id = payload.get("broadcastId")
-    playback_context_id = _get_broadcast_playback_context_id(payload)
-    if broadcast_id is not None:
-        if not isinstance(broadcast_id, str) or not broadcast_id:
-            raise ValueError("broadcastId must be a non-empty string")
-        broadcast = state.get_broadcast(broadcast_id)
-        if broadcast is None and playback_context_id is not None:
-            broadcast = _restore_broadcast_from_playback_context(
-                current_user_name,
-                playback_context_id,
-            )
-    elif playback_context_id is not None:
-        broadcast = state.get_broadcast_by_playback_context(playback_context_id)
-        if broadcast is None:
-            broadcast = _restore_broadcast_from_playback_context(
-                current_user_name,
-                playback_context_id,
-            )
-    else:
-        raise ValueError("broadcastId must be a non-empty string")
-    if broadcast is None:
-        raise LookupError("Broadcast not found")
-    if broadcast.get("userName") != current_user_name:
-        raise PermissionError("Cross-user broadcast access is not allowed")
-    if broadcast_id is not None and broadcast.get("broadcastId") != broadcast_id:
-        raise ValueError("broadcastId does not match playbackContextId")
-    if playback_context_id is not None:
-        broadcast_playback_context_id = broadcast.get("playbackContextId")
-        if broadcast_playback_context_id != playback_context_id:
-            raise ValueError("playbackContextId does not match broadcast")
-    return broadcast
-
-
-def _get_broadcast_playback_context_id(payload, strict_v2=False):
-    _reject_session_id_for_strict_v2(payload, strict_v2)
-    playback_context_id = payload.get("playbackContextId")
-    if playback_context_id is None:
-        return None
-    if not isinstance(playback_context_id, str) or not playback_context_id:
-        raise ValueError("playbackContextId must be a non-empty string")
-    return playback_context_id
-
-
-def _sync_broadcast_playback_context(broadcast):
-    playback_context_id = broadcast.get("playbackContextId")
-    if not playback_context_id:
-        return None
-    existing_context = state.get_playback_context(playback_context_id)
-    if existing_context is None:
-        persisted_context = getPlaybackContextState(playback_context_id)
-        if persisted_context is not None:
-            existing_context = state.restore_playback_context(
-                playback_context_id,
-                persisted_context,
-            )
-    if existing_context is not None and not (
-        existing_context.get("userName") == broadcast.get("userName")
-        and existing_context.get("contextType") == "broadcast"
-        and existing_context.get("broadcastId") == broadcast.get("broadcastId")
-    ):
-        if existing_context.get("userName") != broadcast.get("userName"):
-            raise PermissionError("Playback context belongs to another user")
-        raise BroadcastConflictError("Playback context is already in use")
-    try:
-        playback_context = state.upsert_broadcast_playback_context(
-            playback_context_id,
-            broadcast.get("broadcastId"),
-            broadcast.get("userName"),
-            broadcast.get("authorityClientId") or "server",
-            broadcast.get("originClientId") or broadcast.get("updatedByClientId"),
-            broadcast.get("participants") or [],
-            broadcast.get("queueSongIds") or [],
-            owner_client_id=broadcast.get("ownerClientId"),
-            control_policy=broadcast.get("controlPolicy"),
-            follow_delay_ms=broadcast.get("followDelayMs"),
-            current_index=broadcast.get("currentIndex", 0),
-            position_ms=broadcast.get("positionMs", 0),
-            state_name=broadcast.get("state") or "stopped",
-            queue_revision=broadcast.get("queueRevision"),
-            control_version=broadcast.get(
-                "controlVersion",
-                broadcast.get("version"),
-            ),
-            version=broadcast.get("version"),
-            epoch=broadcast.get("epoch"),
-            timeline_id=broadcast.get("timelineId"),
-        )
-    except PlaybackContextConflictError:
-        raise BroadcastConflictError("Playback context is already in use")
-    if playback_context is not None:
-        _save_playback_context_snapshot(broadcast.get("userName"), playback_context)
-    return playback_context
-
-
-def _restore_broadcast_from_playback_context(user_name, playback_context_id):
-    playback_context = _get_existing_playback_context(
-        playback_context_id,
-        user_name,
-    )
-    if playback_context is None or playback_context.get("contextType") != "broadcast":
-        return None
-    _ensure_playback_context_for_user(playback_context, user_name)
-    try:
-        broadcast = state.restore_broadcast_playback_context(playback_context)
-    except PlaybackContextConflictError:
-        raise BroadcastConflictError("Playback context is already in use")
-    if broadcast is None:
-        return None
-
-    participant_ids = set(broadcast.get("participants") or [])
-    for device_state in getDevicePlaybackStates(playback_context_id):
-        client_id = (
-            device_state.get("clientId")
-            or device_state.get("sourceClientId")
-            or device_state.get("ownerClientId")
-        )
-        if client_id not in participant_ids:
-            continue
-        state.update_broadcast_participant_state(
-            broadcast.get("broadcastId"),
-            client_id,
-            device_state.get("deviceSessionId") or device_state.get("sessionId"),
-            device_state,
-            online=state.get_sid_for_client(client_id, user_name=user_name) is not None,
-        )
-    return broadcast
-
-
-def _ensure_broadcast_playback_context_available(user_name, playback_context_id):
-    if not playback_context_id:
-        return
-    existing_context = _get_existing_playback_context(
-        playback_context_id,
-        user_name,
-    )
-    if existing_context is None:
-        return
-    _ensure_playback_context_for_user(existing_context, user_name)
-    raise BroadcastConflictError("Playback context is already in use")
-
-
-def _validate_control_policy(control_policy):
-    if control_policy is None:
-        return "participants_and_controllers_can_control"
-    if control_policy not in CONTROL_POLICIES:
-        raise ValueError("Unsupported broadcast controlPolicy")
-    return control_policy
-
-
-def _validate_broadcast_queue(queue_song_ids, current_index, position_ms):
-    if not isinstance(queue_song_ids, list):
-        raise ValueError("queueSongIds must be a list")
-    if not all(isinstance(song_id, str) and song_id for song_id in queue_song_ids):
-        raise ValueError("queueSongIds must contain non-empty strings")
-    if not _is_int(current_index):
-        raise ValueError("currentIndex must be an integer")
-    if not _is_int(position_ms):
-        raise ValueError("positionMs must be an integer")
-    if queue_song_ids:
-        if current_index < 0 or current_index >= len(queue_song_ids):
-            raise ValueError("currentIndex is out of bounds")
-        if position_ms < 0:
-            raise ValueError("positionMs must be >= 0")
-    elif current_index != 0 or position_ms != 0:
-        raise ValueError("empty queue must use currentIndex=0 and positionMs=0")
-
-
-def _get_broadcast_base_control_version(payload):
-    if "baseControlVersion" in payload:
-        base_version = payload.get("baseControlVersion")
-        if not _is_int(base_version):
-            raise ValueError("baseControlVersion must be an integer")
-        return base_version
-    base_version = payload.get("baseVersion")
-    if not _is_int(base_version):
-        raise ValueError("baseVersion must be an integer")
-    return base_version
-
-
-def _get_optional_broadcast_base_control_version(payload):
-    if "baseControlVersion" in payload or "baseVersion" in payload:
-        return _get_broadcast_base_control_version(payload)
-    return None
-
-
-def _ensure_broadcast_base_control_version_current(broadcast, expected_version):
-    if expected_version is None:
-        return
-    current_control_version = broadcast.get(
-        "controlVersion",
-        broadcast.get("version"),
-    )
-    if current_control_version != expected_version:
-        raise BroadcastConflictError(
-            "Broadcast control version conflict",
-            current_version=broadcast.get("version"),
-            current_control_version=current_control_version,
-        )
-
-
-def _get_optional_source_base_control_version(payload):
-    if "baseControlVersion" not in payload:
-        return None
-    base_version = payload.get("baseControlVersion")
-    if not _is_int(base_version):
-        raise ValueError("baseControlVersion must be an integer")
-    return base_version
-
-
 def _get_base_queue_revision(payload):
     if "baseQueueRevision" not in payload:
         return None
@@ -2862,37 +2061,6 @@ def _get_base_queue_revision(payload):
     if not _is_int(base_revision):
         raise ValueError("baseQueueRevision must be an integer")
     return base_revision
-
-
-def _update_active_broadcast_state(
-    broadcast_id,
-    updated_by_client_id,
-    supersede_pending=True,
-    **kwargs,
-):
-    try:
-        updated = state.update_broadcast_state(
-            broadcast_id,
-            updated_by_client_id,
-            require_active=True,
-            **kwargs,
-        )
-    except BroadcastInactiveError as exc:
-        raise ValueError(str(exc))
-    except BroadcastVersionMismatchError as exc:
-        raise BroadcastConflictError(
-            "Broadcast control version conflict",
-            current_version=exc.current_version,
-            current_control_version=exc.current_control_version,
-        )
-    if updated is None:
-        raise LookupError("Broadcast not found")
-    if supersede_pending:
-        _supersede_prepares_for_timeline(
-            updated.get("timelineId") or f"broadcast:{broadcast_id}"
-        )
-    _sync_broadcast_playback_context(updated)
-    return updated
 
 
 def _has_role(client, role):
@@ -3045,97 +2213,6 @@ def _handle_device_volume_update(
             lambda: _emit_message(update_message, request.sid),
         )
     return volume_state
-
-
-def _can_control_broadcast(client, broadcast):
-    if client.get("userName") != broadcast.get("userName"):
-        return False
-
-    client_id = client.get("clientId")
-    if client_id == broadcast.get("ownerClientId"):
-        return True
-
-    is_participant = client_id in (broadcast.get("participants") or [])
-    is_controller = _has_role(client, "controller")
-    control_policy = broadcast.get("controlPolicy") or "participants_and_controllers_can_control"
-
-    if control_policy == "participants_can_control":
-        return is_participant
-    if control_policy == "controllers_only":
-        return is_controller
-    if control_policy == "participants_and_controllers_can_control":
-        return is_participant or is_controller
-    if control_policy == "owner_only":
-        return False
-    return False
-
-
-def _require_broadcast_control(current_client, broadcast):
-    if current_client is None:
-        raise PermissionError("Register the device before controlling broadcast")
-    if not _can_control_broadcast(current_client, broadcast):
-        raise PermissionError("Broadcast control is not allowed")
-
-
-def _resolve_broadcast_start_participants(current_user_name, current_client, payload):
-    target_mode = payload.get("targetMode")
-    if target_mode not in (
-        "selectedClients",
-        "allOnlinePlayers",
-        "allOnlinePlayersExceptSelf",
-    ):
-        raise ValueError("Unsupported broadcast targetMode")
-
-    participants = []
-    skipped_client_ids = []
-    seen = set()
-
-    def maybe_add_client(client_id):
-        if not isinstance(client_id, str) or not client_id:
-            raise ValueError("targetClientIds must contain non-empty strings")
-        if client_id in seen:
-            return
-        seen.add(client_id)
-
-        client = state.get_client(client_id, user_name=current_user_name)
-        if client is None:
-            if state.get_client(client_id) is not None:
-                raise PermissionError("Cross-user broadcast target is not allowed")
-            skipped_client_ids.append(client_id)
-            return
-        if client.get("userName") != current_user_name:
-            raise PermissionError("Cross-user broadcast target is not allowed")
-        if not _has_role(client, "player"):
-            skipped_client_ids.append(client_id)
-            return
-        if (
-            _is_strict_playback_context_v2(client)
-            and not _client_supports(client, CAPABILITY_SUPPORTS_BROADCAST)
-        ):
-            skipped_client_ids.append(client_id)
-            return
-        participants.append(client_id)
-
-    if target_mode == "selectedClients":
-        target_client_ids = payload.get("targetClientIds")
-        if not isinstance(target_client_ids, list):
-            raise ValueError("targetClientIds must be a list")
-        for client_id in target_client_ids:
-            maybe_add_client(client_id)
-    else:
-        for client in _list_clients(user_name=current_user_name):
-            if not _has_role(client, "player"):
-                continue
-            if (
-                target_mode == "allOnlinePlayersExceptSelf"
-                and client.get("clientId") == current_client.get("clientId")
-            ):
-                continue
-            maybe_add_client(client.get("clientId"))
-
-    if not participants:
-        raise ValueError("broadcast.start requires at least one online player participant")
-    return participants, skipped_client_ids
 
 
 def _strict_broadcast_participant_eligible(client):
@@ -3343,30 +2420,6 @@ def _resolve_strict_broadcast_start_participants(
     )
 
 
-def _expire_broadcast_authority_disconnect_later(
-    broadcast_id,
-    deadline_ms,
-):
-    delay_seconds = max(0, deadline_ms - _server_time_ms()) / 1000
-    socketio.sleep(delay_seconds)
-    stopped = state.stop_broadcast_if_authority_deadline(
-        broadcast_id,
-        deadline_ms,
-    )
-    if stopped is None:
-        return
-    _run_post_commit_push(
-        "broadcast.stop",
-        None,
-        lambda: _broadcast_to_participants(
-            stopped,
-            "broadcast.stop",
-            "command",
-            stopped.get("authorityClientId"),
-        ),
-    )
-
-
 def _suspend_strict_broadcasts_for_authority_disconnect(client_info):
     client_id = client_info.get("clientId")
     user_name = client_info.get("userName")
@@ -3387,44 +2440,7 @@ def _suspend_strict_broadcasts_for_authority_disconnect(client_info):
             lambda: _emit_r18_broadcast_projection(persisted),
         )
         return [persisted]
-    if _is_strict_playback_context_v2(client_info):
-        return []
-    for broadcast in state.list_broadcasts(user_name=user_name):
-        if broadcast.get("authorityClientId") != client_id:
-            continue
-        if broadcast.get("authorityClientId") == "server":
-            continue
-        deadline_ms = _server_time_ms() + BROADCAST_AUTHORITY_DISCONNECT_TIMEOUT_MS
-        suspended = state.suspend_broadcast_for_authority_disconnect(
-            broadcast["broadcastId"],
-            client_id,
-            device_session_id,
-            deadline_ms,
-        )
-        if suspended is None:
-            continue
-        suspended["effectiveAtServerMs"] = _effective_at_server_ms(
-            PROTOCOL_SINGLE_FUTURE
-        )
-        _run_post_commit_push(
-            "broadcast.pause",
-            None,
-            lambda: _broadcast_to_participants(
-                suspended,
-                "broadcast.pause",
-                "command",
-                client_id,
-            ),
-        )
-        _run_post_commit_push(
-            "broadcast.stop",
-            None,
-            lambda: socketio.start_background_task(
-                _expire_broadcast_authority_disconnect_later,
-                broadcast["broadcastId"],
-                deadline_ms,
-            ),
-        )
+    return []
 
 
 def _prepare_strict_broadcast_participant_registration(client_info):
@@ -3513,68 +2529,10 @@ def _emit_strict_broadcast_source_terminal_registration(replays):
                 ).add(replay["broadcastId"])
 
 
-def _broadcast_to_participants(broadcast, action, msg_type, source_client_id, request_id=None, extra_payload=None):
-    payload = _build_broadcast_core_payload(broadcast, extra_payload)
-    for target_client_id in broadcast.get("participants") or []:
-        target_client = state.get_client(
-            target_client_id,
-            user_name=broadcast.get("userName"),
-        )
-        if (
-            _is_strict_playback_context_v2(target_client)
-            and not _client_supports(target_client, CAPABILITY_SUPPORTS_BROADCAST)
-        ):
-            continue
-        target_sid = state.get_sid_for_client(
-            target_client_id,
-            user_name=broadcast.get("userName"),
-        )
-        if target_sid is None:
-            continue
-        message = _build_message(
-            msg_type,
-            action,
-            payload,
-            requestId=request_id,
-            sourceClientId=source_client_id,
-            targetClientId=target_client_id,
-        )
-        _emit_message(message, target_sid)
-
-
-def _broadcast_status_to_requester(broadcast):
-    _emit_message(
-        _build_message(
-            "state",
-            "broadcast.status",
-            _build_broadcast_status_payload(broadcast),
-        )
-    )
-
-
-def _estimate_broadcast_position_ms(broadcast, now=None):
-    position_ms = broadcast.get("positionMs", 0)
-    if broadcast.get("state") != "playing":
-        return position_ms
-
-    now = time.time() if now is None else now
-    updated_at = broadcast.get("updatedAt")
-    if not isinstance(updated_at, (int, float)):
-        return position_ms
-    return max(0, int(position_ms + ((now - updated_at) * 1000)))
-
-
-def _required_broadcast_ready_clients(owner_client_id, participant_ids):
-    if owner_client_id in participant_ids:
-        return [owner_client_id]
-    return list(participant_ids)
-
-
 def _send_playback_prepare(prepare, payload):
     commit_payload = prepare.get("commitPayload") or {}
     user_name = commit_payload.get("userName")
     handoff_id = commit_payload.get("handoffId")
-    strict_handoff = commit_payload.get("_strictV2Handoff") is True
     handoff = (
         state.get_playback_handoff(handoff_id) or getPlaybackHandoff(handoff_id)
         if handoff_id
@@ -3601,68 +2559,15 @@ def _send_playback_prepare(prepare, payload):
                 user_name=user_name,
             )
         if target_client is None or target_sid is None:
-            if strict_handoff:
-                return False
-            continue
+            return False
         target_payload = dict(payload)
-        is_context_prepare = _is_context_payload(target_payload)
         target_payload["deviceSessionId"] = _device_session_id(target_client)
-        if not is_context_prepare or not _is_strict_playback_context_v2(target_client):
-            target_payload["sessionId"] = _device_session_id(target_client)
-        elif _is_strict_playback_context_v2(target_client):
-            target_payload.pop("targetClientId", None)
-        if _is_strict_playback_context_v2(target_client):
-            message = _build_message(
-                "command",
-                "playback.prepare",
-                target_payload,
-            )
-        else:
-            message = _build_message(
-                "command",
-                "playback.prepare",
-                target_payload,
-                requestId=f"{prepare['prepareId']}-{target_client_id}",
-                targetClientId=target_client_id,
-            )
+        target_payload.pop("targetClientId", None)
+        message = _build_message("command", "playback.prepare", target_payload)
         _emit_message(message, target_sid)
         sent_target_ids.add(target_client_id)
-    return not strict_handoff or sent_target_ids == set(
+    return sent_target_ids == set(
         prepare.get("targetClientIds") or []
-    )
-
-
-def _send_target_player_play(
-    target_client_id,
-    source_client_id,
-    request_id,
-    session_id,
-    effective_at_server_ms,
-    control_version,
-    extra_payload=None,
-    user_name=None,
-):
-    target_sid = state.get_sid_for_client(target_client_id, user_name=user_name)
-    if target_sid is None:
-        return
-    target_client = state.get_client(target_client_id, user_name=user_name)
-    payload = {
-        "effectiveAtServerMs": effective_at_server_ms,
-        "controlVersion": control_version,
-    }
-    if not _is_strict_playback_context_v2(target_client):
-        payload["sessionId"] = session_id
-    payload.update(extra_payload or {})
-    _emit_message(
-        _build_message(
-            "command",
-            "player.play",
-            payload,
-            requestId=request_id,
-            sourceClientId=source_client_id,
-            targetClientId=target_client_id,
-        ),
-        target_sid,
     )
 
 
@@ -3711,78 +2616,6 @@ def _prepare_ready_to_commit(prepare, now_ms=None):
     if targets and targets <= ready:
         return True
     return bool(required and required <= ready and now_ms >= prepare.get("expiresAtMs", 0))
-
-
-def _create_broadcast_prepare(
-    action,
-    current_user_name,
-    current_client,
-    participant_ids,
-    request_id,
-    request_sid,
-    commit_payload,
-):
-    prepare_id = _new_prepare_id()
-    now_ms = _server_time_ms()
-    try:
-        prepare = state.create_prepare(
-            prepare_id,
-            action,
-            commit_payload["timelineId"],
-            participant_ids,
-            _required_broadcast_ready_clients(
-                commit_payload["ownerClientId"],
-                participant_ids,
-            ),
-            commit_payload["controlVersion"],
-            commit_payload,
-            now_ms,
-            now_ms + PREPARE_TIMEOUT_MS,
-            request_sid=request_sid,
-            request_id=request_id,
-        )
-    except PlaybackContextConflictError:
-        raise BroadcastConflictError("Playback context is already in use")
-    prepare_payload = {
-        "prepareId": prepare_id,
-        "broadcastId": commit_payload["broadcastId"],
-        "ownerClientId": commit_payload["ownerClientId"],
-        "timelineId": commit_payload["timelineId"],
-        "sourceClientId": current_client.get("clientId"),
-        "queueSongIds": list(commit_payload.get("queueSongIds") or []),
-        "currentIndex": commit_payload.get("currentIndex", 0),
-        "trackId": commit_payload.get("trackId"),
-        "positionMs": commit_payload.get("positionMs", 0),
-        "controlVersion": commit_payload["controlVersion"],
-        "state": "playing",
-    }
-    if commit_payload.get("playbackContextId") is not None:
-        prepare_payload["playbackContextId"] = commit_payload.get("playbackContextId")
-        prepare_payload["contextType"] = "broadcast"
-    _send_playback_prepare(prepare, prepare_payload)
-    socketio.start_background_task(_expire_prepare_later, prepare_id)
-    _send_ack(
-        request_id,
-        {
-            "preparing": True,
-            "prepareId": prepare_id,
-            "broadcastId": commit_payload["broadcastId"],
-            "participants": list(participant_ids),
-            "protocolPath": PROTOCOL_TWO_PHASE,
-        },
-    )
-    _log_emo_event(
-        logging.INFO,
-        "playback_prepare",
-        result="created",
-        user=current_user_name,
-        client_request_id=request_id,
-        source_client_id=current_client.get("clientId"),
-        broadcast_id=commit_payload["broadcastId"],
-        prepare_id=prepare_id,
-        protocol_path=PROTOCOL_TWO_PHASE,
-    )
-    return prepare
 
 
 def _expire_prepare_later(prepare_id):
@@ -3839,7 +2672,7 @@ def _expire_prepare(prepare_id, _handoff_lifecycle_locked=False):
             commit_payload.get("targetClientId"),
             user_name=commit_payload.get("userName"),
         )
-        if _is_strict_playback_context_v2(target_client):
+        if target_client is not None:
             _run_post_commit_push(
                 "playback.handoff.start",
                 prepare.get("requestId"),
@@ -3854,15 +2687,6 @@ def _expire_prepare(prepare_id, _handoff_lifecycle_locked=False):
                 lambda: _broadcast_handoff_status(
                     handoff,
                 ),
-            )
-        else:
-            _send_handoff_release(
-                handoff,
-                handoff.get("targetClientId"),
-                "timed_out",
-                request_id=prepare.get("requestId"),
-                authority_client_id=handoff.get("sourceClientId"),
-                source_client_id=handoff.get("sourceClientId"),
             )
     else:
         _update_handoff_for_prepare(
@@ -3919,7 +2743,7 @@ def _update_handoff_for_prepare(
         handoff.get("targetClientId") or commit_payload.get("targetClientId"),
         user_name=handoff.get("userName"),
     )
-    if _is_strict_playback_context_v2(target_client) and status in {
+    if target_client is not None and status in {
         "failed",
         "timed_out",
     }:
@@ -3941,33 +2765,7 @@ def _update_handoff_for_prepare(
                 push,
             )
         return handoff
-    release_reason = None
-    if status == "timed_out":
-        release_reason = "timed_out"
-    elif status in ("aborted", "superseded"):
-        release_reason = "aborted"
-    if release_reason is not None:
-        _send_handoff_release(
-            handoff,
-            handoff.get("targetClientId") or commit_payload.get("targetClientId"),
-            release_reason,
-            request_id=prepare.get("requestId"),
-            authority_client_id=handoff.get("sourceClientId"),
-            source_client_id=handoff.get("sourceClientId"),
-        )
     return handoff
-
-
-def _supersede_prepares_for_timeline(timeline_id):
-    superseded_prepares = state.supersede_prepares_for_timeline(timeline_id)
-    for prepare in superseded_prepares or []:
-        _update_handoff_for_prepare(
-            prepare,
-            "superseded",
-            error_code="prepare_superseded",
-            error_message="Handoff prepare was superseded",
-        )
-    return superseded_prepares
 
 
 def _expire_handoff_complete_later(handoff_id):
@@ -3992,37 +2790,6 @@ def _expire_handoff_complete(handoff_id, _handoff_lifecycle_locked=False):
     handoff = state.get_playback_handoff(handoff_id) or getPlaybackHandoff(
         handoff_id
     )
-    target_client = None if handoff is None else state.get_client(
-        handoff.get("targetClientId"),
-        user_name=handoff.get("userName"),
-    )
-    if (
-        handoff is not None
-        and handoff.get("status") == "ready"
-        and not _is_strict_playback_context_v2(target_client)
-    ):
-        expires_at_ms = handoff.get("completeExpiresAtMs")
-        if expires_at_ms is None or _server_time_ms() < expires_at_ms:
-            return None
-        expired = state.expire_playback_handoff_if_status(
-            handoff_id,
-            ("ready",),
-            "timed_out",
-            error_code="complete_timeout",
-            error_message="Handoff complete timed out",
-            now=_server_time_ms() / 1000,
-        )
-        if expired is not None:
-            savePlaybackHandoff(expired)
-            _send_handoff_release(
-                expired,
-                expired.get("targetClientId"),
-                "timed_out",
-                request_id=expired.get("requestId"),
-                authority_client_id=expired.get("sourceClientId"),
-                source_client_id=expired.get("sourceClientId"),
-            )
-        return expired
     if handoff is None or handoff.get("status") not in (
         "committed",
         "committing",
@@ -4052,35 +2819,14 @@ def _expire_handoff_complete(handoff_id, _handoff_lifecycle_locked=False):
     if not transitioned:
         return None
 
-    target_client = state.get_client(
-        expired.get("targetClientId"),
-        user_name=expired.get("userName"),
+    _run_post_commit_push(
+        "playback.handoff.complete", expired.get("requestId"),
+        lambda: _broadcast_handoff_cancel(expired, "commit_timeout"),
     )
-    if _is_strict_playback_context_v2(target_client):
-        _run_post_commit_push(
-            "playback.handoff.complete",
-            expired.get("requestId"),
-            lambda: _broadcast_handoff_cancel(
-                expired,
-                "commit_timeout",
-            ),
-        )
-        _run_post_commit_push(
-            "playback.handoff.complete",
-            expired.get("requestId"),
-            lambda: _broadcast_handoff_status(
-                expired,
-            ),
-        )
-    else:
-        _send_handoff_release(
-            expired,
-            expired.get("targetClientId"),
-            "timed_out",
-            request_id=expired.get("requestId"),
-            authority_client_id=expired.get("sourceClientId"),
-            source_client_id=expired.get("sourceClientId"),
-        )
+    _run_post_commit_push(
+        "playback.handoff.complete", expired.get("requestId"),
+        lambda: _broadcast_handoff_status(expired),
+    )
     return expired
 
 
@@ -4095,691 +2841,194 @@ def _commit_prepare(
         return None
     commit_payload = prepare.get("commitPayload") or {}
     action = prepare.get("action")
-    if action not in (
-        "broadcast.start",
-        "broadcast.playItem",
-        "broadcast.play",
-        "player.play",
-        "queue.playItem",
-        "playback.handoff.start",
-    ):
+    if action != "playback.handoff.start":
         return None
-
-    handoff_target = (
-        state.get_client(
-            commit_payload.get("targetClientId"),
-            user_name=commit_payload.get("userName"),
+    handoff_id = commit_payload.get("handoffId")
+    handoff = getPlaybackHandoff(handoff_id)
+    if handoff is None:
+        return None
+    if not _handoff_lifecycle_locked:
+        with _locked_handoff_lifecycle(handoff_id):
+            current_prepare = state.get_prepare(prepare.get("prepareId"))
+            if current_prepare is None:
+                return None
+            return _commit_prepare(
+                current_prepare,
+                post_commit_request_id=post_commit_request_id,
+                _handoff_lifecycle_locked=True,
+            )
+    handoff = getPlaybackHandoff(handoff_id)
+    if handoff is None:
+        return None
+    try:
+        _source_generation, target_generation = (
+            _require_current_handoff_generations(handoff)
         )
-        if action == "playback.handoff.start"
-        else None
+    except PlaybackAuthorityOfflineError:
+        terminateStrictPlaybackHandoff(
+            handoff.get("playbackContextId"),
+            handoff_id,
+            handoff.get("userName"),
+            "failed",
+            error_code="target_disconnected",
+            error_message="Handoff physical generation changed before commit",
+        )
+        return None
+    server_time_ms = _server_time_ms()
+    effective_at_server_ms = (
+        server_time_ms + TWO_PHASE_COMMIT_LEAD_MS
     )
-    if action == "playback.handoff.start" and _is_strict_playback_context_v2(
-        handoff_target
-    ):
-        handoff_id = commit_payload.get("handoffId")
-        handoff = getPlaybackHandoff(handoff_id)
-        if handoff is None:
-            return None
-        if not _handoff_lifecycle_locked:
-            with _locked_handoff_lifecycle(handoff_id):
-                current_prepare = state.get_prepare(prepare.get("prepareId"))
-                if current_prepare is None:
-                    return None
-                return _commit_prepare(
-                    current_prepare,
-                    post_commit_request_id=post_commit_request_id,
-                    _handoff_lifecycle_locked=True,
-                )
-        handoff = getPlaybackHandoff(handoff_id)
-        if handoff is None:
-            return None
-        try:
-            _source_generation, target_generation = (
-                _require_current_handoff_generations(handoff)
-            )
-        except PlaybackAuthorityOfflineError:
-            terminateStrictPlaybackHandoff(
-                handoff.get("playbackContextId"),
-                handoff_id,
-                handoff.get("userName"),
-                "failed",
-                error_code="target_disconnected",
-                error_message="Handoff physical generation changed before commit",
-            )
-            return None
-        server_time_ms = _server_time_ms()
-        effective_at_server_ms = (
-            server_time_ms + _commit_lead_ms(PROTOCOL_TWO_PHASE)
+    complete_expires_at_ms = (
+        effective_at_server_ms + HANDOFF_COMPLETE_TIMEOUT_MS
+    )
+    terminal_result = commitStrictPlaybackHandoff(
+        commit_payload.get("playbackContextId"),
+        commit_payload.get("handoffId"),
+        commit_payload.get("userName"),
+        complete_expires_at_ms,
+        effective_at_server_ms,
+        getTrackDurationMs(
+            (handoff.get("snapshot") or {}).get("trackId")
+        ),
+    )
+    if terminal_result is None:
+        return None
+    handoff, transitioned = terminal_result
+    if not transitioned:
+        return None
+    if handoff.get("status") == "failed":
+        failed_prepare = state.finish_prepare_if_preparing(
+            prepare["prepareId"],
+            "failed",
         )
-        complete_expires_at_ms = (
-            effective_at_server_ms + HANDOFF_COMPLETE_TIMEOUT_MS
+        state.update_playback_handoff(
+            commit_payload["handoffId"],
+            status="failed",
+            error_code=handoff.get("errorCode") or "source_changed",
+            error_message=handoff.get("errorMessage"),
         )
-        terminal_result = commitStrictPlaybackHandoff(
-            commit_payload.get("playbackContextId"),
-            commit_payload.get("handoffId"),
-            commit_payload.get("userName"),
-            complete_expires_at_ms,
-            effective_at_server_ms,
-            getTrackDurationMs(
-                (handoff.get("snapshot") or {}).get("trackId")
+        _run_post_commit_push(
+            "playback.ready",
+            post_commit_request_id,
+            lambda: _broadcast_handoff_cancel(
+                handoff,
+                handoff.get("errorCode") or "source_changed",
             ),
         )
-        if terminal_result is None:
-            return None
-        handoff, transitioned = terminal_result
-        if not transitioned:
-            return None
-        if handoff.get("status") == "failed":
-            failed_prepare = state.finish_prepare_if_preparing(
-                prepare["prepareId"],
-                "failed",
-            )
-            state.update_playback_handoff(
-                commit_payload["handoffId"],
-                status="failed",
-                error_code=handoff.get("errorCode") or "source_changed",
-                error_message=handoff.get("errorMessage"),
-            )
-            _run_post_commit_push(
-                "playback.ready",
-                post_commit_request_id,
-                lambda: _broadcast_handoff_cancel(
-                    handoff,
-                    handoff.get("errorCode") or "source_changed",
-                ),
-            )
-            return failed_prepare or handoff
-        claimed_prepare = state.finish_prepare_if_preparing(
-            prepare["prepareId"],
-            "committing",
-        )
-        if claimed_prepare is None:
-            return None
-        target_client = state.get_client(
-            target_generation["clientId"],
-            user_name=handoff.get("userName"),
-        )
-        if (
-            target_client is None
-            or _device_session_id(target_client)
-            != target_generation["deviceSessionId"]
-        ):
-            terminal = terminateStrictPlaybackHandoff(
-                commit_payload.get("playbackContextId"),
-                commit_payload.get("handoffId"),
-                commit_payload.get("userName"),
-                "failed",
-                error_code="target_disconnected",
-                error_message="Handoff target changed before commit",
-            )
-            failed = handoff if terminal is None else terminal[0]
-            state.update_playback_handoff(
-                commit_payload["handoffId"],
-                status="failed",
-                error_code="target_disconnected",
-                error_message="Handoff target changed before commit",
-            )
-            state.finish_prepare(prepare["prepareId"], "failed")
-            return failed
-        handoff = state.update_playback_handoff(
-            commit_payload["handoffId"],
-            status="committing",
-            complete_expires_at_ms=complete_expires_at_ms,
-            snapshot=handoff.get("snapshot") or {},
-        ) or handoff
-        if _is_strict_playback_context_v2(target_client):
-            try:
-                enqueued = _send_strict_handoff_commit(
-                    handoff,
-                    commit_payload["playbackContextId"],
-                    commit_payload["handoffId"],
-                    commit_payload.get("sourceClientId"),
-                    handoff["controlVersion"],
-                    server_time_ms,
-                    effective_at_server_ms,
-                    (handoff.get("snapshot") or {}).get("positionMs", 0),
-                    (handoff.get("snapshot") or {}).get(
-                        "playbackRate",
-                        1.0,
-                    ),
-                )
-                if not enqueued:
-                    raise RuntimeError(
-                        "Handoff commit could not be enqueued"
-                    )
-                marked = markStrictPlaybackHandoffCommitEnqueued(
-                    commit_payload["playbackContextId"],
-                    commit_payload["handoffId"],
-                    commit_payload["userName"],
-                )
-                if marked is None:
-                    raise RuntimeError("Playback handoff disappeared")
-                handoff, _marked = marked
-            except Exception as exc:
-                terminal = terminateStrictPlaybackHandoff(
-                    commit_payload["playbackContextId"],
-                    commit_payload["handoffId"],
-                    commit_payload["userName"],
-                    "failed",
-                    error_code="commit_failed",
-                    error_message="Handoff commit could not be enqueued",
-                )
-                failed = handoff if terminal is None else terminal[0]
-                state.update_playback_handoff(
-                    commit_payload["handoffId"],
-                    status="failed",
-                    error_code="commit_failed",
-                    error_message="Handoff commit could not be enqueued",
-                )
-                state.finish_prepare(prepare["prepareId"], "failed")
-                logger.error(
-                    "Strict handoff commit enqueue failed for %s: %s",
-                    commit_payload["handoffId"],
-                    type(exc).__name__,
-                )
-                _run_post_commit_push(
-                    "playback.ready",
-                    post_commit_request_id,
-                    lambda: _send_handoff_cancel_to_target(
-                        failed,
-                        "commit_failed",
-                    ),
-                )
-                return failed
-        else:
-            _send_target_player_play(
-                commit_payload["targetClientId"],
-                commit_payload.get("sourceClientId"),
-                prepare.get("requestId"),
-                _device_session_id(target_client),
-                effective_at_server_ms,
-                commit_payload["controlVersion"],
-                extra_payload={
-                    "playbackContextId": commit_payload["playbackContextId"],
-                    "deviceSessionId": _device_session_id(target_client),
-                    "handoffId": commit_payload["handoffId"],
-                    "trackId": commit_payload.get("trackId"),
-                    "positionMs": commit_payload.get("positionMs", 0),
-                    "state": "playing",
-                    "completeExpiresAtServerMs": complete_expires_at_ms,
-                },
-                user_name=commit_payload.get("userName"),
-            )
-        state.finish_prepare(prepare["prepareId"], "committed")
-        handoff = state.update_playback_handoff(
-            commit_payload["handoffId"],
-            status="committed",
-            complete_expires_at_ms=complete_expires_at_ms,
-            snapshot=handoff.get("snapshot") or {},
-        ) or handoff
-        if post_commit_request_id is not None:
-            _store_event_confirmations(
-                [_build_handoff_status_message(handoff)]
-            )
-        socketio.start_background_task(
-            _expire_handoff_complete_later,
-            commit_payload["handoffId"],
-        )
-        return handoff
-
+        return failed_prepare or handoff
     claimed_prepare = state.finish_prepare_if_preparing(
         prepare["prepareId"],
-        "committed",
+        "committing",
     )
     if claimed_prepare is None:
         return None
-    prepare = claimed_prepare
-    commit_payload = prepare.get("commitPayload") or {}
-    server_time_ms = _server_time_ms()
-    effective_at_server_ms = (
-        server_time_ms + _commit_lead_ms(PROTOCOL_TWO_PHASE)
+    target_client = state.get_client(
+        target_generation["clientId"],
+        user_name=handoff.get("userName"),
     )
-
-    if action == "broadcast.start":
-        broadcast = state.create_broadcast(
-            commit_payload["broadcastId"],
-            commit_payload["userName"],
-            commit_payload["ownerClientId"],
-            commit_payload["participants"],
-            commit_payload["queueSongIds"],
-            commit_payload.get("currentIndex", 0),
-            commit_payload.get("positionMs", 0),
-            commit_payload.get("stateName", "playing"),
-            commit_payload.get("controlPolicy"),
-            commit_payload.get("updatedByClientId"),
-            effective_at_server_ms=effective_at_server_ms,
-            playback_context_id=commit_payload.get("playbackContextId"),
-        )
-        _sync_broadcast_playback_context(broadcast)
-        for participant_id in broadcast.get("participants") or []:
-            participant = state.get_client(
-                participant_id,
-                user_name=commit_payload.get("userName"),
-            )
-            if participant is None:
-                continue
-            state.update_broadcast_participant_state(
-                broadcast["broadcastId"],
-                participant_id,
-                participant.get("sessionId"),
-                {
-                    "state": broadcast.get("state"),
-                    "trackId": broadcast.get("trackId"),
-                    "positionMs": broadcast.get("positionMs", 0),
-                },
-                online=True,
-            )
-        _broadcast_to_participants(
-            broadcast,
-            "broadcast.start",
-            "command",
-            commit_payload.get("sourceClientId"),
-            request_id=prepare.get("requestId"),
-            extra_payload={
-                "autoPlay": commit_payload.get("autoPlay", True),
-                "protocolPath": PROTOCOL_TWO_PHASE,
-            },
-        )
-    elif action == "broadcast.playItem":
-        broadcast = _update_active_broadcast_state(
-            commit_payload["broadcastId"],
-            commit_payload["updatedByClientId"],
-            current_index=commit_payload["queueIndex"],
-            position_ms=commit_payload.get("positionMs", 0),
-            state_name="playing",
-            expected_version=commit_payload.get("expectedVersion"),
-            effective_at_server_ms=effective_at_server_ms,
-            supersede_pending=False,
-        )
-        _broadcast_to_participants(
-            broadcast,
-            "broadcast.playItem",
-            "command",
-            commit_payload.get("sourceClientId"),
-            request_id=prepare.get("requestId"),
-            extra_payload={
-                "queueIndex": commit_payload["queueIndex"],
-                "protocolPath": PROTOCOL_TWO_PHASE,
-            },
-        )
-    elif action == "broadcast.play":
-        broadcast = _update_active_broadcast_state(
-            commit_payload["broadcastId"],
-            commit_payload["updatedByClientId"],
-            state_name="playing",
-            expected_version=commit_payload.get("expectedVersion"),
-            effective_at_server_ms=effective_at_server_ms,
-            supersede_pending=False,
-        )
-        _broadcast_to_participants(
-            broadcast,
-            "broadcast.play",
-            "command",
-            commit_payload.get("sourceClientId"),
-            request_id=prepare.get("requestId"),
-            extra_payload={"protocolPath": PROTOCOL_TWO_PHASE},
-        )
-    elif action in ("player.play", "queue.playItem"):
-        playback_state = state.update_playback_control(
-            commit_payload["sessionId"],
-            commit_payload["targetClientId"],
-            state_name="playing",
-            track_id=commit_payload.get("trackId"),
-            position_ms=commit_payload.get("positionMs", 0),
-            queue_song_ids=commit_payload.get("queueSongIds"),
-            current_index=commit_payload.get("currentIndex"),
-            updated_by_client_id=commit_payload.get("sourceClientId"),
-            effective_at_server_ms=effective_at_server_ms,
-            control_version=commit_payload.get("controlVersion"),
-        )
-        _save_playback_state_snapshot(
+    if (
+        target_client is None
+        or _device_session_id(target_client)
+        != target_generation["deviceSessionId"]
+    ):
+        terminal = terminateStrictPlaybackHandoff(
+            commit_payload.get("playbackContextId"),
+            commit_payload.get("handoffId"),
             commit_payload.get("userName"),
-            playback_state,
+            "failed",
+            error_code="target_disconnected",
+            error_message="Handoff target changed before commit",
         )
-        _broadcast_playback_state(
-            commit_payload["userName"],
-            commit_payload["sessionId"],
-        )
-        _send_target_player_play(
-            commit_payload["targetClientId"],
-            commit_payload.get("sourceClientId"),
-            prepare.get("requestId"),
-            commit_payload["sessionId"],
-            effective_at_server_ms,
-            playback_state["controlVersion"],
-            user_name=commit_payload.get("userName"),
-        )
-        return playback_state
-    elif action == "playback.handoff.start":
-        target_client = state.get_client(
-            commit_payload["targetClientId"],
-            user_name=commit_payload.get("userName"),
-        )
-        target_device_session_id = _device_session_id(target_client)
-        complete_expires_at_ms = (
-            effective_at_server_ms + HANDOFF_COMPLETE_TIMEOUT_MS
-        )
-        handoff = state.update_playback_handoff(
+        failed = handoff if terminal is None else terminal[0]
+        state.update_playback_handoff(
             commit_payload["handoffId"],
-            status="ready",
-            complete_expires_at_ms=complete_expires_at_ms,
+            status="failed",
+            error_code="target_disconnected",
+            error_message="Handoff target changed before commit",
         )
-        if handoff is not None:
-            savePlaybackHandoff(handoff)
-            socketio.start_background_task(
-                _expire_handoff_complete_later,
-                commit_payload["handoffId"],
-            )
-        _send_target_player_play(
-            commit_payload["targetClientId"],
+        state.finish_prepare(prepare["prepareId"], "failed")
+        return failed
+    handoff = state.update_playback_handoff(
+        commit_payload["handoffId"],
+        status="committing",
+        complete_expires_at_ms=complete_expires_at_ms,
+        snapshot=handoff.get("snapshot") or {},
+    ) or handoff
+    try:
+        enqueued = _send_strict_handoff_commit(
+            handoff,
+            commit_payload["playbackContextId"],
+            commit_payload["handoffId"],
             commit_payload.get("sourceClientId"),
-            prepare.get("requestId"),
-            target_device_session_id,
+            handoff["controlVersion"],
+            server_time_ms,
             effective_at_server_ms,
-            commit_payload["controlVersion"],
-            extra_payload={
-                "playbackContextId": commit_payload["playbackContextId"],
-                "deviceSessionId": target_device_session_id,
-                "handoffId": commit_payload["handoffId"],
-                "trackId": commit_payload.get("trackId"),
-                "positionMs": commit_payload.get("positionMs", 0),
-                "state": "playing",
-                "completeExpiresAtServerMs": complete_expires_at_ms,
-            },
-            user_name=commit_payload.get("userName"),
-        )
-        return handoff
-    else:
-        return None
-
-    request_sid = prepare.get("requestSid")
-    if request_sid:
-        _emit_message(
-            _build_message(
-                "state",
-                "broadcast.status",
-                _build_broadcast_status_payload(broadcast),
-                requestId=prepare.get("requestId"),
+            (handoff.get("snapshot") or {}).get("positionMs", 0),
+            (handoff.get("snapshot") or {}).get(
+                "playbackRate",
+                1.0,
             ),
-            request_sid,
         )
-    return broadcast
-
-
-def _resolve_control_queue(target_client_id, payload):
-    session_id = payload.get("sessionId")
-    queue_client_id = payload.get("clientId")
-    if queue_client_id:
-        queue_state = state.get_local_queue(session_id, queue_client_id)
-    else:
-        queue_state = state.get_queue(session_id)
-    if queue_state is None:
-        return None
-    return queue_state
-
-
-def _source_timeline_id(session_id, client_id):
-    return f"session:{session_id}:client:{client_id}"
-
-
-def _current_source_control_version(session_id, target_client_id):
-    playback_state = state.get_playback_state(session_id, target_client_id) or {}
-    current_control_version = playback_state.get("controlVersion", 0)
-    queue_state = state.get_local_queue(session_id, target_client_id) or state.get_queue(session_id)
-    if queue_state is not None:
-        current_control_version = max(
-            current_control_version,
-            queue_state.get("controlVersion", 0),
+        if not enqueued:
+            raise RuntimeError(
+                "Handoff commit could not be enqueued"
+            )
+        marked = markStrictPlaybackHandoffCommitEnqueued(
+            commit_payload["playbackContextId"],
+            commit_payload["handoffId"],
+            commit_payload["userName"],
         )
-    return current_control_version
-
-
-def _validate_source_base_control_version(
-    session_id,
-    target_client_id,
-    payload,
-    current_control_version=None,
-):
-    base_control_version = _get_optional_source_base_control_version(payload)
-    if base_control_version is None:
-        return
-    if current_control_version is None:
-        current_control_version = _current_source_control_version(
-            session_id,
-            target_client_id,
+        if marked is None:
+            raise RuntimeError("Playback handoff disappeared")
+        handoff, _marked = marked
+    except Exception as exc:
+        terminal = terminateStrictPlaybackHandoff(
+            commit_payload["playbackContextId"],
+            commit_payload["handoffId"],
+            commit_payload["userName"],
+            "failed",
+            error_code="commit_failed",
+            error_message="Handoff commit could not be enqueued",
         )
-    if base_control_version != current_control_version:
-        raise ControlConflictError(
-            "Playback control version conflict",
-            current_control_version=current_control_version,
+        failed = handoff if terminal is None else terminal[0]
+        state.update_playback_handoff(
+            commit_payload["handoffId"],
+            status="failed",
+            error_code="commit_failed",
+            error_message="Handoff commit could not be enqueued",
         )
-
-
-def _build_source_control_commit_payload(
-    current_user_name,
-    current_client,
-    target_client_id,
-    target_client,
-    action,
-    payload,
-):
-    session_id = payload.get("sessionId") or target_client.get("sessionId")
-    if not isinstance(session_id, str) or not session_id:
-        raise ValueError(f"{action} requires a non-empty sessionId")
-
-    playback_state = state.get_playback_state(session_id, target_client_id) or {}
-    queue_state = None
-    queue_song_ids = playback_state.get("queueSongIds") or []
-    current_index = playback_state.get("currentIndex", 0)
-    track_id = playback_state.get("trackId")
-    position_ms = payload.get("positionMs", playback_state.get("positionMs", 0))
-
-    if action in ("queue.playItem", "player.next", "player.prev"):
-        queue_state = _resolve_control_queue(target_client_id, payload)
-        if queue_state is None and action in ("player.next", "player.prev"):
-            queue_state = state.get_local_queue(session_id, target_client_id) or state.get_queue(session_id)
-        if queue_state is None:
-            return None
-        queue_song_ids = list(queue_state.get("queueSongIds") or [])
-        if action == "player.next":
-            queue_index = queue_state.get("currentIndex", 0) + 1
-        elif action == "player.prev":
-            queue_index = max(0, queue_state.get("currentIndex", 0) - 1)
-        else:
-            queue_index = payload.get("queueIndex")
-        if queue_index >= len(queue_song_ids):
-            raise ValueError(f"{action} queueIndex is out of bounds")
-        current_index = queue_index
-        track_id = queue_song_ids[current_index]
-        position_ms = payload.get("positionMs", 0)
-    else:
-        queue_state = state.get_local_queue(session_id, target_client_id) or state.get_queue(session_id)
-        if queue_state is not None:
-            queue_song_ids = list(queue_state.get("queueSongIds") or [])
-            current_index = queue_state.get("currentIndex", current_index)
-            if not track_id and queue_song_ids and 0 <= current_index < len(queue_song_ids):
-                track_id = queue_song_ids[current_index]
-
-    if not track_id:
-        return None
-
-    timeline_id = f"session:{session_id}:client:{target_client_id}"
-    current_control_version = playback_state.get("controlVersion", 0)
-    if queue_state is not None:
-        current_control_version = max(
-            current_control_version,
-            queue_state.get("controlVersion", 0),
+        state.finish_prepare(prepare["prepareId"], "failed")
+        logger.error(
+            "Strict handoff commit enqueue failed for %s: %s",
+            commit_payload["handoffId"],
+            type(exc).__name__,
         )
-    _validate_source_base_control_version(
-        session_id,
-        target_client_id,
-        payload,
-        current_control_version=current_control_version,
-    )
-    control_version = current_control_version + 1
-    return {
-        "userName": current_user_name,
-        "action": "queue.playItem" if action in ("player.next", "player.prev") else action,
-        "sessionId": session_id,
-        "targetClientId": target_client_id,
-        "sourceClientId": current_client.get("clientId"),
-        "timelineId": timeline_id,
-        "queueSongIds": list(queue_song_ids or []),
-        "currentIndex": current_index,
-        "trackId": track_id,
-        "positionMs": position_ms,
-        "controlVersion": control_version,
-    }
-
-
-def _build_seek_media_change_commit_payload(
-    current_user_name,
-    current_client,
-    target_client_id,
-    target_client,
-    payload,
-):
-    session_id = payload.get("sessionId") or target_client.get("sessionId")
-    if not isinstance(session_id, str) or not session_id:
-        raise ValueError("player.seek requires a non-empty sessionId")
-
-    position_ms = payload.get("positionMs")
-    if not _is_non_negative_int(position_ms):
-        raise ValueError("player.seek positionMs must be a non-negative integer")
-
-    playback_state = state.get_playback_state(session_id, target_client_id) or {}
-    queue_state = state.get_local_queue(session_id, target_client_id) or state.get_queue(session_id)
-    queue_song_ids = list(
-        (queue_state or {}).get("queueSongIds")
-        or playback_state.get("queueSongIds")
-        or []
-    )
-    current_index = playback_state.get("currentIndex", 0)
-    requested_index = payload.get("queueIndex", payload.get("currentIndex"))
-    requested_track_id = payload.get("trackId")
-
-    if requested_index is not None:
-        if not _is_int(requested_index) or requested_index < 0:
-            raise ValueError("player.seek queueIndex must be a non-negative integer")
-        if requested_index >= len(queue_song_ids):
-            raise ValueError("player.seek queueIndex is out of bounds")
-        current_index = requested_index
-        requested_track_id = queue_song_ids[current_index]
-    elif isinstance(requested_track_id, str) and requested_track_id:
-        if queue_song_ids and requested_track_id in queue_song_ids:
-            current_index = queue_song_ids.index(requested_track_id)
-    else:
-        return None
-
-    if requested_track_id == playback_state.get("trackId"):
-        return None
-
-    current_control_version = playback_state.get("controlVersion", 0)
-    if queue_state is not None:
-        current_control_version = max(
-            current_control_version,
-            queue_state.get("controlVersion", 0),
+        _run_post_commit_push(
+            "playback.ready",
+            post_commit_request_id,
+            lambda: _send_handoff_cancel_to_target(
+                failed,
+                "commit_failed",
+            ),
         )
-    _validate_source_base_control_version(
-        session_id,
-        target_client_id,
-        payload,
-        current_control_version=current_control_version,
-    )
-
-    return {
-        "userName": current_user_name,
-        "action": "queue.playItem",
-        "sessionId": session_id,
-        "targetClientId": target_client_id,
-        "sourceClientId": current_client.get("clientId"),
-        "timelineId": f"session:{session_id}:client:{target_client_id}",
-        "queueSongIds": queue_song_ids,
-        "currentIndex": current_index,
-        "trackId": requested_track_id,
-        "positionMs": position_ms,
-        "controlVersion": current_control_version + 1,
-    }
-
-
-def _source_prepare_target_client_ids(source_client_id, user_name):
-    target_client_ids = [source_client_id]
-    for relationship in state.list_followers_for_source(source_client_id):
-        follower_client_id = relationship.get("followerClientId")
-        if not follower_client_id or follower_client_id in target_client_ids:
-            continue
-        follower_client = state.get_client(
-            follower_client_id,
-            user_name=user_name,
+        return failed
+    state.finish_prepare(prepare["prepareId"], "committed")
+    handoff = state.update_playback_handoff(
+        commit_payload["handoffId"],
+        status="committed",
+        complete_expires_at_ms=complete_expires_at_ms,
+        snapshot=handoff.get("snapshot") or {},
+    ) or handoff
+    if post_commit_request_id is not None:
+        _store_event_confirmations(
+            [_build_handoff_status_message(handoff)]
         )
-        if follower_client is None or not _has_role(follower_client, "player"):
-            continue
-        if not (
-            _client_supports(follower_client, CAPABILITY_EFFECTIVE_AT)
-            and _client_supports(follower_client, CAPABILITY_PLAYBACK_PREPARE)
-        ):
-            continue
-        target_client_ids.append(follower_client_id)
-    return target_client_ids
+    socketio.start_background_task(
+        _expire_handoff_complete_later,
+        commit_payload["handoffId"],
+    )
+    return handoff
 
-
-def _create_source_prepare(current_user_name, current_client, target_client_id, request_id, commit_payload):
-    prepare_id = _new_prepare_id()
-    now_ms = _server_time_ms()
-    target_client_ids = _source_prepare_target_client_ids(
-        target_client_id,
-        current_user_name,
-    )
-    prepare = state.create_prepare(
-        prepare_id,
-        commit_payload["action"],
-        commit_payload["timelineId"],
-        target_client_ids,
-        [target_client_id],
-        commit_payload["controlVersion"],
-        commit_payload,
-        now_ms,
-        now_ms + PREPARE_TIMEOUT_MS,
-        request_sid=request.sid,
-        request_id=request_id,
-    )
-    _send_playback_prepare(
-        prepare,
-        {
-            "prepareId": prepare_id,
-            "sourceClientId": target_client_id,
-            "timelineId": commit_payload["timelineId"],
-            "queueSongIds": list(commit_payload.get("queueSongIds") or []),
-            "currentIndex": commit_payload.get("currentIndex", 0),
-            "trackId": commit_payload.get("trackId"),
-            "positionMs": commit_payload.get("positionMs", 0),
-            "controlVersion": commit_payload["controlVersion"],
-            "state": "playing",
-        },
-    )
-    socketio.start_background_task(_expire_prepare_later, prepare_id)
-    _send_ack(
-        request_id,
-        {
-            "preparing": True,
-            "prepareId": prepare_id,
-            "targetClientId": target_client_id,
-            "targetClientIds": target_client_ids,
-            "protocolPath": PROTOCOL_TWO_PHASE,
-        },
-    )
-    _log_emo_event(
-        logging.INFO,
-        "playback_prepare",
-        result="created",
-        user=current_user_name,
-        client_request_id=request_id,
-        source_client_id=current_client.get("clientId"),
-        target_client_id=target_client_id,
-        prepare_id=prepare_id,
-        protocol_path=PROTOCOL_TWO_PHASE,
-    )
-    return prepare
 
 
 def _strict_v2_control_capability(action):
@@ -5337,404 +3586,6 @@ def _handle_strict_v2_context_control(
             current_user_name,
             playback_context_id,
         ),
-    )
-    return True
-
-
-def _handle_v2_context_control(current_user_name, current_client, action, payload, request_id):
-    strict_v2 = _is_strict_playback_context_v2(current_client)
-    if strict_v2:
-        return _handle_strict_v2_context_control(
-            current_user_name,
-            current_client,
-            action,
-            payload,
-            request_id,
-        )
-    playback_context_id = _resolve_v2_playback_context_id(
-        payload,
-        strict_v2=strict_v2,
-    )
-    if not isinstance(playback_context_id, str) or not playback_context_id:
-        raise ValueError(f"{action} requires a non-empty playbackContextId")
-
-    context = _get_existing_playback_context(
-        playback_context_id,
-        current_user_name,
-    )
-    if context is None:
-        raise LookupError("Playback context not found")
-    _ensure_playback_context_for_user(context, current_user_name)
-    _ensure_not_follow_source_context_control(
-        current_client,
-        playback_context_id,
-        action,
-    )
-
-    current_control_version = context.get("controlVersion", 0)
-    base_control_version = _get_optional_source_base_control_version(payload)
-    if (
-        base_control_version is not None
-        and base_control_version != current_control_version
-    ):
-        raise ControlConflictError(
-            "Playback control version conflict",
-            current_control_version=current_control_version,
-        )
-
-    authority_client_id = context.get("authorityClientId")
-    authority_client = state.get_client(
-        authority_client_id,
-        user_name=current_user_name,
-    )
-    authority_sid = state.get_sid_for_client(
-        authority_client_id,
-        user_name=current_user_name,
-    )
-    if authority_client is None or authority_sid is None:
-        raise PlaybackAuthorityOfflineError("Playback context authority is offline")
-    if authority_client.get("userName") != current_user_name:
-        raise PermissionError("Playback context authority belongs to another user")
-
-    command_payload = dict(payload)
-    command_payload["playbackContextId"] = playback_context_id
-    command_payload["authorityClientId"] = authority_client_id
-    command_payload["controlVersion"] = current_control_version + 1
-    command_payload.pop("sessionId", None)
-
-    if action == "player.pause":
-        position_ms = payload.get("positionMs")
-        if position_ms is not None and not _is_non_negative_int(position_ms):
-            raise ValueError("player.pause positionMs must be a non-negative integer")
-        updated_context = state.apply_playback_context_control(
-            playback_context_id,
-            current_client.get("clientId"),
-            state_name="paused",
-            position_ms=position_ms,
-            control_version=current_control_version + 1,
-        )
-    elif action == "player.seek":
-        position_ms = payload.get("positionMs")
-        if not _is_non_negative_int(position_ms):
-            raise ValueError("player.seek positionMs must be a non-negative integer")
-        updated_context = state.apply_playback_context_control(
-            playback_context_id,
-            current_client.get("clientId"),
-            state_name=context.get("state") or "paused",
-            position_ms=position_ms,
-            control_version=current_control_version + 1,
-        )
-    elif action in ("player.play", "player.next", "player.prev", "queue.playItem"):
-        queue_song_ids = list(context.get("queueSongIds") or [])
-        current_index = context.get("currentIndex", 0)
-        if not _is_int(current_index) or current_index < 0:
-            current_index = 0
-        requested_index = current_index
-        if action == "queue.playItem":
-            requested_index = payload.get("queueIndex", payload.get("currentIndex"))
-            requested_track_id = payload.get("trackId")
-            if requested_index is None:
-                if not isinstance(requested_track_id, str) or not requested_track_id:
-                    raise ValueError("queue.playItem requires queueIndex or trackId")
-                if requested_track_id not in queue_song_ids:
-                    raise ValueError("queue.playItem trackId is not in context queue")
-                requested_index = queue_song_ids.index(requested_track_id)
-        elif action == "player.next":
-            requested_index = current_index + 1
-        elif action == "player.prev":
-            requested_index = max(0, current_index - 1)
-        if not _is_int(requested_index) or requested_index < 0:
-            raise ValueError(f"{action} queueIndex must be a non-negative integer")
-        if requested_index >= len(queue_song_ids):
-            raise ValueError(f"{action} queueIndex is out of bounds")
-        position_ms = payload.get(
-            "positionMs",
-            context.get("positionMs", 0) if action == "player.play" else 0,
-        )
-        if not _is_non_negative_int(position_ms):
-            raise ValueError(f"{action} positionMs must be a non-negative integer")
-        command_payload["queueIndex"] = requested_index
-        command_payload["currentIndex"] = requested_index
-        command_payload["trackId"] = queue_song_ids[requested_index]
-        command_payload["positionMs"] = position_ms
-        updated_context = state.apply_playback_context_control(
-            playback_context_id,
-            current_client.get("clientId"),
-            state_name="playing",
-            position_ms=position_ms,
-            current_index=requested_index,
-            control_version=current_control_version + 1,
-        )
-    else:
-        return False
-
-    if updated_context is None:
-        raise LookupError("Playback context not found")
-    _supersede_prepares_for_timeline(
-        updated_context.get("timelineId") or f"playback:{playback_context_id}"
-    )
-    _update_playback_context_snapshot(current_user_name, updated_context)
-    _broadcast_playback_context_state_v2(current_user_name, playback_context_id)
-    outgoing_payload = command_payload
-    if _is_strict_playback_context_v2(authority_client):
-        source_client_id = current_client.get("clientId")
-        if action == "queue.playItem":
-            outgoing_payload = {
-                "playbackContextId": playback_context_id,
-                "queueSongIds": list(updated_context.get("queueSongIds") or []),
-                "queueIndex": updated_context.get("currentIndex"),
-                "queueRevision": updated_context.get("queueRevision"),
-                "controlVersion": updated_context.get("controlVersion"),
-                "sourceClientId": source_client_id,
-            }
-        else:
-            outgoing_payload = {
-                "playbackContextId": playback_context_id,
-                "controlVersion": updated_context.get("controlVersion"),
-                "sourceClientId": source_client_id,
-            }
-            if action in {"player.play", "player.pause", "player.seek"}:
-                outgoing_payload["positionMs"] = updated_context.get("positionMs", 0)
-    _emit_message(
-        _build_message(
-            "command",
-            action,
-            outgoing_payload,
-            requestId=request_id,
-            sourceClientId=current_client.get("clientId"),
-            targetClientId=authority_client_id,
-        ),
-        authority_sid,
-    )
-    _send_ack(
-        request_id,
-        {
-            "updated": True,
-            "protocolPath": "playback_context_v2",
-            "playbackContext": serializePlaybackContextV2(updated_context),
-            "authorityClientId": authority_client_id,
-        },
-    )
-    return True
-
-
-def _handle_server_mediated_control(current_user_name, current_client, message, request_id):
-    action = message["action"]
-    if action not in (
-        "player.play",
-        "player.pause",
-        "player.seek",
-        "player.next",
-        "player.prev",
-        "queue.playItem",
-    ):
-        return False
-
-    payload = message.get("payload") or {}
-    if action in (
-        "player.play",
-        "player.pause",
-        "player.seek",
-        "player.next",
-        "player.prev",
-        "queue.playItem",
-    ) and (
-        _is_strict_playback_context_v2(current_client) or _is_context_payload(payload)
-    ):
-        return _handle_v2_context_control(
-            current_user_name,
-            current_client,
-            action,
-            payload,
-            request_id,
-        )
-
-    target_client_id, target_sid, target_client = _resolve_control_target(current_client, message)
-    protocol = _select_playback_protocol(
-        [target_client_id],
-        user_name=current_user_name,
-    )
-    if protocol == PROTOCOL_LEGACY:
-        return False
-
-    if action == "player.pause":
-        session_id = payload.get("sessionId") or target_client.get("sessionId")
-        current_control_version = _current_source_control_version(
-            session_id,
-            target_client_id,
-        )
-        _validate_source_base_control_version(
-            session_id,
-            target_client_id,
-            payload,
-            current_control_version=current_control_version,
-        )
-        position_ms = payload.get("positionMs")
-        playback_state = state.update_playback_control(
-            session_id,
-            target_client_id,
-            state_name="paused",
-            position_ms=position_ms,
-            updated_by_client_id=current_client.get("clientId"),
-            control_version=current_control_version + 1,
-        )
-        _supersede_prepares_for_timeline(
-            playback_state.get("timelineId") or _source_timeline_id(session_id, target_client_id)
-        )
-        _save_playback_state_snapshot(current_user_name, playback_state)
-        _broadcast_playback_state(current_user_name, session_id)
-        _emit_message(
-            _build_message(
-                "command",
-                "player.pause",
-                payload,
-                requestId=request_id,
-                sourceClientId=current_client.get("clientId"),
-                targetClientId=target_client_id,
-            ),
-            target_sid,
-        )
-        _send_ack(
-            request_id,
-            {
-                "updated": True,
-                "protocolPath": protocol,
-                "playback": playback_state,
-            },
-        )
-        return True
-
-    commit_payload = None
-    if action == "player.seek":
-        commit_payload = _build_seek_media_change_commit_payload(
-            current_user_name,
-            current_client,
-            target_client_id,
-            target_client,
-            payload,
-        )
-
-    if action == "player.seek" and commit_payload is None:
-        session_id = payload.get("sessionId") or target_client.get("sessionId")
-        position_ms = payload.get("positionMs")
-        if not _is_non_negative_int(position_ms):
-            raise ValueError("player.seek positionMs must be a non-negative integer")
-        current_playback = state.get_playback_state(session_id, target_client_id) or {}
-        current_control_version = _current_source_control_version(
-            session_id,
-            target_client_id,
-        )
-        _validate_source_base_control_version(
-            session_id,
-            target_client_id,
-            payload,
-            current_control_version=current_control_version,
-        )
-        state_name = current_playback.get("state") or "paused"
-        effective_at_server_ms = (
-            _server_time_ms() + 250
-            if state_name == "playing"
-            else None
-        )
-        playback_state = state.update_playback_control(
-            session_id,
-            target_client_id,
-            state_name=state_name,
-            track_id=current_playback.get("trackId"),
-            position_ms=position_ms,
-            queue_song_ids=current_playback.get("queueSongIds"),
-            current_index=current_playback.get("currentIndex"),
-            updated_by_client_id=current_client.get("clientId"),
-            effective_at_server_ms=effective_at_server_ms,
-            control_version=current_control_version + 1,
-        )
-        _supersede_prepares_for_timeline(
-            playback_state.get("timelineId") or _source_timeline_id(session_id, target_client_id)
-        )
-        _save_playback_state_snapshot(current_user_name, playback_state)
-        _broadcast_playback_state(current_user_name, session_id)
-        command_payload = dict(payload)
-        if effective_at_server_ms is not None:
-            command_payload["effectiveAtServerMs"] = effective_at_server_ms
-            command_payload["controlVersion"] = playback_state["controlVersion"]
-        _emit_message(
-            _build_message(
-                "command",
-                "player.seek",
-                command_payload,
-                requestId=request_id,
-                sourceClientId=current_client.get("clientId"),
-                targetClientId=target_client_id,
-            ),
-            target_sid,
-        )
-        _send_ack(
-            request_id,
-            {
-                "updated": True,
-                "protocolPath": PROTOCOL_SINGLE_FUTURE,
-                "playback": playback_state,
-            },
-        )
-        return True
-
-    if commit_payload is None:
-        commit_payload = _build_source_control_commit_payload(
-            current_user_name,
-            current_client,
-            target_client_id,
-            target_client,
-            action,
-            payload,
-        )
-    if commit_payload is None:
-        return False
-
-    if protocol == PROTOCOL_TWO_PHASE:
-        _create_source_prepare(
-            current_user_name,
-            current_client,
-            target_client_id,
-            request_id,
-            commit_payload,
-        )
-        return True
-
-    effective_at_server_ms = _effective_at_server_ms(PROTOCOL_SINGLE_FUTURE)
-    playback_state = state.update_playback_control(
-        commit_payload["sessionId"],
-        target_client_id,
-        state_name="playing",
-        track_id=commit_payload.get("trackId"),
-        position_ms=commit_payload.get("positionMs", 0),
-        queue_song_ids=commit_payload.get("queueSongIds"),
-        current_index=commit_payload.get("currentIndex"),
-        updated_by_client_id=current_client.get("clientId"),
-        effective_at_server_ms=effective_at_server_ms,
-        control_version=commit_payload.get("controlVersion"),
-    )
-    _supersede_prepares_for_timeline(
-        playback_state.get("timelineId")
-        or _source_timeline_id(commit_payload["sessionId"], target_client_id)
-    )
-    _save_playback_state_snapshot(current_user_name, playback_state)
-    _broadcast_playback_state(current_user_name, commit_payload["sessionId"])
-    _send_target_player_play(
-        target_client_id,
-        current_client.get("clientId"),
-        request_id,
-        commit_payload["sessionId"],
-        effective_at_server_ms,
-        playback_state["controlVersion"],
-        user_name=current_user_name,
-    )
-    _send_ack(
-        request_id,
-        {
-            "updated": True,
-            "protocolPath": protocol,
-            "playback": playback_state,
-        },
     )
     return True
 
@@ -7481,410 +5332,6 @@ def _handle_strict_broadcast_play_item(
     )
 
 
-def _handle_broadcast_start(current_user_name, current_client, payload, request_id):
-    if current_client is None:
-        raise PermissionError("Register the device before starting broadcast")
-
-    playback_context_id = _get_broadcast_playback_context_id(
-        payload,
-        strict_v2=False,
-    )
-    _ensure_broadcast_playback_context_available(
-        current_user_name,
-        playback_context_id,
-    )
-
-    queue_song_ids = payload.get("queueSongIds")
-    current_index = payload.get("currentIndex", 0)
-    position_ms = payload.get("positionMs", 0)
-    auto_play = payload.get("autoPlay", False)
-    if not isinstance(auto_play, bool):
-        raise ValueError("autoPlay must be a boolean")
-
-    _validate_broadcast_queue(queue_song_ids, current_index, position_ms)
-    queue_song_ids = list(queue_song_ids)
-    if not queue_song_ids:
-        auto_play = False
-        state_name = "stopped"
-        current_index = 0
-        position_ms = 0
-    else:
-        state_name = "playing" if auto_play else "stopped"
-
-    control_policy = _validate_control_policy(payload.get("controlPolicy"))
-    participant_ids, skipped_client_ids = _resolve_broadcast_start_participants(
-        current_user_name,
-        current_client,
-        payload,
-    )
-    protocol = (
-        _select_playback_protocol(participant_ids, user_name=current_user_name)
-        if state_name == "playing"
-        else PROTOCOL_LEGACY
-    )
-    if protocol == PROTOCOL_TWO_PHASE:
-        broadcast_id = _new_broadcast_id()
-        track_id = queue_song_ids[current_index] if queue_song_ids else None
-        prepare_payload = {
-            "broadcastId": broadcast_id,
-            "timelineId": f"broadcast:{broadcast_id}",
-            "userName": current_user_name,
-            "ownerClientId": current_client.get("clientId"),
-            "sourceClientId": current_client.get("clientId"),
-            "participants": list(participant_ids),
-            "skippedClientIds": list(skipped_client_ids),
-            "queueSongIds": list(queue_song_ids),
-            "currentIndex": current_index,
-            "trackId": track_id,
-            "positionMs": position_ms,
-            "stateName": state_name,
-            "controlPolicy": control_policy,
-            "updatedByClientId": current_client.get("clientId"),
-            "autoPlay": auto_play,
-            "controlVersion": 1,
-        }
-        if playback_context_id is not None:
-            prepare_payload["playbackContextId"] = playback_context_id
-        return _create_broadcast_prepare(
-            "broadcast.start",
-            current_user_name,
-            current_client,
-            participant_ids,
-            request_id,
-            request.sid,
-            prepare_payload,
-        )
-
-    effective_at_server_ms = (
-        _effective_at_server_ms(PROTOCOL_SINGLE_FUTURE)
-        if protocol == PROTOCOL_SINGLE_FUTURE and state_name == "playing"
-        else None
-    )
-    broadcast = state.create_broadcast(
-        _new_broadcast_id(),
-        current_user_name,
-        current_client.get("clientId"),
-        participant_ids,
-        queue_song_ids,
-        current_index if queue_song_ids else None,
-        position_ms,
-        state_name,
-        control_policy,
-        current_client.get("clientId"),
-        effective_at_server_ms=effective_at_server_ms,
-        playback_context_id=playback_context_id,
-    )
-    _sync_broadcast_playback_context(broadcast)
-
-    for participant_id in participant_ids:
-        participant = state.get_client(
-            participant_id,
-            user_name=current_user_name,
-        )
-        if participant is None:
-            continue
-        state.update_broadcast_participant_state(
-            broadcast["broadcastId"],
-            participant_id,
-            participant.get("sessionId"),
-            {
-                "state": state_name,
-                "trackId": broadcast.get("trackId"),
-                "positionMs": position_ms,
-            },
-            online=True,
-        )
-
-    _send_ack(
-        request_id,
-        {
-            "started": True,
-            "broadcastId": broadcast["broadcastId"],
-            "participants": list(broadcast.get("participants") or []),
-            "skippedClientIds": skipped_client_ids,
-            "broadcast": broadcast,
-            "protocolPath": protocol,
-        },
-    )
-    _broadcast_to_participants(
-        broadcast,
-        "broadcast.start",
-        "command",
-        current_client.get("clientId"),
-        request_id=request_id,
-        extra_payload={"autoPlay": auto_play, "serverStartAt": None, "protocolPath": protocol},
-    )
-    return broadcast
-
-
-def _handle_broadcast_status(current_user_name, current_client, payload, request_id):
-    if current_client is None:
-        raise PermissionError("Register the device before requesting broadcast status")
-    broadcast = _get_broadcast_from_payload(current_user_name, payload)
-    _send_ack(request_id, _build_broadcast_status_payload(broadcast))
-    _broadcast_status_to_requester(broadcast)
-    return broadcast
-
-
-def _handle_broadcast_queue_sync(current_user_name, current_client, payload, request_id):
-    broadcast = _get_broadcast_from_payload(current_user_name, payload)
-    _require_broadcast_control(current_client, broadcast)
-    base_version = _get_broadcast_base_control_version(payload)
-
-    queue_song_ids = payload.get("queueSongIds")
-    current_index = payload.get("currentIndex", 0)
-    position_ms = payload.get("positionMs", 0)
-    _validate_broadcast_queue(queue_song_ids, current_index, position_ms)
-
-    state_name = "stopped" if not queue_song_ids else broadcast.get("state") or "stopped"
-    updated = _update_active_broadcast_state(
-        broadcast["broadcastId"],
-        current_client.get("clientId"),
-        queue_song_ids=queue_song_ids,
-        current_index=current_index,
-        position_ms=position_ms,
-        state_name=state_name,
-        expected_version=base_version,
-        increment_queue_revision=True,
-    )
-    _send_ack(request_id, {"updated": True, "broadcast": updated})
-    _broadcast_to_participants(
-        updated,
-        "broadcast.queue.sync",
-        "state",
-        current_client.get("clientId"),
-        request_id=request_id,
-    )
-    return updated
-
-
-def _handle_broadcast_play_item(current_user_name, current_client, payload, request_id):
-    broadcast = _get_broadcast_from_payload(current_user_name, payload)
-    _require_broadcast_control(current_client, broadcast)
-    base_version = _get_broadcast_base_control_version(payload)
-
-    queue_index = payload.get("queueIndex")
-    if not _is_int(queue_index) or queue_index < 0:
-        raise ValueError("queueIndex must be a non-negative integer")
-    queue_song_ids = broadcast.get("queueSongIds") or []
-    if queue_index >= len(queue_song_ids):
-        raise ValueError("queueIndex is out of bounds")
-
-    position_ms = payload.get("positionMs", 0)
-    if not _is_non_negative_int(position_ms):
-        raise ValueError("positionMs must be a non-negative integer")
-    _ensure_broadcast_base_control_version_current(broadcast, base_version)
-
-    protocol = _select_playback_protocol(
-        broadcast.get("participants") or [],
-        user_name=current_user_name,
-    )
-    if protocol == PROTOCOL_TWO_PHASE:
-        prepare_payload = {
-            "broadcastId": broadcast["broadcastId"],
-            "timelineId": broadcast.get("timelineId") or f"broadcast:{broadcast['broadcastId']}",
-            "ownerClientId": broadcast.get("ownerClientId"),
-            "sourceClientId": current_client.get("clientId"),
-            "participants": list(broadcast.get("participants") or []),
-            "queueSongIds": list(queue_song_ids),
-            "currentIndex": queue_index,
-            "trackId": queue_song_ids[queue_index],
-            "positionMs": position_ms,
-            "updatedByClientId": current_client.get("clientId"),
-            "queueIndex": queue_index,
-            "expectedVersion": base_version,
-            "controlVersion": broadcast.get("controlVersion", broadcast.get("version", 0)) + 1,
-        }
-        if broadcast.get("playbackContextId") is not None:
-            prepare_payload["playbackContextId"] = broadcast.get("playbackContextId")
-        return _create_broadcast_prepare(
-            "broadcast.playItem",
-            current_user_name,
-            current_client,
-            broadcast.get("participants") or [],
-            request_id,
-            request.sid,
-            prepare_payload,
-        )
-
-    effective_at_server_ms = (
-        _effective_at_server_ms(PROTOCOL_SINGLE_FUTURE)
-        if protocol == PROTOCOL_SINGLE_FUTURE
-        else None
-    )
-    updated = _update_active_broadcast_state(
-        broadcast["broadcastId"],
-        current_client.get("clientId"),
-        current_index=queue_index,
-        position_ms=position_ms,
-        state_name="playing",
-        expected_version=base_version,
-        effective_at_server_ms=effective_at_server_ms,
-    )
-    _send_ack(request_id, {"updated": True, "broadcast": updated})
-    _broadcast_to_participants(
-        updated,
-        "broadcast.playItem",
-        "command",
-        current_client.get("clientId"),
-        request_id=request_id,
-        extra_payload={"queueIndex": queue_index, "protocolPath": protocol},
-    )
-    return updated
-
-
-def _handle_broadcast_play(current_user_name, current_client, payload, request_id):
-    broadcast = _get_broadcast_from_payload(current_user_name, payload)
-    _require_broadcast_control(current_client, broadcast)
-    queue_song_ids = broadcast.get("queueSongIds") or []
-    current_index = broadcast.get("currentIndex", 0)
-    if not queue_song_ids:
-        raise ValueError("broadcast.play requires a non-empty queue")
-    if not _is_int(current_index) or current_index < 0 or current_index >= len(queue_song_ids):
-        raise ValueError("broadcast.play requires a valid currentIndex")
-
-    expected_version = _get_optional_broadcast_base_control_version(payload)
-    _ensure_broadcast_base_control_version_current(broadcast, expected_version)
-    protocol = _select_playback_protocol(
-        broadcast.get("participants") or [],
-        user_name=current_user_name,
-    )
-    if protocol == PROTOCOL_TWO_PHASE:
-        prepare_payload = {
-            "broadcastId": broadcast["broadcastId"],
-            "timelineId": broadcast.get("timelineId") or f"broadcast:{broadcast['broadcastId']}",
-            "ownerClientId": broadcast.get("ownerClientId"),
-            "sourceClientId": current_client.get("clientId"),
-            "participants": list(broadcast.get("participants") or []),
-            "queueSongIds": list(queue_song_ids),
-            "currentIndex": current_index,
-            "trackId": queue_song_ids[current_index],
-            "positionMs": broadcast.get("positionMs", 0),
-            "updatedByClientId": current_client.get("clientId"),
-            "expectedVersion": expected_version,
-            "controlVersion": broadcast.get("controlVersion", broadcast.get("version", 0)) + 1,
-        }
-        if broadcast.get("playbackContextId") is not None:
-            prepare_payload["playbackContextId"] = broadcast.get("playbackContextId")
-        return _create_broadcast_prepare(
-            "broadcast.play",
-            current_user_name,
-            current_client,
-            broadcast.get("participants") or [],
-            request_id,
-            request.sid,
-            prepare_payload,
-        )
-
-    effective_at_server_ms = (
-        _effective_at_server_ms(PROTOCOL_SINGLE_FUTURE)
-        if protocol == PROTOCOL_SINGLE_FUTURE
-        else None
-    )
-    updated = _update_active_broadcast_state(
-        broadcast["broadcastId"],
-        current_client.get("clientId"),
-        state_name="playing",
-        expected_version=expected_version,
-        effective_at_server_ms=effective_at_server_ms,
-    )
-    _send_ack(request_id, {"updated": True, "broadcast": updated})
-    _broadcast_to_participants(
-        updated,
-        "broadcast.play",
-        "command",
-        current_client.get("clientId"),
-        request_id=request_id,
-        extra_payload={"protocolPath": protocol},
-    )
-    return updated
-
-
-def _handle_broadcast_pause(current_user_name, current_client, payload, request_id):
-    broadcast = _get_broadcast_from_payload(current_user_name, payload)
-    _require_broadcast_control(current_client, broadcast)
-    position_ms = payload.get("positionMs")
-    if position_ms is None:
-        position_ms = _estimate_broadcast_position_ms(broadcast)
-    if not _is_non_negative_int(position_ms):
-        raise ValueError("positionMs must be a non-negative integer")
-
-    updated = _update_active_broadcast_state(
-        broadcast["broadcastId"],
-        current_client.get("clientId"),
-        position_ms=position_ms,
-        state_name="paused",
-        expected_version=_get_optional_broadcast_base_control_version(payload),
-    )
-    _send_ack(request_id, {"updated": True, "broadcast": updated})
-    _broadcast_to_participants(
-        updated,
-        "broadcast.pause",
-        "command",
-        current_client.get("clientId"),
-        request_id=request_id,
-    )
-    return updated
-
-
-def _handle_broadcast_seek(current_user_name, current_client, payload, request_id):
-    broadcast = _get_broadcast_from_payload(current_user_name, payload)
-    _require_broadcast_control(current_client, broadcast)
-    position_ms = payload.get("positionMs")
-    if not _is_non_negative_int(position_ms):
-        raise ValueError("positionMs must be a non-negative integer")
-
-    updated = _update_active_broadcast_state(
-        broadcast["broadcastId"],
-        current_client.get("clientId"),
-        position_ms=position_ms,
-        expected_version=_get_optional_broadcast_base_control_version(payload),
-    )
-    _send_ack(request_id, {"updated": True, "broadcast": updated})
-    _broadcast_to_participants(
-        updated,
-        "broadcast.seek",
-        "command",
-        current_client.get("clientId"),
-        request_id=request_id,
-    )
-    return updated
-
-
-def _handle_broadcast_stop(current_user_name, current_client, payload, request_id):
-    broadcast = _get_broadcast_from_payload(current_user_name, payload)
-    _require_broadcast_control(current_client, broadcast)
-    try:
-        updated = state.stop_broadcast(
-            broadcast["broadcastId"],
-            current_client.get("clientId"),
-            expected_version=_get_optional_broadcast_base_control_version(payload),
-        )
-    except BroadcastInactiveError as exc:
-        raise ValueError(str(exc))
-    except BroadcastVersionMismatchError as exc:
-        raise BroadcastConflictError(
-            "Broadcast control version conflict",
-            current_version=exc.current_version,
-            current_control_version=exc.current_control_version,
-        )
-    if updated is None:
-        raise LookupError("Broadcast not found")
-    _supersede_prepares_for_timeline(
-        updated.get("timelineId") or f"broadcast:{broadcast['broadcastId']}"
-    )
-    _sync_broadcast_playback_context(updated)
-    _send_ack(request_id, {"stopped": True, "broadcast": updated})
-    _broadcast_to_participants(
-        updated,
-        "broadcast.stop",
-        "command",
-        current_client.get("clientId"),
-        request_id=request_id,
-    )
-    return updated
-
-
 def _strict_terminal_drain_allowed(
     user_name,
     current_client,
@@ -7930,96 +5377,38 @@ def _strict_terminal_drain_allowed(
 
 
 def _handle_broadcast_action(current_user_name, current_client, action, payload, request_id):
-    strict_v2 = _is_strict_playback_context_v2(current_client)
-    if action == "broadcast.feedback" and not strict_v2:
-        raise CapabilityRequiredError(
-            "broadcast.feedback requires strict-v2 Broadcast"
-        )
-    if strict_v2:
-        if (
-            not _client_supports(current_client, CAPABILITY_SUPPORTS_BROADCAST)
-            and not _strict_terminal_drain_allowed(
-                current_user_name,
-                current_client,
-                action,
-                payload,
-            )
-        ):
-            raise CapabilityRequiredError("strict-v2 client does not support Broadcast")
-        _reject_session_id_for_strict_v2(payload, strict_v2=True)
-        if action != "broadcast.start" and not payload.get("playbackContextId"):
-            raise ValueError(f"{action} requires a non-empty playbackContextId")
-        strict_handlers = {
-            "broadcast.start": _handle_strict_broadcast_start,
-            "broadcast.status": _handle_strict_broadcast_status,
-            "broadcast.feedback": _handle_strict_broadcast_feedback,
-            "broadcast.playItem": _handle_strict_broadcast_play_item,
-            "broadcast.play": _handle_strict_broadcast_play,
-            "broadcast.pause": _handle_strict_broadcast_pause,
-            "broadcast.seek": _handle_strict_broadcast_seek,
-            "broadcast.stop": _handle_strict_broadcast_stop,
-        }
-        handler = strict_handlers.get(action)
-        if handler is None:
-            return None
-        return handler(
+    if (
+        not _client_supports(current_client, CAPABILITY_SUPPORTS_BROADCAST)
+        and not _strict_terminal_drain_allowed(
             current_user_name,
             current_client,
+            action,
             payload,
-            request_id,
         )
-    if action == "broadcast.start":
-        return _handle_broadcast_start(current_user_name, current_client, payload, request_id)
-    if action == "broadcast.status":
-        return _handle_broadcast_status(current_user_name, current_client, payload, request_id)
-    if action == "broadcast.queue.sync":
-        return _handle_broadcast_queue_sync(current_user_name, current_client, payload, request_id)
-    if action == "broadcast.playItem":
-        return _handle_broadcast_play_item(current_user_name, current_client, payload, request_id)
-    if action == "broadcast.play":
-        return _handle_broadcast_play(current_user_name, current_client, payload, request_id)
-    if action == "broadcast.pause":
-        return _handle_broadcast_pause(current_user_name, current_client, payload, request_id)
-    if action == "broadcast.seek":
-        return _handle_broadcast_seek(current_user_name, current_client, payload, request_id)
-    if action == "broadcast.stop":
-        return _handle_broadcast_stop(current_user_name, current_client, payload, request_id)
-    return None
-
-
-def _validate_queue_play_item(target_client_id, payload):
-    session_id = payload.get("sessionId")
-    if not isinstance(session_id, str) or not session_id:
-        raise ValueError("queue.playItem requires a non-empty sessionId")
-
-    queue_index = payload.get("queueIndex")
-    if not isinstance(queue_index, int):
-        raise ValueError("queue.playItem requires queueIndex as an integer")
-    if queue_index < 0:
-        raise ValueError("queue.playItem requires queueIndex >= 0")
-
-    client_id = payload.get("clientId")
-    if client_id is not None:
-        if not isinstance(client_id, str) or not client_id:
-            raise ValueError("queue.playItem clientId must be a non-empty string")
-        if client_id != target_client_id:
-            raise ValueError("queue.playItem clientId must match targetClientId")
-
-
-def _validate_player_request_state(payload):
-    session_id = payload.get("sessionId")
-    if session_id is not None and (not isinstance(session_id, str) or not session_id):
-        raise ValueError("player.requestState sessionId must be a non-empty string")
-
-    for field_name in (
-        "includePlayback",
-        "includeSessionQueue",
-        "includeLocalQueue",
-        "includeReadyState",
     ):
-        field_value = payload.get(field_name)
-        if field_value is not None and not isinstance(field_value, bool):
-            raise ValueError(f"player.requestState {field_name} must be a boolean")
+        raise CapabilityRequiredError("strict-v2 client does not support Broadcast")
+    _reject_session_id(payload)
+    if action != "broadcast.start" and not payload.get("playbackContextId"):
+        raise ValueError(f"{action} requires a non-empty playbackContextId")
+    strict_handlers = {
+        "broadcast.start": _handle_strict_broadcast_start,
+        "broadcast.status": _handle_strict_broadcast_status,
+        "broadcast.feedback": _handle_strict_broadcast_feedback,
+        "broadcast.playItem": _handle_strict_broadcast_play_item,
+        "broadcast.play": _handle_strict_broadcast_play,
+        "broadcast.pause": _handle_strict_broadcast_pause,
+        "broadcast.seek": _handle_strict_broadcast_seek,
+        "broadcast.stop": _handle_strict_broadcast_stop,
+    }
+    handler = strict_handlers.get(action)
+    if handler is None:
+        return None
+    return handler(
+        current_user_name,
+        current_client,
+        payload,
+        request_id,
+    )
 
 
 def _follow_start_replay_or_conflict(
@@ -8050,9 +5439,8 @@ def _follow_start_replay_or_conflict(
 def _follow_replay_relationship(lease):
     return {
         "followerClientId": lease["followerClientId"],
-        "followerSessionId": lease["followerDeviceSessionId"],
+        "followerDeviceSessionId": lease["followerDeviceSessionId"],
         "sourceClientId": lease["sourceAuthorityClientId"],
-        "sourceSessionId": None,
         "sourcePlaybackContextId": lease["sourcePlaybackContextId"],
         "userName": lease["userName"],
         "active": lease["phase"] == "active",
@@ -8064,7 +5452,6 @@ def _restore_follow_live_state(lease, sid):
         lease["followerClientId"],
         lease["followerDeviceSessionId"],
         lease["sourceAuthorityClientId"],
-        None,
         lease["userName"],
         source_playback_context_id=lease["sourcePlaybackContextId"],
     )
@@ -8440,388 +5827,341 @@ def _handle_follow_start(current_user_name, current_client, payload, request_id,
     if current_client is None:
         raise PermissionError("Register the device before starting follow playback")
 
-    strict_v2 = _is_strict_playback_context_v2(current_client)
-    if strict_v2 or _is_follow_context_payload(payload):
-        if not strict_v2:
-            raise CapabilityRequiredError("Follow requires strict-v2 PlaybackContext")
-        _reject_session_id_for_strict_v2(payload, strict_v2)
-        if not _client_supports(current_client, CAPABILITY_SUPPORTS_FOLLOW):
-            raise CapabilityRequiredError("strict-v2 client does not support Follow")
-        if not _has_role(current_client, "player"):
-            raise CapabilityRequiredError("Follow requires the player role")
-        for capability in (
-            CAPABILITY_PLAYBACK_CONTEXT_V2,
-            CAPABILITY_EFFECTIVE_AT,
-            CAPABILITY_CAN_PLAY,
-            CAPABILITY_CAN_PAUSE,
-            CAPABILITY_CAN_SEEK,
-        ):
-            if not _client_supports(current_client, capability):
-                raise CapabilityRequiredError(
-                    "Follow requires %s" % capability
-                )
-        source_playback_context_id = payload.get("sourcePlaybackContextId")
-        if not isinstance(source_playback_context_id, str) or not source_playback_context_id:
-            raise ValueError("follow.start requires a non-empty sourcePlaybackContextId")
-        device_session_id = _resolve_v2_device_session_id(
-            payload,
-            current_client,
-            strict_v2=strict_v2,
-        )
-        if not isinstance(device_session_id, str) or not device_session_id:
-            raise ValueError("follow.start requires a non-empty deviceSessionId")
-        if strict_v2 and device_session_id != current_client.get("deviceSessionId"):
-            raise PermissionError("deviceSessionId does not match the registered device")
-        follower_client_id = current_client.get("clientId")
-        _require_broadcast_pair_action_allowed(
-            current_user_name,
-            follower_client_id,
-            device_session_id,
-        )
-        start_fingerprint = request_fingerprint(
-            "command",
-            "follow.start",
-            payload,
-        )
-        replay = _follow_start_replay_or_conflict(
+    _reject_session_id(payload)
+    if not _client_supports(current_client, CAPABILITY_SUPPORTS_FOLLOW):
+        raise CapabilityRequiredError("strict-v2 client does not support Follow")
+    if not _has_role(current_client, "player"):
+        raise CapabilityRequiredError("Follow requires the player role")
+    for capability in (
+        CAPABILITY_PLAYBACK_CONTEXT_V2,
+        CAPABILITY_EFFECTIVE_AT,
+        CAPABILITY_CAN_PLAY,
+        CAPABILITY_CAN_PAUSE,
+        CAPABILITY_CAN_SEEK,
+    ):
+        if not _client_supports(current_client, capability):
+            raise CapabilityRequiredError(
+                "Follow requires %s" % capability
+            )
+    source_playback_context_id = payload.get("sourcePlaybackContextId")
+    if not isinstance(source_playback_context_id, str) or not source_playback_context_id:
+        raise ValueError("follow.start requires a non-empty sourcePlaybackContextId")
+    device_session_id = _resolve_v2_device_session_id(
+        payload,
+        current_client,
+    )
+    if not isinstance(device_session_id, str) or not device_session_id:
+        raise ValueError("follow.start requires a non-empty deviceSessionId")
+    if device_session_id != current_client.get("deviceSessionId"):
+        raise PermissionError("deviceSessionId does not match the registered device")
+    follower_client_id = current_client.get("clientId")
+    _require_broadcast_pair_action_allowed(
+        current_user_name,
+        follower_client_id,
+        device_session_id,
+    )
+    start_fingerprint = request_fingerprint(
+        "command",
+        "follow.start",
+        payload,
+    )
+    replay = _follow_start_replay_or_conflict(
+        current_user_name,
+        follower_client_id,
+        device_session_id,
+        source_playback_context_id,
+        start_fingerprint,
+    )
+    if replay is not None:
+        lease, relationship = _resume_follow_replay(
             current_user_name,
             follower_client_id,
             device_session_id,
             source_playback_context_id,
             start_fingerprint,
+            sid,
+            replay,
         )
-        if replay is not None:
-            lease, relationship = _resume_follow_replay(
+        if lease is not None:
+            _send_ack(request_id, lease["startAck"])
+            return relationship
+
+    source_context = _get_existing_playback_context(
+        source_playback_context_id,
+        current_user_name,
+    )
+    if source_context is None:
+        raise LookupError("Playback context not found")
+    _ensure_playback_context_for_user(source_context, current_user_name)
+    _ensure_playback_context_active(source_context)
+    source_client_id = source_context.get("authorityClientId")
+    source_device_session_id = source_context.get(
+        "authorityDeviceSessionId"
+    )
+    if not isinstance(source_client_id, str) or not source_client_id:
+        raise FollowConflictError(
+            "Follow source authority is unavailable",
+            source_playback_context_id,
+        )
+    if (
+        not isinstance(source_device_session_id, str)
+        or not source_device_session_id
+    ):
+        raise FollowConflictError(
+            "Follow source authority device is unavailable",
+            source_playback_context_id,
+        )
+
+    suspended_bindings = listActivePlaybackContextBindings(
+        current_user_name,
+        follower_client_id,
+        device_session_id,
+    )
+    if len(suspended_bindings) != 1:
+        raise FollowConflictError(
+            "Follower requires one exact active suspended Context",
+            (
+                suspended_bindings[0]["playbackContextId"]
+                if suspended_bindings
+                else None
+            ),
+        )
+    suspended_playback_context_id = suspended_bindings[0][
+        "playbackContextId"
+    ]
+    lifecycle_keys = tuple(
+        sorted(
+            {
+                (current_user_name, follower_client_id),
+                (current_user_name, source_client_id),
+            }
+        )
+    )
+    with strictPhysicalGenerationLockSet(lifecycle_keys):
+        with _ordinary_control_dispatch_barrier_set(
+            (
+                source_playback_context_id,
+                suspended_playback_context_id,
+            )
+        ):
+            replay = _follow_start_replay_or_conflict(
                 current_user_name,
                 follower_client_id,
                 device_session_id,
                 source_playback_context_id,
                 start_fingerprint,
-                sid,
-                replay,
             )
-            if lease is not None:
-                _send_ack(request_id, lease["startAck"])
-                return relationship
-
-        source_context = _get_existing_playback_context(
-            source_playback_context_id,
-            current_user_name,
-        )
-        if source_context is None:
-            raise LookupError("Playback context not found")
-        _ensure_playback_context_for_user(source_context, current_user_name)
-        _ensure_playback_context_active(source_context)
-        source_client_id = source_context.get("authorityClientId")
-        source_device_session_id = source_context.get(
-            "authorityDeviceSessionId"
-        )
-        if not isinstance(source_client_id, str) or not source_client_id:
-            raise FollowConflictError(
-                "Follow source authority is unavailable",
-                source_playback_context_id,
-            )
-        if (
-            not isinstance(source_device_session_id, str)
-            or not source_device_session_id
-        ):
-            raise FollowConflictError(
-                "Follow source authority device is unavailable",
-                source_playback_context_id,
-            )
-
-        suspended_bindings = listActivePlaybackContextBindings(
-            current_user_name,
-            follower_client_id,
-            device_session_id,
-        )
-        if len(suspended_bindings) != 1:
-            raise FollowConflictError(
-                "Follower requires one exact active suspended Context",
-                (
-                    suspended_bindings[0]["playbackContextId"]
-                    if suspended_bindings
-                    else None
-                ),
-            )
-        suspended_playback_context_id = suspended_bindings[0][
-            "playbackContextId"
-        ]
-        lifecycle_keys = tuple(
-            sorted(
-                {
-                    (current_user_name, follower_client_id),
-                    (current_user_name, source_client_id),
-                }
-            )
-        )
-        with strictPhysicalGenerationLockSet(lifecycle_keys):
-            with _ordinary_control_dispatch_barrier_set(
-                (
-                    source_playback_context_id,
-                    suspended_playback_context_id,
-                )
-            ):
-                replay = _follow_start_replay_or_conflict(
-                    current_user_name,
-                    follower_client_id,
-                    device_session_id,
-                    source_playback_context_id,
-                    start_fingerprint,
-                )
-                if replay is not None:
-                    follower_generation = (
-                        state.get_current_physical_generation(
-                            current_user_name,
-                            follower_client_id,
-                            device_session_id,
-                            expected_sid=sid,
-                        )
-                    )
-                    if follower_generation is None:
-                        raise PermissionError(
-                            "Follower physical generation is unavailable"
-                        )
-                    try:
-                        lease = resumeFollowSafetyLease(
-                            current_user_name,
-                            follower_client_id,
-                            device_session_id,
-                            follower_generation["connectionNonce"],
-                            follower_generation["connectionEpoch"],
-                            source_playback_context_id,
-                            start_fingerprint,
-                            _server_time_ms(),
-                            pre_mutation_validator=lambda _lease: (
-                                _require_follow_generation_player(
-                                    current_user_name,
-                                    follower_generation,
-                                    (
-                                        CAPABILITY_PLAYBACK_CONTEXT_V2,
-                                        CAPABILITY_EFFECTIVE_AT,
-                                        CAPABILITY_CAN_PLAY,
-                                        CAPABILITY_CAN_PAUSE,
-                                        CAPABILITY_CAN_SEEK,
-                                        CAPABILITY_SUPPORTS_FOLLOW,
-                                    ),
-                                    replay["suspendedPlaybackContextId"],
-                                )
-                            ),
-                        )
-                    except FollowSafetyLeaseConflictError as exc:
-                        raise FollowConflictError(
-                            str(exc),
-                            exc.playback_context_id
-                            or replay["suspendedPlaybackContextId"],
-                        ) from exc
-                    created = False
-                    relationship = _restore_follow_live_state(lease, sid)
-                else:
-                    current_source_context = getPlaybackContextStateForUser(
-                        source_playback_context_id,
-                        current_user_name,
-                    )
-                    current_suspended_context = getPlaybackContextStateForUser(
-                        suspended_playback_context_id,
-                        current_user_name,
-                    )
-                    if (
-                        current_source_context is None
-                        or current_source_context.get("lifecycle") != "active"
-                    ):
-                        raise FollowConflictError(
-                            "Follow source Context is unavailable",
-                            source_playback_context_id,
-                        )
-                    if (
-                        current_suspended_context is None
-                        or current_suspended_context.get("lifecycle") != "active"
-                    ):
-                        raise FollowConflictError(
-                            "Follow suspended Context is unavailable",
-                            suspended_playback_context_id,
-                        )
-                    if (
-                        current_source_context.get("authorityClientId")
-                        != source_client_id
-                        or current_source_context.get(
-                            "authorityDeviceSessionId"
-                        )
-                        != source_device_session_id
-                    ):
-                        raise FollowConflictError(
-                            "Follow source authority changed",
-                            source_playback_context_id,
-                        )
-                    if (
-                        current_suspended_context.get("authorityClientId")
-                        != follower_client_id
-                        or current_suspended_context.get(
-                            "authorityDeviceSessionId"
-                        )
-                        != device_session_id
-                    ):
-                        raise FollowConflictError(
-                            "Follow suspended authority changed",
-                            suspended_playback_context_id,
-                        )
-                    follower_generation = state.get_current_physical_generation(
+            if replay is not None:
+                follower_generation = (
+                    state.get_current_physical_generation(
                         current_user_name,
                         follower_client_id,
                         device_session_id,
                         expected_sid=sid,
                     )
-                    if follower_generation is None:
-                        raise PermissionError(
-                            "Follower physical generation is unavailable"
-                        )
-                    source_generation = state.get_current_physical_generation(
-                        current_user_name,
-                        source_client_id,
-                        source_device_session_id,
+                )
+                if follower_generation is None:
+                    raise PermissionError(
+                        "Follower physical generation is unavailable"
                     )
-                    if source_generation is None:
-                        raise PlaybackAuthorityOfflineError(
-                            "Follow source authority is offline"
-                        )
-                    if (
-                        follower_generation["clientId"]
-                        == source_generation["clientId"]
-                        and follower_generation["deviceSessionId"]
-                        == source_generation["deviceSessionId"]
-                    ):
-                        raise FollowConflictError(
-                            "Follow source and follower exact pair must differ",
-                            source_playback_context_id,
-                        )
-                    _require_broadcast_pair_action_allowed(
+                try:
+                    lease = resumeFollowSafetyLease(
                         current_user_name,
+                        follower_client_id,
+                        device_session_id,
+                        follower_generation["connectionNonce"],
+                        follower_generation["connectionEpoch"],
+                        source_playback_context_id,
+                        start_fingerprint,
+                        _server_time_ms(),
+                        pre_mutation_validator=lambda _lease: (
+                            _require_follow_generation_player(
+                                current_user_name,
+                                follower_generation,
+                                (
+                                    CAPABILITY_PLAYBACK_CONTEXT_V2,
+                                    CAPABILITY_EFFECTIVE_AT,
+                                    CAPABILITY_CAN_PLAY,
+                                    CAPABILITY_CAN_PAUSE,
+                                    CAPABILITY_CAN_SEEK,
+                                    CAPABILITY_SUPPORTS_FOLLOW,
+                                ),
+                                replay["suspendedPlaybackContextId"],
+                            )
+                        ),
+                    )
+                except FollowSafetyLeaseConflictError as exc:
+                    raise FollowConflictError(
+                        str(exc),
+                        exc.playback_context_id
+                        or replay["suspendedPlaybackContextId"],
+                    ) from exc
+                created = False
+                relationship = _restore_follow_live_state(lease, sid)
+            else:
+                current_source_context = getPlaybackContextStateForUser(
+                    source_playback_context_id,
+                    current_user_name,
+                )
+                current_suspended_context = getPlaybackContextStateForUser(
+                    suspended_playback_context_id,
+                    current_user_name,
+                )
+                if (
+                    current_source_context is None
+                    or current_source_context.get("lifecycle") != "active"
+                ):
+                    raise FollowConflictError(
+                        "Follow source Context is unavailable",
+                        source_playback_context_id,
+                    )
+                if (
+                    current_suspended_context is None
+                    or current_suspended_context.get("lifecycle") != "active"
+                ):
+                    raise FollowConflictError(
+                        "Follow suspended Context is unavailable",
+                        suspended_playback_context_id,
+                    )
+                if (
+                    current_source_context.get("authorityClientId")
+                    != source_client_id
+                    or current_source_context.get(
+                        "authorityDeviceSessionId"
+                    )
+                    != source_device_session_id
+                ):
+                    raise FollowConflictError(
+                        "Follow source authority changed",
+                        source_playback_context_id,
+                    )
+                if (
+                    current_suspended_context.get("authorityClientId")
+                    != follower_client_id
+                    or current_suspended_context.get(
+                        "authorityDeviceSessionId"
+                    )
+                    != device_session_id
+                ):
+                    raise FollowConflictError(
+                        "Follow suspended authority changed",
+                        suspended_playback_context_id,
+                    )
+                follower_generation = state.get_current_physical_generation(
+                    current_user_name,
+                    follower_client_id,
+                    device_session_id,
+                    expected_sid=sid,
+                )
+                if follower_generation is None:
+                    raise PermissionError(
+                        "Follower physical generation is unavailable"
+                    )
+                source_generation = state.get_current_physical_generation(
+                    current_user_name,
+                    source_client_id,
+                    source_device_session_id,
+                )
+                if source_generation is None:
+                    raise PlaybackAuthorityOfflineError(
+                        "Follow source authority is offline"
+                    )
+                if (
+                    follower_generation["clientId"]
+                    == source_generation["clientId"]
+                    and follower_generation["deviceSessionId"]
+                    == source_generation["deviceSessionId"]
+                ):
+                    raise FollowConflictError(
+                        "Follow source and follower exact pair must differ",
+                        source_playback_context_id,
+                    )
+                _require_broadcast_pair_action_allowed(
+                    current_user_name,
+                    follower_generation["clientId"],
+                    follower_generation["deviceSessionId"],
+                )
+                try:
+                    lease, created = createFollowSafetyLease(
+                        user_name=current_user_name,
+                        follower_client_id=follower_generation["clientId"],
+                        follower_device_session_id=follower_generation[
+                            "deviceSessionId"
+                        ],
+                        follower_connection_nonce=follower_generation[
+                            "connectionNonce"
+                        ],
+                        follower_connection_epoch=follower_generation[
+                            "connectionEpoch"
+                        ],
+                        source_playback_context_id=(
+                            source_playback_context_id
+                        ),
+                        source_authority_client_id=source_generation[
+                            "clientId"
+                        ],
+                        source_authority_device_session_id=(
+                            source_generation["deviceSessionId"]
+                        ),
+                        source_connection_nonce=source_generation[
+                            "connectionNonce"
+                        ],
+                        source_connection_epoch=source_generation[
+                            "connectionEpoch"
+                        ],
+                        suspended_playback_context_id=(
+                            suspended_playback_context_id
+                        ),
+                        suspended_authority_client_id=(
+                            follower_generation["clientId"]
+                        ),
+                        suspended_authority_device_session_id=(
+                            follower_generation["deviceSessionId"]
+                        ),
+                        suspended_connection_nonce=follower_generation[
+                            "connectionNonce"
+                        ],
+                        suspended_connection_epoch=follower_generation[
+                            "connectionEpoch"
+                        ],
+                        start_request_fingerprint=start_fingerprint,
+                        server_time_ms=_server_time_ms(),
+                        pre_mutation_validator=(
+                            lambda source, source_fact, suspended, suspended_fact: (
+                                _validate_follow_start_transaction(
+                                    current_user_name,
+                                    source,
+                                    source_fact,
+                                    suspended,
+                                    suspended_fact,
+                                    follower_generation,
+                                    source_generation,
+                                )
+                            )
+                        ),
+                    )
+                except FollowSafetyLeaseConflictError as exc:
+                    raise FollowConflictError(
+                        str(exc),
+                        exc.playback_context_id
+                        or suspended_playback_context_id,
+                    ) from exc
+                relationship = _follow_replay_relationship(lease)
+                if created:
+                    relationship = state.start_follow_relationship(
                         follower_generation["clientId"],
                         follower_generation["deviceSessionId"],
+                        source_generation["clientId"],
+                        current_user_name,
+                        source_playback_context_id=(
+                            source_playback_context_id
+                        ),
                     )
-                    try:
-                        lease, created = createFollowSafetyLease(
-                            user_name=current_user_name,
-                            follower_client_id=follower_generation["clientId"],
-                            follower_device_session_id=follower_generation[
-                                "deviceSessionId"
-                            ],
-                            follower_connection_nonce=follower_generation[
-                                "connectionNonce"
-                            ],
-                            follower_connection_epoch=follower_generation[
-                                "connectionEpoch"
-                            ],
-                            source_playback_context_id=(
-                                source_playback_context_id
-                            ),
-                            source_authority_client_id=source_generation[
-                                "clientId"
-                            ],
-                            source_authority_device_session_id=(
-                                source_generation["deviceSessionId"]
-                            ),
-                            source_connection_nonce=source_generation[
-                                "connectionNonce"
-                            ],
-                            source_connection_epoch=source_generation[
-                                "connectionEpoch"
-                            ],
-                            suspended_playback_context_id=(
-                                suspended_playback_context_id
-                            ),
-                            suspended_authority_client_id=(
-                                follower_generation["clientId"]
-                            ),
-                            suspended_authority_device_session_id=(
-                                follower_generation["deviceSessionId"]
-                            ),
-                            suspended_connection_nonce=follower_generation[
-                                "connectionNonce"
-                            ],
-                            suspended_connection_epoch=follower_generation[
-                                "connectionEpoch"
-                            ],
-                            start_request_fingerprint=start_fingerprint,
-                            server_time_ms=_server_time_ms(),
-                            pre_mutation_validator=(
-                                lambda source, source_fact, suspended, suspended_fact: (
-                                    _validate_follow_start_transaction(
-                                        current_user_name,
-                                        source,
-                                        source_fact,
-                                        suspended,
-                                        suspended_fact,
-                                        follower_generation,
-                                        source_generation,
-                                    )
-                                )
-                            ),
-                        )
-                    except FollowSafetyLeaseConflictError as exc:
-                        raise FollowConflictError(
-                            str(exc),
-                            exc.playback_context_id
-                            or suspended_playback_context_id,
-                        ) from exc
-                    relationship = _follow_replay_relationship(lease)
-                    if created:
-                        relationship = state.start_follow_relationship(
-                            follower_generation["clientId"],
-                            follower_generation["deviceSessionId"],
-                            source_generation["clientId"],
-                            None,
-                            current_user_name,
-                            source_playback_context_id=(
-                                source_playback_context_id
-                            ),
-                        )
-                        state.subscribe_playback_context(
-                            sid,
-                            source_playback_context_id,
-                        )
-        _send_ack(request_id, lease["startAck"])
-        return relationship
-
-    source_client_id = payload.get("sourceClientId") or payload.get("followSourceClientId")
-    if not isinstance(source_client_id, str) or not source_client_id:
-        raise ValueError("follow.start requires a non-empty sourceClientId")
-    if source_client_id == current_client.get("clientId"):
-        raise ValueError("follow.start sourceClientId cannot be the current client")
-
-    source_client = state.get_client(
-        source_client_id,
-        user_name=current_user_name,
-    )
-    if source_client is None:
-        raise LookupError("Follow source client is offline")
-    if source_client.get("userName") != current_user_name:
-        raise PermissionError("Cross-user follow is not allowed")
-
-    source_session_id = (
-        payload.get("sourceSessionId")
-        or payload.get("followSessionId")
-        or payload.get("sessionId")
-        or source_client.get("sessionId")
-    )
-    if not isinstance(source_session_id, str) or not source_session_id:
-        raise ValueError("follow.start requires a non-empty sourceSessionId")
-    if source_client.get("sessionId") != source_session_id:
-        raise ValueError("follow.start sourceSessionId must match the source client")
-
-    relationship = state.start_follow_relationship(
-        current_client.get("clientId"),
-        current_client.get("sessionId"),
-        source_client_id,
-        source_session_id,
-        current_user_name,
-    )
-    subscriptions = state.subscribe_session(sid, source_session_id)
-    _send_ack(
-        request_id,
-        {"relationship": relationship, "subscriptions": subscriptions},
-    )
-    _push_session_snapshot(sid, source_session_id)
+                    state.subscribe_playback_context(
+                        sid,
+                        source_playback_context_id,
+                    )
+    _send_ack(request_id, lease["startAck"])
     return relationship
 
 
@@ -8829,253 +6169,145 @@ def _handle_follow_stop(current_client, payload, request_id, sid):
     if current_client is None:
         raise PermissionError("Register the device before stopping follow playback")
 
-    strict_v2 = _is_strict_playback_context_v2(current_client)
-    if strict_v2 or _is_follow_context_payload(payload):
-        _reject_session_id_for_strict_v2(payload, strict_v2)
-        source_playback_context_id = payload.get("sourcePlaybackContextId")
-        if source_playback_context_id is None:
-            source_playback_context_id = payload.get("playbackContextId")
-        if not isinstance(source_playback_context_id, str) or not source_playback_context_id:
-            raise ValueError(
-                "follow.stop requires a non-empty sourcePlaybackContextId"
-            )
-        user_name = current_client.get("userName")
-        follower_client_id = current_client.get("clientId")
-        follower_device_session_id = current_client.get("deviceSessionId")
-        relationship = state.get_follow_relationship(current_client.get("clientId"))
-        if (
-            relationship is not None
-            and relationship.get("sourcePlaybackContextId")
-            != source_playback_context_id
-        ):
-            raise FollowConflictError(
-                "Follow relationship targets another playback context"
-            )
-        lease = getFollowSafetyLeaseForFollower(
-            user_name,
-            follower_client_id,
-            follower_device_session_id,
+    _reject_session_id(payload)
+    source_playback_context_id = payload.get("sourcePlaybackContextId")
+    if source_playback_context_id is None:
+        source_playback_context_id = payload.get("playbackContextId")
+    if not isinstance(source_playback_context_id, str) or not source_playback_context_id:
+        raise ValueError(
+            "follow.stop requires a non-empty sourcePlaybackContextId"
         )
-        if (
-            lease is not None
-            and lease["sourcePlaybackContextId"]
-            != source_playback_context_id
-        ):
-            raise FollowConflictError(
-                "Follow safety lease targets another playback context",
-                lease["suspendedPlaybackContextId"],
+    user_name = current_client.get("userName")
+    follower_client_id = current_client.get("clientId")
+    follower_device_session_id = current_client.get("deviceSessionId")
+    relationship = state.get_follow_relationship(current_client.get("clientId"))
+    if (
+        relationship is not None
+        and relationship.get("sourcePlaybackContextId")
+        != source_playback_context_id
+    ):
+        raise FollowConflictError(
+            "Follow relationship targets another playback context"
+        )
+    lease = getFollowSafetyLeaseForFollower(
+        user_name,
+        follower_client_id,
+        follower_device_session_id,
+    )
+    if (
+        lease is not None
+        and lease["sourcePlaybackContextId"]
+        != source_playback_context_id
+    ):
+        raise FollowConflictError(
+            "Follow safety lease targets another playback context",
+            lease["suspendedPlaybackContextId"],
+        )
+    if lease is not None:
+        lifecycle_keys = tuple(
+            sorted(
+                {
+                    (user_name, follower_client_id),
+                    (user_name, lease["sourceAuthorityClientId"]),
+                }
             )
-        if lease is not None:
-            lifecycle_keys = tuple(
-                sorted(
-                    {
-                        (user_name, follower_client_id),
-                        (user_name, lease["sourceAuthorityClientId"]),
-                    }
+        )
+        context_ids = (
+            lease["sourcePlaybackContextId"],
+            lease["suspendedPlaybackContextId"],
+        )
+        with strictPhysicalGenerationLockSet(lifecycle_keys):
+            with _ordinary_control_dispatch_barrier_set(context_ids):
+                current_lease = getFollowSafetyLeaseForFollower(
+                    user_name,
+                    follower_client_id,
+                    follower_device_session_id,
                 )
-            )
-            context_ids = (
-                lease["sourcePlaybackContextId"],
-                lease["suspendedPlaybackContextId"],
-            )
-            with strictPhysicalGenerationLockSet(lifecycle_keys):
-                with _ordinary_control_dispatch_barrier_set(context_ids):
-                    current_lease = getFollowSafetyLeaseForFollower(
+                if (
+                    current_lease is not None
+                    and current_lease["sourcePlaybackContextId"]
+                    != source_playback_context_id
+                ):
+                    raise FollowConflictError(
+                        "Follow safety lease targets another playback context",
+                        current_lease["suspendedPlaybackContextId"],
+                    )
+                follower_generation = (
+                    state.get_current_physical_generation(
                         user_name,
                         follower_client_id,
                         follower_device_session_id,
+                        expected_sid=sid,
                     )
+                )
+                if follower_generation is None:
+                    raise PermissionError(
+                        "Follow stop physical generation is unavailable"
+                    )
+
+                def validate_stop_generation(current):
                     if (
-                        current_lease is not None
-                        and current_lease["sourcePlaybackContextId"]
-                        != source_playback_context_id
+                        current["followerClientId"]
+                        != follower_generation["clientId"]
+                        or current["followerDeviceSessionId"]
+                        != follower_generation["deviceSessionId"]
+                        or not state.matches_current_physical_generation(
+                            follower_generation["userName"],
+                            follower_generation["clientId"],
+                            follower_generation["deviceSessionId"],
+                            follower_generation["sid"],
+                            follower_generation["connectionNonce"],
+                            follower_generation["connectionEpoch"],
+                        )
                     ):
-                        raise FollowConflictError(
-                            "Follow safety lease targets another playback context",
-                            current_lease["suspendedPlaybackContextId"],
-                        )
-                    follower_generation = (
-                        state.get_current_physical_generation(
-                            user_name,
-                            follower_client_id,
-                            follower_device_session_id,
-                            expected_sid=sid,
-                        )
-                    )
-                    if follower_generation is None:
                         raise PermissionError(
-                            "Follow stop physical generation is unavailable"
+                            "Follow stop physical generation changed"
                         )
 
-                    def validate_stop_generation(current):
-                        if (
-                            current["followerClientId"]
-                            != follower_generation["clientId"]
-                            or current["followerDeviceSessionId"]
-                            != follower_generation["deviceSessionId"]
-                            or not state.matches_current_physical_generation(
-                                follower_generation["userName"],
-                                follower_generation["clientId"],
-                                follower_generation["deviceSessionId"],
-                                follower_generation["sid"],
-                                follower_generation["connectionNonce"],
-                                follower_generation["connectionEpoch"],
-                            )
-                        ):
-                            raise PermissionError(
-                                "Follow stop physical generation changed"
-                            )
-
-                    try:
-                        stopped_lease = stopFollowSafetyLease(
-                            user_name,
-                            follower_client_id,
-                            follower_device_session_id,
-                            source_playback_context_id,
-                            request_fingerprint(
-                                "command",
-                                "follow.stop",
-                                payload,
-                            ),
-                            _server_time_ms(),
-                            pre_mutation_validator=(
-                                validate_stop_generation
-                            ),
-                        )
-                    except FollowSafetyLeaseConflictError as exc:
-                        raise FollowConflictError(
-                            str(exc),
-                            exc.playback_context_id
-                            or lease["suspendedPlaybackContextId"],
-                        ) from exc
-                    relationship = state.remove_follow_relationship(
-                        follower_client_id
-                    )
-                    if relationship is None and stopped_lease is not None:
-                        relationship = _follow_replay_relationship(
-                            stopped_lease
-                        )
-                    state.unsubscribe_playback_context(
-                        sid,
+                try:
+                    stopped_lease = stopFollowSafetyLease(
+                        user_name,
+                        follower_client_id,
+                        follower_device_session_id,
                         source_playback_context_id,
+                        request_fingerprint(
+                            "command",
+                            "follow.stop",
+                            payload,
+                        ),
+                        _server_time_ms(),
+                        pre_mutation_validator=(
+                            validate_stop_generation
+                        ),
                     )
-        else:
-            relationship = state.remove_follow_relationship(
-                follower_client_id
-            )
-            state.unsubscribe_playback_context(
-                sid,
-                source_playback_context_id,
-            )
-
-        _send_ack(request_id)
-        return relationship
-
-    relationship = state.stop_follow_relationship(current_client.get("clientId"))
-    session_id = payload.get("sourceSessionId") or payload.get("followSessionId") or payload.get("sessionId")
-    if session_id is None and relationship is not None:
-        session_id = relationship.get("sourceSessionId")
-
-    subscriptions = []
-    if session_id:
-        if not isinstance(session_id, str):
-            raise ValueError("follow.stop sessionId must be a string")
-        subscriptions = state.unsubscribe_session(sid, session_id)
+                except FollowSafetyLeaseConflictError as exc:
+                    raise FollowConflictError(
+                        str(exc),
+                        exc.playback_context_id
+                        or lease["suspendedPlaybackContextId"],
+                    ) from exc
+                relationship = state.remove_follow_relationship(
+                    follower_client_id
+                )
+                if relationship is None and stopped_lease is not None:
+                    relationship = _follow_replay_relationship(
+                        stopped_lease
+                    )
+                state.unsubscribe_playback_context(
+                    sid,
+                    source_playback_context_id,
+                )
     else:
-        subscriptions = state.unsubscribe_session(sid)
+        relationship = state.remove_follow_relationship(
+            follower_client_id
+        )
+        state.unsubscribe_playback_context(
+            sid,
+            source_playback_context_id,
+        )
 
-    _send_ack(
-        request_id,
-        {"relationship": relationship, "subscriptions": subscriptions},
-    )
+    _send_ack(request_id)
     return relationship
-
-
-def _resolve_local_queue_owner(current_user_name, current_client, payload):
-    if current_client is None:
-        raise PermissionError("Register the device before updating local queue")
-
-    if "sessionId" in payload:
-        session_id = payload.get("sessionId")
-    else:
-        session_id = current_client.get("sessionId")
-    if not isinstance(session_id, str) or not session_id:
-        raise ValueError("queue.local.set requires a non-empty sessionId")
-
-    if "clientId" in payload:
-        owner_client_id = payload.get("clientId")
-    else:
-        owner_client_id = current_client.get("clientId")
-    if not isinstance(owner_client_id, str) or not owner_client_id:
-        raise ValueError("queue.local.set clientId must be a non-empty string")
-
-    owner_client = state.get_client(
-        owner_client_id,
-        user_name=current_user_name,
-    )
-    if owner_client is None:
-        if state.get_client(owner_client_id) is not None:
-            raise PermissionError("Cross-user local queue update is not allowed")
-        raise LookupError("Local queue client is offline")
-    if owner_client.get("userName") != current_user_name:
-        raise PermissionError("Cross-user local queue update is not allowed")
-    if owner_client.get("sessionId") != session_id:
-        raise ValueError("queue.local.set clientId must belong to sessionId")
-
-    return session_id, owner_client_id
-
-
-def _validate_local_queue_target(current_user_name, target_client_id):
-    if not isinstance(target_client_id, str) or not target_client_id:
-        raise ValueError("targetClientId must be a non-empty string")
-
-    target_client = state.get_client(
-        target_client_id,
-        user_name=current_user_name,
-    )
-    if target_client is None:
-        if state.get_client(target_client_id) is not None:
-            raise PermissionError("Cross-user local queue routing is not allowed")
-        raise LookupError("Target client is offline")
-    if target_client.get("userName") != current_user_name:
-        raise PermissionError("Cross-user local queue routing is not allowed")
-
-
-def _build_ready_complete_payload(current_client, payload):
-    if current_client is None:
-        raise PermissionError("Register the device before sending ready signal")
-
-    session_id = payload.get("sessionId") or current_client.get("sessionId")
-    if not isinstance(session_id, str) or not session_id:
-        raise ValueError("queue.ready.complete requires a non-empty sessionId")
-
-    queue_type = payload.get("queueType")
-    if queue_type not in ("session", "local"):
-        raise ValueError("queueType must be either 'session' or 'local'")
-
-    queue_song_ids = payload.get("queueSongIds")
-    if not isinstance(queue_song_ids, list):
-        raise ValueError("queueSongIds must be a list")
-    if not all(isinstance(song_id, str) and song_id for song_id in queue_song_ids):
-        raise ValueError("queueSongIds must contain non-empty strings")
-
-    current_client_id = current_client.get("clientId")
-    ready_payload = {
-        "sessionId": session_id,
-        "queueType": queue_type,
-        "queueSongIds": list(queue_song_ids),
-        "sourceClientId": current_client_id,
-    }
-
-    if queue_type == "local":
-        client_id = payload.get("clientId") or current_client_id
-        if not isinstance(client_id, str) or not client_id:
-            raise ValueError("queue.ready.complete local queue requires a non-empty clientId")
-        if client_id != current_client_id:
-            raise ValueError("queue.ready.complete clientId must match the current device")
-        ready_payload["clientId"] = client_id
-
-    return ready_payload
 
 
 def _handle_playback_ready(
@@ -9087,18 +6319,15 @@ def _handle_playback_ready(
 ):
     if current_client is None:
         raise PermissionError("Register the device before sending playback ready")
-
-    strict_v2 = _is_strict_playback_context_v2(current_client)
     payload_device_session_id = payload.get("deviceSessionId")
-    if strict_v2:
-        if not isinstance(payload_device_session_id, str) or not payload_device_session_id:
-            raise ValueError(
-                "Strict playback.ready requires a non-empty deviceSessionId"
-            )
-        if payload_device_session_id != current_client.get("deviceSessionId"):
-            raise PermissionError(
-                "playback.ready deviceSessionId must match the current physical device"
-            )
+    if not isinstance(payload_device_session_id, str) or not payload_device_session_id:
+        raise ValueError(
+            "Strict playback.ready requires a non-empty deviceSessionId"
+        )
+    if payload_device_session_id != current_client.get("deviceSessionId"):
+        raise PermissionError(
+            "playback.ready deviceSessionId must match the current physical device"
+        )
 
     prepare_id = payload.get("prepareId")
     if not isinstance(prepare_id, str) or not prepare_id:
@@ -9115,144 +6344,40 @@ def _handle_playback_ready(
 
     prepare = state.get_prepare(prepare_id)
     allow_restore_pending_cleanup = (
-        strict_v2
-        and ready is False
+        ready is False
         and payload.get("errorCode") == "restore_in_progress"
     )
     if prepare is None:
-        if strict_v2:
-            handoff_id = payload.get("handoffId")
-            handoff = (
-                getPlaybackHandoff(handoff_id)
-                if isinstance(handoff_id, str) and handoff_id
-                else None
-            )
-            if handoff is None or handoff.get("prepareId") != prepare_id:
-                raise LookupError("Playback prepare not found")
-            if payload.get("playbackContextId") != handoff.get(
-                "playbackContextId"
-            ):
-                raise ValueError(
-                    "playback.ready playbackContextId does not match handoff"
-                )
-            if current_client_id != handoff.get("targetClientId"):
-                raise PermissionError(
-                    "playback.ready sender is not the handoff target"
-                )
-            if current_client.get("deviceSessionId") != handoff.get(
-                "targetDeviceSessionId"
-            ):
-                raise PermissionError(
-                    "playback.ready device does not match handoff target"
-                )
-            if payload_device_session_id != handoff.get("targetDeviceSessionId"):
-                raise PermissionError(
-                    "playback.ready payload device does not match frozen target"
-                )
-            if not _handoff_lifecycle_locked:
-                with _locked_handoff_lifecycle(handoff_id):
-                    return _handle_playback_ready(
-                        current_client,
-                        payload,
-                        request_id,
-                        request_sid=request_sid,
-                        _handoff_lifecycle_locked=True,
-                    )
-            handoff = getPlaybackHandoff(handoff_id)
-            if handoff is None or handoff.get("prepareId") != prepare_id:
-                raise LookupError("Playback prepare not found")
-            _source_generation, target_generation = (
-                _require_current_handoff_generations(
-                handoff,
-                target_expected_sid=request_sid,
-                require_source=handoff.get("status")
-                in HANDOFF_NONTERMINAL_STATUSES,
-                )
-            )
-            if payload_device_session_id != target_generation["deviceSessionId"]:
-                raise PermissionError(
-                    "playback.ready payload device does not match current target generation"
-                )
-            _require_broadcast_pair_action_allowed(
-                handoff["userName"],
-                target_generation["clientId"],
-                target_generation["deviceSessionId"],
-                allow_restore_pending_cleanup=(
-                    allow_restore_pending_cleanup
-                ),
-            )
-            _require_broadcast_fence_action_allowed(
-                handoff["userName"],
-                getBroadcastFenceForContext(
-                    handoff["userName"],
-                    handoff["playbackContextId"],
-                ),
-                allow_restore_pending_cleanup=(
-                    allow_restore_pending_cleanup
-                ),
-            )
-            if allow_restore_pending_cleanup:
-                terminal_result = terminateStrictPlaybackHandoff(
-                    handoff["playbackContextId"],
-                    handoff["handoffId"],
-                    handoff["userName"],
-                    "failed",
-                    error_code="restore_in_progress",
-                    error_message=payload.get("errorMessage"),
-                    expected_generation_role="target",
-                    expected_device_session_id=target_generation[
-                        "deviceSessionId"
-                    ],
-                    expected_connection_nonce=target_generation[
-                        "connectionNonce"
-                    ],
-                    expected_connection_epoch=target_generation[
-                        "connectionEpoch"
-                    ],
-                    allow_restore_pending_cleanup=True,
-                )
-                if terminal_result is None:
-                    raise LookupError("Playback handoff not found")
-                handoff, _transitioned = terminal_result
-                state.update_playback_handoff(
-                    handoff["handoffId"],
-                    status=handoff["status"],
-                    error_code=handoff.get("errorCode"),
-                    error_message=handoff.get("errorMessage"),
-                )
-            return handoff
-        _send_ack(request_id, {"ignored": True, "prepareId": prepare_id})
-        return None
-    commit_payload = prepare.get("commitPayload") or {}
-    if strict_v2:
-        if prepare.get("action") != "playback.handoff.start":
-            raise PermissionError("Strict playback.ready requires a handoff prepare")
-        if payload.get("playbackContextId") != commit_payload.get(
+        handoff_id = payload.get("handoffId")
+        handoff = (
+            getPlaybackHandoff(handoff_id)
+            if isinstance(handoff_id, str) and handoff_id
+            else None
+        )
+        if handoff is None or handoff.get("prepareId") != prepare_id:
+            raise LookupError("Playback prepare not found")
+        if payload.get("playbackContextId") != handoff.get(
             "playbackContextId"
         ):
-            raise ValueError("playback.ready playbackContextId does not match prepare")
-        payload_handoff_id = payload.get("handoffId")
-        if payload_handoff_id != commit_payload.get("handoffId"):
-            raise ValueError("playback.ready handoffId does not match prepare")
-        if current_client_id != commit_payload.get("targetClientId"):
-            raise PermissionError("playback.ready sender is not the handoff target")
-        if current_client.get("deviceSessionId") != commit_payload.get(
+            raise ValueError(
+                "playback.ready playbackContextId does not match handoff"
+            )
+        if current_client_id != handoff.get("targetClientId"):
+            raise PermissionError(
+                "playback.ready sender is not the handoff target"
+            )
+        if current_client.get("deviceSessionId") != handoff.get(
             "targetDeviceSessionId"
         ):
-            raise PermissionError("playback.ready device does not match handoff target")
-        if payload_device_session_id != commit_payload.get("targetDeviceSessionId"):
             raise PermissionError(
-                "playback.ready payload device does not match frozen prepare target"
+                "playback.ready device does not match handoff target"
             )
-        handoff = getPlaybackHandoff(commit_payload.get("handoffId"))
-        if handoff is None:
-            raise LookupError("Playback handoff not found")
         if payload_device_session_id != handoff.get("targetDeviceSessionId"):
             raise PermissionError(
-                "playback.ready payload device does not match frozen handoff target"
+                "playback.ready payload device does not match frozen target"
             )
         if not _handoff_lifecycle_locked:
-            with _locked_handoff_lifecycle(handoff["handoffId"]):
+            with _locked_handoff_lifecycle(handoff_id):
                 return _handle_playback_ready(
                     current_client,
                     payload,
@@ -9260,15 +6385,15 @@ def _handle_playback_ready(
                     request_sid=request_sid,
                     _handoff_lifecycle_locked=True,
                 )
-        handoff = getPlaybackHandoff(commit_payload.get("handoffId"))
-        if handoff is None:
-            raise LookupError("Playback handoff not found")
+        handoff = getPlaybackHandoff(handoff_id)
+        if handoff is None or handoff.get("prepareId") != prepare_id:
+            raise LookupError("Playback prepare not found")
         _source_generation, target_generation = (
             _require_current_handoff_generations(
             handoff,
             target_expected_sid=request_sid,
             require_source=handoff.get("status")
-            in ("preparing", "ready", "committed", "committing"),
+            in HANDOFF_NONTERMINAL_STATUSES,
             )
         )
         if payload_device_session_id != target_generation["deviceSessionId"]:
@@ -9279,7 +6404,9 @@ def _handle_playback_ready(
             handoff["userName"],
             target_generation["clientId"],
             target_generation["deviceSessionId"],
-            allow_restore_pending_cleanup=allow_restore_pending_cleanup,
+            allow_restore_pending_cleanup=(
+                allow_restore_pending_cleanup
+            ),
         )
         _require_broadcast_fence_action_allowed(
             handoff["userName"],
@@ -9287,9 +6414,11 @@ def _handle_playback_ready(
                 handoff["userName"],
                 handoff["playbackContextId"],
             ),
-            allow_restore_pending_cleanup=allow_restore_pending_cleanup,
+            allow_restore_pending_cleanup=(
+                allow_restore_pending_cleanup
+            ),
         )
-        if allow_restore_pending_cleanup and prepare.get("status") == "preparing":
+        if allow_restore_pending_cleanup:
             terminal_result = terminateStrictPlaybackHandoff(
                 handoff["playbackContextId"],
                 handoff["handoffId"],
@@ -9312,25 +6441,111 @@ def _handle_playback_ready(
             if terminal_result is None:
                 raise LookupError("Playback handoff not found")
             handoff, _transitioned = terminal_result
-            state.finish_prepare_if_preparing(prepare_id, "failed")
             state.update_playback_handoff(
                 handoff["handoffId"],
                 status=handoff["status"],
                 error_code=handoff.get("errorCode"),
                 error_message=handoff.get("errorMessage"),
             )
-            return handoff
+        return handoff
+    commit_payload = prepare.get("commitPayload") or {}
+    if prepare.get("action") != "playback.handoff.start":
+        raise PermissionError("Strict playback.ready requires a handoff prepare")
+    if payload.get("playbackContextId") != commit_payload.get(
+        "playbackContextId"
+    ):
+        raise ValueError("playback.ready playbackContextId does not match prepare")
+    payload_handoff_id = payload.get("handoffId")
+    if payload_handoff_id != commit_payload.get("handoffId"):
+        raise ValueError("playback.ready handoffId does not match prepare")
+    if current_client_id != commit_payload.get("targetClientId"):
+        raise PermissionError("playback.ready sender is not the handoff target")
+    if current_client.get("deviceSessionId") != commit_payload.get(
+        "targetDeviceSessionId"
+    ):
+        raise PermissionError("playback.ready device does not match handoff target")
+    if payload_device_session_id != commit_payload.get("targetDeviceSessionId"):
+        raise PermissionError(
+            "playback.ready payload device does not match frozen prepare target"
+        )
+    handoff = getPlaybackHandoff(commit_payload.get("handoffId"))
+    if handoff is None:
+        raise LookupError("Playback handoff not found")
+    if payload_device_session_id != handoff.get("targetDeviceSessionId"):
+        raise PermissionError(
+            "playback.ready payload device does not match frozen handoff target"
+        )
+    if not _handoff_lifecycle_locked:
+        with _locked_handoff_lifecycle(handoff["handoffId"]):
+            return _handle_playback_ready(
+                current_client,
+                payload,
+                request_id,
+                request_sid=request_sid,
+                _handoff_lifecycle_locked=True,
+            )
+    handoff = getPlaybackHandoff(commit_payload.get("handoffId"))
+    if handoff is None:
+        raise LookupError("Playback handoff not found")
+    _source_generation, target_generation = (
+        _require_current_handoff_generations(
+        handoff,
+        target_expected_sid=request_sid,
+        require_source=handoff.get("status")
+        in ("preparing", "ready", "committed", "committing"),
+        )
+    )
+    if payload_device_session_id != target_generation["deviceSessionId"]:
+        raise PermissionError(
+            "playback.ready payload device does not match current target generation"
+        )
+    _require_broadcast_pair_action_allowed(
+        handoff["userName"],
+        target_generation["clientId"],
+        target_generation["deviceSessionId"],
+        allow_restore_pending_cleanup=allow_restore_pending_cleanup,
+    )
+    _require_broadcast_fence_action_allowed(
+        handoff["userName"],
+        getBroadcastFenceForContext(
+            handoff["userName"],
+            handoff["playbackContextId"],
+        ),
+        allow_restore_pending_cleanup=allow_restore_pending_cleanup,
+    )
+    if allow_restore_pending_cleanup and prepare.get("status") == "preparing":
+        terminal_result = terminateStrictPlaybackHandoff(
+            handoff["playbackContextId"],
+            handoff["handoffId"],
+            handoff["userName"],
+            "failed",
+            error_code="restore_in_progress",
+            error_message=payload.get("errorMessage"),
+            expected_generation_role="target",
+            expected_device_session_id=target_generation[
+                "deviceSessionId"
+            ],
+            expected_connection_nonce=target_generation[
+                "connectionNonce"
+            ],
+            expected_connection_epoch=target_generation[
+                "connectionEpoch"
+            ],
+            allow_restore_pending_cleanup=True,
+        )
+        if terminal_result is None:
+            raise LookupError("Playback handoff not found")
+        handoff, _transitioned = terminal_result
+        state.finish_prepare_if_preparing(prepare_id, "failed")
+        state.update_playback_handoff(
+            handoff["handoffId"],
+            status=handoff["status"],
+            error_code=handoff.get("errorCode"),
+            error_message=handoff.get("errorMessage"),
+        )
+        return handoff
 
     if prepare.get("status") != "preparing":
-        if not strict_v2:
-            _send_ack(
-                request_id,
-                {
-                    "ignored": True,
-                    "prepareId": prepare_id,
-                    "status": prepare.get("status"),
-                },
-            )
         return prepare
 
     control_version = payload.get("controlVersion")
@@ -9362,36 +6577,22 @@ def _handle_playback_ready(
         not ready
         and current_client_id in set(updated_prepare.get("requiredClientIds") or [])
     ):
-        terminal_status = "failed" if strict_v2 else "aborted"
+        terminal_status = "failed"
         aborted_prepare = state.finish_prepare_if_preparing(
             prepare_id,
             terminal_status,
         )
         if aborted_prepare is None:
             latest_prepare = state.get_prepare(prepare_id) or updated_prepare
-            if not strict_v2:
-                _send_ack(
-                    request_id,
-                    {
-                        "ignored": True,
-                        "prepareId": prepare_id,
-                        "status": latest_prepare.get("status"),
-                    },
-                )
             return latest_prepare
         _update_handoff_for_prepare(
             aborted_prepare,
             terminal_status,
             error_code=payload.get("errorCode") or "prepare_failed",
             error_message=payload.get("errorMessage"),
-            post_commit_action="playback.ready" if strict_v2 else None,
+            post_commit_action="playback.ready",
             post_commit_request_id=request_id,
         )
-        if not strict_v2:
-            _send_ack(
-                request_id,
-                {"ready": False, "prepareId": prepare_id, "status": "aborted"},
-            )
         return aborted_prepare
 
     committed = None
@@ -9401,47 +6602,7 @@ def _handle_playback_ready(
             post_commit_request_id=request_id,
             _handoff_lifecycle_locked=_handoff_lifecycle_locked,
         )
-    if not strict_v2:
-        _send_ack(
-            request_id,
-            {
-                "ready": ready,
-                "prepareId": prepare_id,
-                "status": "committed" if committed is not None else "preparing",
-            },
-        )
     return committed or updated_prepare
-
-
-def _get_or_restore_playback_context(playback_context_id):
-    context = state.get_playback_context(playback_context_id)
-    if context is not None:
-        return context
-
-    persisted_context = getPlaybackContextState(playback_context_id)
-    if persisted_context is not None:
-        return state.restore_playback_context(playback_context_id, persisted_context)
-
-    legacy_queue = getQueueState(playback_context_id)
-    if legacy_queue is None:
-        return None
-    return state.restore_playback_context(
-        playback_context_id,
-        {
-            "playbackContextId": playback_context_id,
-            "userName": legacy_queue.get("userName"),
-            "authorityClientId": legacy_queue.get("sourceClientId"),
-            "originClientId": legacy_queue.get("sourceClientId"),
-            "queueSongIds": legacy_queue.get("queueSongIds") or [],
-            "currentIndex": legacy_queue.get("currentIndex", 0),
-            "positionMs": legacy_queue.get("positionMs", 0),
-            "queueRevision": legacy_queue.get("queueRevision", 1),
-            "controlVersion": legacy_queue.get("controlVersion", 1),
-            "version": legacy_queue.get("version", 1),
-            "epoch": legacy_queue.get("epoch", 1),
-            "serverUpdatedAtMs": legacy_queue.get("serverUpdatedAtMs"),
-        },
-    )
 
 
 def _get_existing_playback_context(playback_context_id, user_name=None):
@@ -9502,81 +6663,6 @@ def _validate_playback_context_queue_payload(payload):
         raise ValueError("empty queue must use currentIndex=0 and positionMs=0")
 
     return queue_song_ids, current_index, position_ms
-
-
-def _normalize_v2_playback_update_payload(
-    payload,
-    playback_context=None,
-    authoritative=False,
-):
-    normalized = dict(payload)
-    if "state" in normalized:
-        state_name = normalized.get("state")
-        if not isinstance(state_name, str) or not state_name:
-            raise ValueError("playback.update state must be a non-empty string")
-    if "trackId" in normalized:
-        track_id = normalized.get("trackId")
-        if track_id is not None and (
-            not isinstance(track_id, str) or not track_id
-        ):
-            raise ValueError("playback.update trackId must be null or a non-empty string")
-    if "positionMs" in normalized and not _is_non_negative_int(
-        normalized.get("positionMs")
-    ):
-        raise ValueError("playback.update positionMs must be a non-negative integer")
-    if "currentIndex" in normalized:
-        current_index = normalized.get("currentIndex")
-        if not _is_int(current_index) or current_index < 0:
-            raise ValueError("playback.update currentIndex must be a non-negative integer")
-    if "queueSongIds" in normalized:
-        queue_song_ids = normalized.get("queueSongIds")
-        if not isinstance(queue_song_ids, list):
-            raise ValueError("playback.update queueSongIds must be a list")
-        if not all(
-            isinstance(song_id, str) and song_id
-            for song_id in queue_song_ids
-        ):
-            raise ValueError(
-                "playback.update queueSongIds must contain non-empty strings"
-            )
-
-    if playback_context is None:
-        queue_song_ids = normalized.get("queueSongIds")
-        current_index = normalized.get("currentIndex")
-        if queue_song_ids is not None and current_index is not None:
-            if queue_song_ids and current_index >= len(queue_song_ids):
-                raise ValueError("playback.update currentIndex is out of bounds")
-            if not queue_song_ids and current_index != 0:
-                raise ValueError("empty queue must use currentIndex=0")
-        return normalized
-
-    queue_song_ids = list(
-        normalized.get(
-            "queueSongIds",
-            playback_context.get("queueSongIds") or [],
-        )
-    )
-    current_index = normalized.get(
-        "currentIndex",
-        playback_context.get("currentIndex", 0),
-    )
-    if not _is_int(current_index) or current_index < 0:
-        raise ValueError("playback.update currentIndex must be a non-negative integer")
-    if queue_song_ids:
-        if current_index >= len(queue_song_ids):
-            raise ValueError("playback.update currentIndex is out of bounds")
-        expected_track_id = queue_song_ids[current_index]
-    else:
-        if current_index != 0:
-            raise ValueError("empty queue must use currentIndex=0")
-        expected_track_id = None
-
-    if authoritative:
-        if "trackId" in normalized and normalized.get("trackId") != expected_track_id:
-            raise ValueError("playback.update trackId does not match context queue")
-        if "queueSongIds" in normalized or "currentIndex" in normalized:
-            normalized.setdefault("trackId", expected_track_id)
-    return normalized
 
 
 def _build_playback_context_status_payload(playback_context):
@@ -9662,17 +6748,6 @@ def _build_playback_context_status_payload(playback_context):
     }
 
 
-def _push_playback_context_snapshot(sid, playback_context):
-    _emit_message(
-        _build_message(
-            "state",
-            "playback.context.status",
-            _build_playback_context_status_payload(playback_context),
-        ),
-        sid,
-    )
-
-
 def _handle_playback_context_ensure(
     current_user_name,
     current_client,
@@ -9682,11 +6757,10 @@ def _handle_playback_context_ensure(
 ):
     if current_client is None:
         raise PermissionError("Register the device before ensuring playback context")
-    _reject_session_id_for_strict_v2(payload, strict_v2=True)
+    _reject_session_id(payload)
     device_session_id = _resolve_v2_device_session_id(
         payload,
         current_client,
-        strict_v2=True,
     )
     if not isinstance(device_session_id, str) or not device_session_id:
         raise ValueError("playback.context.ensure requires a non-empty deviceSessionId")
@@ -10726,8 +7800,8 @@ def _handle_playback_context_list(
 def _handle_playback_context_status(current_user_name, current_client, payload, request_id):
     if current_client is None:
         raise PermissionError("Register the device before requesting playback context")
-    _reject_session_id_for_strict_v2(payload, strict_v2=True)
-    playback_context_id = _resolve_v2_playback_context_id(payload, strict_v2=True)
+    _reject_session_id(payload)
+    playback_context_id = _resolve_v2_playback_context_id(payload)
     if not isinstance(playback_context_id, str) or not playback_context_id:
         raise ValueError("playback.context.status requires a non-empty playbackContextId")
 
@@ -10756,8 +7830,8 @@ def _handle_playback_context_subscribe(
 ):
     if current_client is None:
         raise PermissionError("Register the device before subscribing to playback context")
-    _reject_session_id_for_strict_v2(payload, strict_v2=True)
-    playback_context_id = _resolve_v2_playback_context_id(payload, strict_v2=True)
+    _reject_session_id(payload)
+    playback_context_id = _resolve_v2_playback_context_id(payload)
     if not isinstance(playback_context_id, str) or not playback_context_id:
         raise ValueError("playback.context.subscribe requires a non-empty playbackContextId")
 
@@ -10782,8 +7856,8 @@ def _handle_playback_context_unsubscribe(
 ):
     if current_client is None:
         raise PermissionError("Register the device before unsubscribing from playback context")
-    _reject_session_id_for_strict_v2(payload, strict_v2=True)
-    playback_context_id = _resolve_v2_playback_context_id(payload, strict_v2=True)
+    _reject_session_id(payload)
+    playback_context_id = _resolve_v2_playback_context_id(payload)
     if not isinstance(playback_context_id, str) or not playback_context_id:
         raise ValueError("playback.context.unsubscribe requires a non-empty playbackContextId")
 
@@ -10801,8 +7875,8 @@ def _handle_playback_context_unsubscribe(
 def _handle_playback_context_close(current_user_name, current_client, payload, request_id):
     if current_client is None:
         raise PermissionError("Register the device before closing playback context")
-    _reject_session_id_for_strict_v2(payload, strict_v2=True)
-    playback_context_id = _resolve_v2_playback_context_id(payload, strict_v2=True)
+    _reject_session_id(payload)
+    playback_context_id = _resolve_v2_playback_context_id(payload)
     if not isinstance(playback_context_id, str) or not playback_context_id:
         raise ValueError("playback.context.close requires a non-empty playbackContextId")
     expected_epoch = payload.get("expectedEpoch")
@@ -10925,14 +7999,13 @@ def _locked_source_broadcast(
 def _handle_queue_context_sync(current_user_name, current_client, payload, request_id):
     if current_client is None:
         raise PermissionError("Register the device before syncing context queue")
-    _reject_session_id_for_strict_v2(payload, strict_v2=True)
-    playback_context_id = _resolve_v2_playback_context_id(payload, strict_v2=True)
+    _reject_session_id(payload)
+    playback_context_id = _resolve_v2_playback_context_id(payload)
     if not isinstance(playback_context_id, str) or not playback_context_id:
         raise ValueError("queue.context.sync requires a non-empty playbackContextId")
     device_session_id = _resolve_v2_device_session_id(
         payload,
         current_client,
-        strict_v2=True,
     )
     if not isinstance(device_session_id, str) or not device_session_id:
         raise ValueError("queue.context.sync requires a non-empty deviceSessionId")
@@ -11400,14 +8473,13 @@ def _send_handoff_start_ack(
     request_id,
     handoff,
     duplicate=False,
-    strict_v2=False,
-):
+    ):
     status = handoff.get("status") or "preparing"
     payload = {
         "handoffId": handoff.get("handoffId"),
         "prepareId": handoff.get("prepareId"),
         "controlVersion": handoff.get(
-            "baseControlVersion" if strict_v2 else "controlVersion"
+            "baseControlVersion"
         ),
         "status": status,
     }
@@ -11613,14 +8685,7 @@ def _expire_stale_handoff(handoff, now_ms=None):
     if prepare_id:
         state.finish_prepare_if_preparing(prepare_id, "timed_out")
     savePlaybackHandoff(expired)
-    _send_handoff_release(
-        expired,
-        expired.get("targetClientId"),
-        "timed_out",
-        request_id=expired.get("requestId"),
-        authority_client_id=expired.get("sourceClientId"),
-        source_client_id=expired.get("sourceClientId"),
-    )
+    _broadcast_handoff_cancel(expired, error_code)
     return expired
 
 
@@ -11653,41 +8718,32 @@ def _require_online_handoff_target(handoff):
         raise PermissionError("Cross-user handoff is not allowed")
     if not _has_role(target_client, "player"):
         raise PermissionError("Handoff target must be a player")
-    strict_v2 = _is_strict_playback_context_v2(target_client)
-    if strict_v2:
-        if not (
-            _client_supports(target_client, CAPABILITY_EFFECTIVE_AT)
-            and _client_supports(target_client, CAPABILITY_PLAYBACK_PREPARE)
-            and _client_supports(target_client, CAPABILITY_CAN_PLAY)
-        ):
-            raise CapabilityRequiredError(
-                "Handoff target requires playbackPrepare, effectiveAtPlayback, and canPlay"
-            )
-        try:
-            requireEffectiveAtPlayer(
-                state,
-                handoff.get("userName"),
-                target_client_id,
-                require_broadcast=False,
-                required_capabilities=(
-                    CAPABILITY_PLAYBACK_CONTEXT_V2,
-                    CAPABILITY_PLAYBACK_PREPARE,
-                    CAPABILITY_EFFECTIVE_AT,
-                    CAPABILITY_CAN_PLAY,
-                ),
-            )
-        except EffectiveAtEligibilityError as exc:
-            raise ControlConflictError(
-                str(exc),
-                current_control_version=handoff.get("baseControlVersion"),
-            ) from exc
-    elif not (
+    if not (
         _client_supports(target_client, CAPABILITY_EFFECTIVE_AT)
         and _client_supports(target_client, CAPABILITY_PLAYBACK_PREPARE)
+        and _client_supports(target_client, CAPABILITY_CAN_PLAY)
     ):
-        raise PermissionError(
-            "Handoff target must support playbackPrepare and effectiveAtPlayback"
+        raise CapabilityRequiredError(
+            "Handoff target requires playbackPrepare, effectiveAtPlayback, and canPlay"
         )
+    try:
+        requireEffectiveAtPlayer(
+            state,
+            handoff.get("userName"),
+            target_client_id,
+            require_broadcast=False,
+            required_capabilities=(
+                CAPABILITY_PLAYBACK_CONTEXT_V2,
+                CAPABILITY_PLAYBACK_PREPARE,
+                CAPABILITY_EFFECTIVE_AT,
+                CAPABILITY_CAN_PLAY,
+            ),
+        )
+    except EffectiveAtEligibilityError as exc:
+        raise ControlConflictError(
+            str(exc),
+            current_control_version=handoff.get("baseControlVersion"),
+        ) from exc
     return target_client
 
 
@@ -11695,8 +8751,7 @@ def _rebuild_handoff_prepare_if_missing(
     handoff,
     context,
     request_sid,
-    strict_v2=False,
-):
+    ):
     prepare_id = handoff.get("prepareId")
     if (
         handoff.get("status") != "preparing"
@@ -11798,9 +8853,8 @@ def _rebuild_handoff_prepare_if_missing(
         ),
         "baseControlVersion": base_control_version,
         "controlVersion": control_version,
-        "_strictV2Handoff": strict_v2,
     }
-    prepare = state.create_prepare(
+    state.create_prepare(
         prepare_id,
         "playback.handoff.start",
         commit_payload["timelineId"],
@@ -11813,112 +8867,14 @@ def _rebuild_handoff_prepare_if_missing(
         request_sid=request_sid,
         request_id=handoff.get("requestId"),
     )
-    if strict_v2:
-        socketio.start_background_task(_expire_prepare_later, prepare_id)
-        return handoff
-
-    prepare_payload = {
-        "prepareId": prepare_id,
-        "handoffId": handoff.get("handoffId"),
-        "playbackContextId": playback_context_id,
-        "deviceSessionId": target_device_session_id,
-        "sourceClientId": source_client_id,
-        "authorityClientId": source_client_id,
-        "queueSongIds": list(context.get("queueSongIds") or []),
-        "currentIndex": context.get("currentIndex", 0),
-        "trackId": context.get("trackId"),
-        "positionMs": context.get("positionMs", 0),
-        "controlVersion": control_version,
-    }
-    if context.get("timelineId"):
-        prepare_payload["timelineId"] = context["timelineId"]
-    _send_playback_prepare(prepare, prepare_payload)
     socketio.start_background_task(_expire_prepare_later, prepare_id)
     return handoff
-
-
-def _restore_ready_handoff_if_missing(handoff, context, strict_v2=False):
-    if (
-        handoff.get("status") != "ready"
-        or state.get_playback_handoff(handoff.get("handoffId")) is not None
-    ):
-        return handoff
-
-    if strict_v2:
-        return handoff
-
-    target_client = _require_online_handoff_target(handoff)
-    snapshot = dict(handoff.get("snapshot") or context)
-    control_version = handoff.get("controlVersion")
-    if control_version is None:
-        control_version = snapshot.get("handoffControlVersion")
-    if control_version is None:
-        control_version = context.get("controlVersion", 0) + 1
-    base_control_version = handoff.get("baseControlVersion")
-    if base_control_version is None:
-        base_control_version = context.get("controlVersion", 0)
-
-    restored = state.create_playback_handoff(
-        handoff.get("handoffId"),
-        handoff.get("requestId"),
-        handoff.get("playbackContextId"),
-        handoff.get("userName"),
-        handoff.get("sourceClientId"),
-        handoff.get("targetClientId"),
-        base_control_version,
-        control_version,
-        snapshot,
-        prepare_id=handoff.get("prepareId"),
-        origin_client_id=handoff.get("originClientId"),
-        source_device_session_id=handoff.get("sourceDeviceSessionId"),
-        source_connection_nonce=handoff.get("sourceConnectionNonce"),
-        source_connection_epoch=handoff.get("sourceConnectionEpoch"),
-        target_device_session_id=handoff.get("targetDeviceSessionId"),
-        target_connection_nonce=handoff.get("targetConnectionNonce"),
-        target_connection_epoch=handoff.get("targetConnectionEpoch"),
-    )
-    complete_expires_at_ms = _server_time_ms() + HANDOFF_COMPLETE_TIMEOUT_MS
-    restored = state.update_playback_handoff(
-        restored.get("handoffId"),
-        status="ready",
-        complete_expires_at_ms=complete_expires_at_ms,
-    )
-    if handoff.get("contextEpoch") is None:
-        savePlaybackHandoff(restored)
-    effective_at_server_ms = _effective_at_server_ms(PROTOCOL_TWO_PHASE)
-    target_device_session_id = _device_session_id(target_client)
-    _send_target_player_play(
-        restored.get("targetClientId"),
-        restored.get("sourceClientId"),
-        restored.get("requestId"),
-        target_device_session_id,
-        effective_at_server_ms,
-        control_version,
-        extra_payload={
-            "playbackContextId": restored.get("playbackContextId"),
-            "deviceSessionId": target_device_session_id,
-            "handoffId": restored.get("handoffId"),
-            "trackId": context.get("trackId"),
-            "positionMs": context.get("positionMs", 0),
-            "state": context.get("state") or "playing",
-            "completeExpiresAtServerMs": complete_expires_at_ms,
-        },
-        user_name=restored.get("userName"),
-    )
-    socketio.start_background_task(
-        _expire_handoff_complete_later,
-        restored.get("handoffId"),
-    )
-    return restored
 
 
 def _send_handoff_release(
     handoff,
     target_client_id,
-    reason,
-    request_id=None,
-    authority_client_id=None,
-    source_client_id=None,
+    authority_client_id,
 ):
     if not isinstance(target_client_id, str) or not target_client_id:
         return False
@@ -11952,41 +8908,19 @@ def _send_handoff_release(
         target_client_id,
         user_name=handoff.get("userName"),
     )
-    if (
-        _is_strict_playback_context_v2(target_client)
-        and reason == "handoff_completed"
-    ):
-        _emit_message(
-            _build_message(
-                "command",
-                "playback.handoff.release",
-                {
-                    "playbackContextId": playback_context_id,
-                    "handoffId": handoff.get("handoffId"),
-                    "instruction": "pause",
-                    "controlVersion": handoff.get("controlVersion"),
-                    "newAuthorityClientId": authority_client_id,
-                    "newAuthorityDeviceSessionId": handoff.get(
-                        "targetDeviceSessionId"
-                    ),
-                },
-            ),
-            target_sid,
-        )
-        return True
+    if target_client is None:
+        return False
     _emit_message(
         _build_message(
-            "command",
-            "playback.handoff.release",
+            "command", "playback.handoff.release",
             {
                 "playbackContextId": playback_context_id,
-                "handoffId": handoff.get("handoffId"),
-                "authorityClientId": authority_client_id,
-                "reason": reason,
+                "handoffId": handoff["handoffId"],
+                "instruction": "pause",
+                "controlVersion": handoff["controlVersion"],
+                "newAuthorityClientId": authority_client_id,
+                "newAuthorityDeviceSessionId": handoff["targetDeviceSessionId"],
             },
-            requestId=request_id,
-            sourceClientId=source_client_id or authority_client_id,
-            targetClientId=target_client_id,
         ),
         target_sid,
     )
@@ -12003,48 +8937,35 @@ def _handle_handoff_start(
 ):
     if current_client is None:
         raise PermissionError("Register the device before starting handoff")
-
-    strict_v2 = _is_strict_playback_context_v2(current_client)
-    use_v2_context = strict_v2 or _is_context_payload(payload)
-    if use_v2_context:
-        playback_context_id = _resolve_v2_playback_context_id(
-            payload,
-            strict_v2=strict_v2,
-        )
-    else:
-        playback_context_id = _resolve_playback_context_id(payload, current_client)
+    playback_context_id = _resolve_v2_playback_context_id(
+        payload,
+    )
     if not isinstance(playback_context_id, str) or not playback_context_id:
         raise ValueError("playback.handoff.start requires a non-empty playbackContextId")
 
-    context = (
-        _get_existing_playback_context(
+    context = _get_existing_playback_context(
             playback_context_id,
             current_user_name,
         )
-        if use_v2_context
-        else _get_or_restore_playback_context(playback_context_id)
-    )
     if context is None:
         raise LookupError("Playback context not found")
     _ensure_playback_context_for_user(context, current_user_name)
-    if strict_v2:
-        _ensure_playback_context_active(context)
-        if not _has_role(current_client, "controller"):
-            raise PermissionError("Playback handoff requires the controller role")
+    _ensure_playback_context_active(context)
+    if not _has_role(current_client, "controller"):
+        raise PermissionError("Playback handoff requires the controller role")
 
     def context_conflict(message: str) -> ControlConflictError:
         fields = {
             "current_control_version": context.get("controlVersion", 0),
         }
-        if strict_v2:
-            # This Context was loaded and authorized above. Never derive
-            # conflict cursors from the incoming request payload.
-            fields.update(
-                playback_context_id=context["playbackContextId"],
-                current_epoch=context["epoch"],
-                current_version=context["version"],
-                current_queue_revision=context["queueRevision"],
-            )
+        # This Context was loaded and authorized above. Never derive
+        # conflict cursors from the incoming request payload.
+        fields.update(
+            playback_context_id=context["playbackContextId"],
+            current_epoch=context["epoch"],
+            current_version=context["version"],
+            current_queue_revision=context["queueRevision"],
+        )
         return ControlConflictError(message, **fields)
 
     origin_client_id = current_client.get("clientId")
@@ -12057,7 +8978,7 @@ def _handle_handoff_start(
         raise ValueError("playback.handoff.start requires a non-empty targetClientId")
     if source_client_id == target_client_id:
         raise ValueError("playback.handoff.start source and target must be different")
-    if strict_v2 and _lifecycle_locked:
+    if _lifecycle_locked:
         # Fence reads are authoritative after acquiring the generation locks and dispatch barrier.
         _require_broadcast_pair_action_allowed(
             current_user_name,
@@ -12107,7 +9028,7 @@ def _handle_handoff_start(
                     )
                 # Reuse the connection for synchronous admission, including its independent
                 # database transactions. The target's ready/complete events run in later requests.
-                with connection_scope(reuse=True) if strict_v2 else nullcontext():
+                with connection_scope(reuse=True):
                     return _handle_handoff_start(
                         current_user_name,
                         locked_client,
@@ -12146,22 +9067,21 @@ def _handle_handoff_start(
             raise context_conflict(
                 "Playback handoff requestId already belongs to another target"
             )
-        if strict_v2 and existing_handoff.get(
+        if existing_handoff.get(
             "targetDeviceSessionId"
         ) != payload.get("targetDeviceSessionId"):
             raise context_conflict(
                 "Playback handoff requestId already belongs to another target device"
             )
-        if strict_v2:
-            existing_base_control_version = payload.get("baseControlVersion")
-            if existing_base_control_version is None:
-                existing_base_control_version = context.get("controlVersion", 0)
-            if existing_handoff.get("baseControlVersion") != (
-                existing_base_control_version
-            ):
-                raise context_conflict(
-                    "Playback handoff requestId already belongs to another control baseline"
-                )
+        existing_base_control_version = payload.get("baseControlVersion")
+        if existing_base_control_version is None:
+            existing_base_control_version = context.get("controlVersion", 0)
+        if existing_handoff.get("baseControlVersion") != (
+            existing_base_control_version
+        ):
+            raise context_conflict(
+                "Playback handoff requestId already belongs to another control baseline"
+            )
         expired_handoff = _expire_stale_handoff(existing_handoff)
         if expired_handoff is not None:
             existing_handoff = expired_handoff
@@ -12171,13 +9091,8 @@ def _handle_handoff_start(
                     existing_handoff,
                     context,
                     request_sid,
-                    strict_v2=strict_v2,
                 )
-                existing_handoff = _restore_ready_handoff_if_missing(
-                    existing_handoff,
-                    context,
-                    strict_v2=strict_v2,
-                )
+
             except PlaybackAuthorityMismatchError:
                 raise context_conflict(
                     "Playback handoff already in progress"
@@ -12186,7 +9101,6 @@ def _handle_handoff_start(
             request_id,
             existing_handoff,
             duplicate=True,
-            strict_v2=strict_v2,
         )
         return existing_handoff
 
@@ -12196,50 +9110,37 @@ def _handle_handoff_start(
         requested_base_control_version = payload.get("baseControlVersion")
         if requested_base_control_version is None:
             requested_base_control_version = context.get("controlVersion", 0)
-        if strict_v2:
-            if not _handoff_start_matches_frozen_request(
-                active_handoff,
-                current_user_name,
-                playback_context_id,
-                source_client_id,
-                target_client_id,
-                requested_target_device_session_id,
-                origin_client_id,
-                requested_base_control_version,
-            ):
-                raise ControlConflictError(
-                    "Playback handoff already in progress",
-                    current_control_version=context.get("controlVersion", 0),
-                    playback_context_id=context.get("playbackContextId"),
-                    current_epoch=context.get("epoch"),
-                    current_version=context.get("version"),
-                    current_queue_revision=context.get("queueRevision"),
-                )
-            if _expire_stale_handoff(active_handoff) is not None:
-                continue
-            active_handoff = _rebuild_handoff_prepare_if_missing(
-                active_handoff,
-                context,
-                request_sid,
-                strict_v2=True,
+        if not _handoff_start_matches_frozen_request(
+            active_handoff,
+            current_user_name,
+            playback_context_id,
+            source_client_id,
+            target_client_id,
+            requested_target_device_session_id,
+            origin_client_id,
+            requested_base_control_version,
+        ):
+            raise ControlConflictError(
+                "Playback handoff already in progress",
+                current_control_version=context.get("controlVersion", 0),
+                playback_context_id=context.get("playbackContextId"),
+                current_epoch=context.get("epoch"),
+                current_version=context.get("version"),
+                current_queue_revision=context.get("queueRevision"),
             )
-            _send_handoff_start_ack(
-                request_id,
-                active_handoff,
-                duplicate=True,
-                strict_v2=True,
-            )
-            return active_handoff
         if _expire_stale_handoff(active_handoff) is not None:
             continue
-        raise ControlConflictError(
-            "Playback handoff already in progress",
-            current_control_version=context.get("controlVersion", 0),
-            playback_context_id=context.get("playbackContextId"),
-            current_epoch=context.get("epoch"),
-            current_version=context.get("version"),
-            current_queue_revision=context.get("queueRevision"),
+        active_handoff = _rebuild_handoff_prepare_if_missing(
+            active_handoff,
+            context,
+            request_sid,
         )
+        _send_handoff_start_ack(
+            request_id,
+            active_handoff,
+            duplicate=True,
+        )
+        return active_handoff
 
     if context.get("authorityClientId") != source_client_id:
         raise PermissionError("sourceClientId must be the current authority")
@@ -12270,52 +9171,51 @@ def _handle_handoff_start(
         raise PlaybackAuthorityOfflineError(
             "Playback context authority socket is unavailable"
         )
-    if strict_v2:
-        if not _has_role(source_client, "player"):
-            raise PermissionError("Playback context authority must be a player")
-        try:
-            requireEffectiveAtPlayer(
-                state,
-                current_user_name,
+    if not _has_role(source_client, "player"):
+        raise PermissionError("Playback context authority must be a player")
+    try:
+        requireEffectiveAtPlayer(
+            state,
+            current_user_name,
+            source_client_id,
+            required_capabilities=(
+                CAPABILITY_PLAYBACK_CONTEXT_V2,
+                CAPABILITY_EFFECTIVE_AT,
+                CAPABILITY_CAN_PAUSE,
+            ),
+            require_broadcast=False,
+        )
+    except EffectiveAtEligibilityError as exc:
+        if exc.reason == "capability_required":
+            raise CapabilityRequiredError(str(exc)) from exc
+        raise context_conflict(str(exc)) from exc
+    if (
+        source_client.get("deviceSessionId")
+        != context.get("authorityDeviceSessionId")
+    ):
+        raise PlaybackAuthorityOfflineError(
+            "Playback context authority device is unavailable"
+        )
+    try:
+        validateBroadcastSourceState(
+            context,
+            getDevicePlaybackState(
+                playback_context_id,
                 source_client_id,
-                required_capabilities=(
-                    CAPABILITY_PLAYBACK_CONTEXT_V2,
-                    CAPABILITY_EFFECTIVE_AT,
-                    CAPABILITY_CAN_PAUSE,
-                ),
-                require_broadcast=False,
-            )
-        except EffectiveAtEligibilityError as exc:
-            if exc.reason == "capability_required":
-                raise CapabilityRequiredError(str(exc)) from exc
-            raise context_conflict(str(exc)) from exc
-        if (
-            source_client.get("deviceSessionId")
-            != context.get("authorityDeviceSessionId")
-        ):
-            raise PlaybackAuthorityOfflineError(
-                "Playback context authority device is unavailable"
-            )
-        try:
-            validateBroadcastSourceState(
-                context,
-                getDevicePlaybackState(
+            ),
+            now_ms=_server_time_ms(),
+            has_unsettled_controls=bool(
+                listPendingPlaybackControlTransactions(
                     playback_context_id,
-                    source_client_id,
-                ),
-                now_ms=_server_time_ms(),
-                has_unsettled_controls=bool(
-                    listPendingPlaybackControlTransactions(
-                        playback_context_id,
-                        context["epoch"],
-                    )
-                ),
-            )
-        except EffectiveAtEligibilityError as exc:
-            raise context_conflict(str(exc)) from exc
+                    context["epoch"],
+                )
+            ),
+        )
+    except EffectiveAtEligibilityError as exc:
+        raise context_conflict(str(exc)) from exc
 
     requested_target_device_session_id = payload.get("targetDeviceSessionId")
-    if strict_v2 and (
+    if (
         not isinstance(requested_target_device_session_id, str)
         or not requested_target_device_session_id
     ):
@@ -12330,11 +9230,7 @@ def _handle_handoff_start(
         raise PermissionError("Cross-user handoff is not allowed")
     if target_client is None:
         raise LookupError("Handoff target client is offline")
-    target_device_session_id = (
-        requested_target_device_session_id
-        if strict_v2
-        else _device_session_id(target_client)
-    )
+    target_device_session_id = requested_target_device_session_id
     target_generation = state.get_current_physical_generation(
         current_user_name,
         target_client_id,
@@ -12343,7 +9239,7 @@ def _handle_handoff_start(
     if target_generation is None:
         raise LookupError("Handoff target physical generation is offline")
     target_sid = target_generation["sid"]
-    if strict_v2 and not socketio.server.manager.is_connected(
+    if not socketio.server.manager.is_connected(
         target_sid,
         namespace="/emo",
     ):
@@ -12352,7 +9248,7 @@ def _handle_handoff_start(
         raise PermissionError("Cross-user handoff is not allowed")
     if not _has_role(target_client, "player"):
         raise PermissionError("Handoff target must be a player")
-    if _is_strict_playback_context_v2(target_client):
+    if target_client is not None:
         if not (
             _client_supports(target_client, CAPABILITY_EFFECTIVE_AT)
             and _client_supports(target_client, CAPABILITY_PLAYBACK_PREPARE)
@@ -12405,7 +9301,7 @@ def _handle_handoff_start(
     snapshot["handoffControlVersion"] = control_version
     snapshot["prepareId"] = prepare_id
     snapshot["prepareExpiresAtMs"] = prepare_expires_at_ms
-    if strict_v2 and target_device_session_id != _device_session_id(target_client):
+    if target_device_session_id != _device_session_id(target_client):
         raise PermissionError("Handoff target device generation changed")
     try:
         handoff = state.create_playback_handoff(
@@ -12460,7 +9356,7 @@ def _handle_handoff_start(
             playback_context_id,
             handoff,
             target_device_session_id,
-            restore_target_queue=strict_v2 and target_client.get("handoffRestoreVersion") == 1,
+            restore_target_queue=target_client.get("handoffRestoreVersion") == 1,
         )
     except Exception:
         state.discard_playback_handoff(handoff_id)
@@ -12494,7 +9390,6 @@ def _handle_handoff_start(
         "queueRevision": frozen_snapshot.get("sourceQueueRevision", 0),
         "baseControlVersion": base_control_version,
         "controlVersion": control_version,
-        "_strictV2Handoff": strict_v2,
     }
     prepare = state.create_prepare(
         prepare_id,
@@ -12536,64 +9431,54 @@ def _handle_handoff_start(
             "playbackRate",
             1.0,
         ),
-        "controlVersion": (
-            base_control_version if strict_v2 else control_version
-        ),
+        "controlVersion": base_control_version,
         "sourceEpoch": frozen_snapshot.get("sourceEpoch"),
         "sourceVersion": frozen_snapshot.get("sourceVersion"),
         "sourceQueueRevision": frozen_snapshot.get("sourceQueueRevision"),
     }
     if frozen_snapshot.get("timelineId"):
         prepare_payload["timelineId"] = frozen_snapshot["timelineId"]
-    if strict_v2:
-        try:
-            if not _send_playback_prepare(prepare, prepare_payload):
-                raise RuntimeError("Handoff prepare could not be enqueued")
-        except Exception as exc:
-            state.finish_prepare_if_preparing(prepare_id, "failed")
-            terminal = terminateStrictPlaybackHandoff(
-                playback_context_id,
-                handoff_id,
-                current_user_name,
-                "failed",
-                error_code="prepare_failed",
-                error_message="Handoff prepare could not be enqueued",
-            )
-            failed = handoff if terminal is None else terminal[0]
-            state.update_playback_handoff(
-                handoff_id,
-                status="failed",
-                error_code="prepare_failed",
-                error_message="Handoff prepare could not be enqueued",
-            )
-            logger.error(
-                "Strict handoff prepare enqueue failed for %s: %s",
-                handoff_id,
-                type(exc).__name__,
-            )
-            _run_post_commit_push(
-                "playback.handoff.start",
-                request_id,
-                lambda: _broadcast_handoff_cancel(
-                    failed,
-                    "prepare_failed",
-                    include_sid=request_sid,
-                ),
-            )
-            raise RuntimeError(
-                "Handoff prepare could not be enqueued"
-            ) from exc
-    _send_handoff_start_ack(
-        request_id,
-        handoff,
-        strict_v2=strict_v2,
-    )
-    if not strict_v2:
+    try:
+        if not _send_playback_prepare(prepare, prepare_payload):
+            raise RuntimeError("Handoff prepare could not be enqueued")
+    except Exception as exc:
+        state.finish_prepare_if_preparing(prepare_id, "failed")
+        terminal = terminateStrictPlaybackHandoff(
+            playback_context_id,
+            handoff_id,
+            current_user_name,
+            "failed",
+            error_code="prepare_failed",
+            error_message="Handoff prepare could not be enqueued",
+        )
+        failed = handoff if terminal is None else terminal[0]
+        state.update_playback_handoff(
+            handoff_id,
+            status="failed",
+            error_code="prepare_failed",
+            error_message="Handoff prepare could not be enqueued",
+        )
+        logger.error(
+            "Strict handoff prepare enqueue failed for %s: %s",
+            handoff_id,
+            type(exc).__name__,
+        )
         _run_post_commit_push(
             "playback.handoff.start",
             request_id,
-            lambda: _send_playback_prepare(prepare, prepare_payload),
+            lambda: _broadcast_handoff_cancel(
+                failed,
+                "prepare_failed",
+                include_sid=request_sid,
+            ),
         )
+        raise RuntimeError(
+            "Handoff prepare could not be enqueued"
+        ) from exc
+    _send_handoff_start_ack(
+        request_id,
+        handoff,
+    )
     _run_post_commit_push(
         "playback.handoff.start",
         request_id,
@@ -12615,24 +9500,15 @@ def _handle_handoff_complete(
 ) -> Dict[str, object]:
     if current_client is None:
         raise PermissionError("Register the device before completing handoff")
-    _reject_session_id_for_strict_v2(
-        payload,
-        _is_strict_playback_context_v2(current_client),
-    )
+    _reject_session_id(payload)
 
     handoff_id = payload.get("handoffId")
     if not isinstance(handoff_id, str) or not handoff_id:
         raise ValueError("playback.handoff.complete requires a non-empty handoffId")
-    strict_v2 = _is_strict_playback_context_v2(current_client)
-    handoff = (
-        getPlaybackHandoff(handoff_id)
-        if strict_v2
-        else state.get_playback_handoff(handoff_id)
-        or getPlaybackHandoff(handoff_id)
-    )
+    handoff = getPlaybackHandoff(handoff_id)
     if handoff is None:
         raise LookupError("Playback handoff not found")
-    if strict_v2 and not _handoff_lifecycle_locked:
+    if not _handoff_lifecycle_locked:
         with _locked_handoff_lifecycle(handoff_id):
             return _handle_handoff_complete(
                 current_user_name,
@@ -12642,275 +9518,161 @@ def _handle_handoff_complete(
                 request_sid=request_sid,
                 _handoff_lifecycle_locked=True,
             )
-    if strict_v2:
-        handoff = getPlaybackHandoff(handoff_id)
-        if handoff is None:
-            raise LookupError("Playback handoff not found")
+    handoff = getPlaybackHandoff(handoff_id)
+    if handoff is None:
+        raise LookupError("Playback handoff not found")
     _ensure_handoff_for_user(handoff, current_user_name)
     if handoff.get("targetClientId") != current_client.get("clientId"):
         raise PermissionError("playback.handoff.complete sender must be targetClientId")
-
-    if strict_v2:
-        playback_context_id = payload.get("playbackContextId")
-        if playback_context_id != handoff.get("playbackContextId"):
-            raise ValueError("playback.handoff.complete playbackContextId does not match")
-        playback_context = _get_or_restore_playback_context(playback_context_id)
-        if playback_context is None:
-            raise LookupError("Playback context not found")
-        _ensure_playback_context_for_user(playback_context, current_user_name)
-        _ensure_playback_context_active(playback_context)
-        target_device_session_id = handoff.get("targetDeviceSessionId")
-        if (
-            target_device_session_id != current_client.get("deviceSessionId")
-            or target_device_session_id != payload.get("deviceSessionId")
-        ):
-            raise PermissionError(
-                "playback.handoff.complete device does not match handoff target"
-            )
-        source_generation, target_generation = (
-            _require_current_handoff_generations(
-            handoff,
-            target_expected_sid=request_sid,
-            require_source=handoff.get("status") != "completed",
-        )
-        )
-        if source_generation is None:
-            source_generation = {
-                "clientId": handoff.get("sourceClientId"),
-                "deviceSessionId": handoff.get("sourceDeviceSessionId"),
-                "connectionNonce": handoff.get("sourceConnectionNonce"),
-                "connectionEpoch": handoff.get("sourceConnectionEpoch"),
-            }
-        if handoff.get("status") not in (
-            "committed",
-            "committing",
-            "completed",
-        ):
-            raise ControlConflictError(
-                "Playback handoff is not committing",
-                current_control_version=handoff.get("controlVersion"),
-            )
-        server_received_at_ms = _server_time_ms()
-        if handoff.get("status") != "completed":
-            clock_gate = state.get_clock_gate_for_client(
-                current_user_name,
-                target_generation["clientId"],
-            )
-            if (
-                clock_gate is None
-                or clock_gate.get("sid") != target_generation["sid"]
-                or clock_gate.get("connectionNonce")
-                != target_generation["connectionNonce"]
-                or not isClockGateReady(
-                    clock_gate,
-                    now_ms=server_received_at_ms,
-                )
-            ):
-                raise ControlConflictError(
-                    "Handoff target clock gate is not current",
-                    current_control_version=handoff.get("controlVersion"),
-                )
-        try:
-            result = completeStrictPlaybackHandoff(
-                playback_context_id,
-                handoff_id,
-                current_user_name,
-                current_client.get("clientId"),
-                target_device_session_id,
-                position_ms=payload.get("positionMs"),
-                queue_index=payload.get("queueIndex"),
-                track_id=payload.get("trackId"),
-                state=payload.get("state"),
-                position_sampled_at_server_ms=payload.get(
-                    "positionSampledAtServerMs"
-                ),
-                playback_rate=payload.get("playbackRate"),
-                applied_control_version=payload.get(
-                    "appliedControlVersion"
-                ),
-                client_seq=payload.get("clientSeq"),
-                server_received_at_ms=server_received_at_ms,
-                expected_source_client_id=source_generation["clientId"],
-                expected_source_device_session_id=(
-                    source_generation["deviceSessionId"]
-                ),
-                expected_source_connection_nonce=(
-                    source_generation["connectionNonce"]
-                ),
-                expected_source_connection_epoch=(
-                    source_generation["connectionEpoch"]
-                ),
-                expected_target_connection_nonce=(
-                    target_generation["connectionNonce"]
-                ),
-                expected_target_connection_epoch=(
-                    target_generation["connectionEpoch"]
-                ),
-            )
-        except ValueError as exc:
-            if str(exc) == "Playback handoff is not committing":
-                raise ControlConflictError(
-                    str(exc),
-                    current_control_version=handoff.get("controlVersion"),
-                )
-            raise
-        if result is None:
-            raise LookupError("Playback handoff not found")
-        updated_context, completed_handoff, device_state, _mutated = result
-        if result.terminalized:
-            state.restore_playback_context(playback_context_id, updated_context)
-            state.update_playback_handoff(
-                handoff_id,
-                status=completed_handoff.get("status"),
-                error_code=completed_handoff.get("errorCode"),
-                error_message=completed_handoff.get("errorMessage"),
-            )
-            completed_handoff["_completionTimedOut"] = True
-            return completed_handoff
-        if result.retired_context is not None:
-            retired_context = result.retired_context
-            state.restore_playback_context(
-                retired_context["playbackContextId"],
-                retired_context,
-            )
-            completed_handoff["_retiredStandbyPlaybackContextId"] = (
-                retired_context["playbackContextId"]
-            )
-        if result.mutated:
-            completed_handoff["_completionMutated"] = True
-            completed_handoff["_bindingMutation"] = {
-                "mutated": result.mutated,
-                "affectedAuthorityPairs": result.affected_authority_pairs,
-            }
-        state.restore_playback_context(playback_context_id, updated_context)
-        for lease in result.transferred_follow_leases:
-            state.transfer_follow_relationship_source(
-                lease,
-                completed_handoff["sourceClientId"],
-            )
-        if device_state is not None:
-            state.record_device_playback_state(
-                playback_context_id,
-                target_device_session_id,
-                current_client.get("clientId"),
-                current_user_name,
-                device_state,
-                is_authority=True,
-                mode="handoff",
-            )
-        state.update_playback_handoff(handoff_id, status="completed")
-        return completed_handoff
-
-    playback_context_id = payload.get("playbackContextId") or handoff.get("playbackContextId")
+    playback_context_id = payload.get("playbackContextId")
     if playback_context_id != handoff.get("playbackContextId"):
         raise ValueError("playback.handoff.complete playbackContextId does not match")
-    expected_control_version = handoff.get("controlVersion")
-    if expected_control_version is None:
-        expected_control_version = (handoff.get("snapshot") or {}).get("handoffControlVersion")
-    control_version = payload.get("controlVersion", expected_control_version)
-    if control_version != expected_control_version:
-        raise ControlConflictError(
-            "Playback control version conflict",
-            current_control_version=expected_control_version,
-        )
-
-    context = _get_or_restore_playback_context(playback_context_id)
-    if context is None:
+    playback_context = _get_existing_playback_context(playback_context_id)
+    if playback_context is None:
         raise LookupError("Playback context not found")
-    _ensure_playback_context_for_user(context, current_user_name)
-
-    if handoff.get("status") == "ready":
-        expired_handoff = _expire_handoff_complete(handoff_id)
-        if expired_handoff is not None:
-            handoff = expired_handoff
-    if handoff.get("status") == "completed":
-        _send_ack(
-            request_id,
-            {
-                "completed": True,
-                "duplicate": True,
-                "handoffId": handoff_id,
-                "playbackContextId": playback_context_id,
-                "authorityClientId": handoff.get("targetClientId"),
-            },
-        )
-        return handoff
-    if handoff.get("status") != "ready":
-        raise ControlConflictError(
-            "Playback handoff is not ready",
-            current_control_version=expected_control_version,
-        )
-
-    playback_payload = dict(payload)
-    playback_payload.setdefault("state", context.get("state") or "playing")
-    playback_payload.setdefault("trackId", context.get("trackId"))
-    playback_payload.setdefault("positionMs", context.get("positionMs", 0))
-    playback_payload.setdefault("queueSongIds", context.get("queueSongIds") or [])
-    playback_payload.setdefault("currentIndex", context.get("currentIndex", 0))
-
-    try:
-        updated_context = state.transfer_playback_authority(
-            playback_context_id,
-            handoff.get("sourceClientId"),
-            handoff.get("targetClientId"),
-            target_device_session_id=handoff.get("targetDeviceSessionId"),
-            expected_control_version=handoff.get("baseControlVersion"),
-            next_control_version=control_version,
-            playback_state=playback_payload,
-            origin_client_id=handoff.get("originClientId"),
-        )
-    except PlaybackAuthorityMismatchError as exc:
+    _ensure_playback_context_for_user(playback_context, current_user_name)
+    _ensure_playback_context_active(playback_context)
+    target_device_session_id = handoff.get("targetDeviceSessionId")
+    if (
+        target_device_session_id != current_client.get("deviceSessionId")
+        or target_device_session_id != payload.get("deviceSessionId")
+    ):
         raise PermissionError(
-            f"Current authority is {exc.current_authority_client_id}"
+            "playback.handoff.complete device does not match handoff target"
         )
-    except PlaybackControlVersionMismatchError as exc:
-        raise ControlConflictError(
-            "Playback control version conflict",
-            current_control_version=exc.current_control_version,
-        )
-    if updated_context is None:
-        raise LookupError("Playback context not found")
-
-    target_device_state = state.record_device_playback_state(
-        playback_context_id,
-        _device_session_id(current_client),
-        current_client.get("clientId"),
-        current_user_name,
-        playback_payload,
-        is_authority=True,
-        mode="handoff",
-    )
-    updated_handoff = state.update_playback_handoff(handoff_id, status="completed")
-    if updated_handoff is None:
-        handoff = dict(handoff)
-        handoff["status"] = "completed"
-    else:
-        handoff = updated_handoff
-    savePlaybackHandoff(handoff)
-    _update_playback_context_snapshot(current_user_name, updated_context)
-    _save_device_playback_state_snapshot(current_user_name, target_device_state)
-
-    _send_handoff_release(
+    source_generation, target_generation = (
+        _require_current_handoff_generations(
         handoff,
-        handoff.get("sourceClientId"),
-        "handoff_completed",
-        request_id=f"{request_id}-release" if request_id else None,
-        authority_client_id=handoff.get("targetClientId"),
-        source_client_id=handoff.get("targetClientId"),
+        target_expected_sid=request_sid,
+        require_source=handoff.get("status") != "completed",
     )
-
-    _send_ack(
-        request_id,
-        {
-            "completed": True,
-            "handoffId": handoff_id,
-            "playbackContextId": playback_context_id,
-            "authorityClientId": handoff.get("targetClientId"),
-            "playback": updated_context,
-        },
     )
-    _broadcast_playback_context_state_v2(current_user_name, playback_context_id)
-    return handoff
+    if source_generation is None:
+        source_generation = {
+            "clientId": handoff.get("sourceClientId"),
+            "deviceSessionId": handoff.get("sourceDeviceSessionId"),
+            "connectionNonce": handoff.get("sourceConnectionNonce"),
+            "connectionEpoch": handoff.get("sourceConnectionEpoch"),
+        }
+    if handoff.get("status") not in (
+        "committed",
+        "committing",
+        "completed",
+    ):
+        raise ControlConflictError(
+            "Playback handoff is not committing",
+            current_control_version=handoff.get("controlVersion"),
+        )
+    server_received_at_ms = _server_time_ms()
+    if handoff.get("status") != "completed":
+        clock_gate = state.get_clock_gate_for_client(
+            current_user_name,
+            target_generation["clientId"],
+        )
+        if (
+            clock_gate is None
+            or clock_gate.get("sid") != target_generation["sid"]
+            or clock_gate.get("connectionNonce")
+            != target_generation["connectionNonce"]
+            or not isClockGateReady(
+                clock_gate,
+                now_ms=server_received_at_ms,
+            )
+        ):
+            raise ControlConflictError(
+                "Handoff target clock gate is not current",
+                current_control_version=handoff.get("controlVersion"),
+            )
+    try:
+        result = completeStrictPlaybackHandoff(
+            playback_context_id,
+            handoff_id,
+            current_user_name,
+            current_client.get("clientId"),
+            target_device_session_id,
+            position_ms=payload.get("positionMs"),
+            queue_index=payload.get("queueIndex"),
+            track_id=payload.get("trackId"),
+            state=payload.get("state"),
+            position_sampled_at_server_ms=payload.get(
+                "positionSampledAtServerMs"
+            ),
+            playback_rate=payload.get("playbackRate"),
+            applied_control_version=payload.get(
+                "appliedControlVersion"
+            ),
+            client_seq=payload.get("clientSeq"),
+            server_received_at_ms=server_received_at_ms,
+            expected_source_client_id=source_generation["clientId"],
+            expected_source_device_session_id=(
+                source_generation["deviceSessionId"]
+            ),
+            expected_source_connection_nonce=(
+                source_generation["connectionNonce"]
+            ),
+            expected_source_connection_epoch=(
+                source_generation["connectionEpoch"]
+            ),
+            expected_target_connection_nonce=(
+                target_generation["connectionNonce"]
+            ),
+            expected_target_connection_epoch=(
+                target_generation["connectionEpoch"]
+            ),
+        )
+    except ValueError as exc:
+        if str(exc) == "Playback handoff is not committing":
+            raise ControlConflictError(
+                str(exc),
+                current_control_version=handoff.get("controlVersion"),
+            )
+        raise
+    if result is None:
+        raise LookupError("Playback handoff not found")
+    updated_context, completed_handoff, device_state, _mutated = result
+    if result.terminalized:
+        state.restore_playback_context(playback_context_id, updated_context)
+        state.update_playback_handoff(
+            handoff_id,
+            status=completed_handoff.get("status"),
+            error_code=completed_handoff.get("errorCode"),
+            error_message=completed_handoff.get("errorMessage"),
+        )
+        completed_handoff["_completionTimedOut"] = True
+        return completed_handoff
+    if result.retired_context is not None:
+        retired_context = result.retired_context
+        state.restore_playback_context(
+            retired_context["playbackContextId"],
+            retired_context,
+        )
+        completed_handoff["_retiredStandbyPlaybackContextId"] = (
+            retired_context["playbackContextId"]
+        )
+    if result.mutated:
+        completed_handoff["_completionMutated"] = True
+        completed_handoff["_bindingMutation"] = {
+            "mutated": result.mutated,
+            "affectedAuthorityPairs": result.affected_authority_pairs,
+        }
+    state.restore_playback_context(playback_context_id, updated_context)
+    for lease in result.transferred_follow_leases:
+        state.transfer_follow_relationship_source(
+            lease,
+            completed_handoff["sourceClientId"],
+        )
+    if device_state is not None:
+        state.record_device_playback_state(
+            playback_context_id,
+            target_device_session_id,
+            current_client.get("clientId"),
+            current_user_name,
+            device_state,
+            is_authority=True,
+            mode="handoff",
+        )
+    state.update_playback_handoff(handoff_id, status="completed")
+    return completed_handoff
 
 
 def _handle_handoff_cancel(
@@ -12923,10 +9685,7 @@ def _handle_handoff_cancel(
 ):
     if current_client is None:
         raise PermissionError("Register the device before canceling handoff")
-    _reject_session_id_for_strict_v2(
-        payload,
-        _is_strict_playback_context_v2(current_client),
-    )
+    _reject_session_id(payload)
     handoff_id = payload.get("handoffId")
     if not isinstance(handoff_id, str) or not handoff_id:
         raise ValueError("playback.handoff.cancel requires a non-empty handoffId")
@@ -12934,235 +9693,176 @@ def _handle_handoff_cancel(
     if handoff is None:
         raise LookupError("Playback handoff not found")
     _ensure_handoff_for_user(handoff, current_user_name)
-    strict_v2 = _is_strict_playback_context_v2(current_client)
-    if strict_v2:
-        if not _handoff_lifecycle_locked:
-            sender_key = _physical_generation_key(
-                current_user_name,
-                current_client.get("clientId"),
-            )
-            with _handoff_lifecycle_scope(
-                lambda: tuple(
-                    item
-                    for item in (getPlaybackHandoff(handoff_id),)
-                    if item is not None
-                ),
-                base_keys=() if sender_key is None else (sender_key,),
-            ):
-                with _ordinary_control_dispatch_barrier(
-                    handoff["playbackContextId"]
-                ):
-                    locked_client = state.get_client_for_sid(request_sid)
-                    if (
-                        locked_client is None
-                        or locked_client.get("clientId")
-                        != current_client.get("clientId")
-                        or locked_client.get("deviceSessionId")
-                        != current_client.get("deviceSessionId")
-                    ):
-                        raise PermissionError(
-                            "Playback handoff cancel sender generation changed"
-                        )
-                    return _handle_handoff_cancel(
-                        current_user_name,
-                        locked_client,
-                        payload,
-                        request_id,
-                        request_sid=request_sid,
-                        _handoff_lifecycle_locked=True,
-                    )
-        handoff = getPlaybackHandoff(handoff_id)
-        if handoff is None:
-            raise LookupError("Playback handoff not found")
-        if payload.get("playbackContextId") != handoff.get("playbackContextId"):
-            raise ValueError("playback.handoff.cancel playbackContextId does not match")
-        reason = payload.get("reason") or "cancelled"
-        error_code = payload.get("errorCode")
-        error_message = payload.get("errorMessage")
-        commit_failed = reason == "commit_failed"
-        if commit_failed != (error_code == "commit_failed"):
-            raise ValueError(
-                "commit_failed reason and errorCode must be paired"
-            )
-        if not commit_failed and (
-            error_code is not None or error_message is not None
-        ):
-            raise ValueError(
-                "playback.handoff.cancel error fields require commit_failed"
-            )
-        sender_role = None
-        if current_client.get("clientId") == handoff.get("sourceClientId"):
-            sender_role = "source"
-        elif current_client.get("clientId") == handoff.get("targetClientId"):
-            sender_role = "target"
-        if commit_failed and sender_role != "target":
-            raise PermissionError(
-                "Only the frozen handoff target can report commit_failed"
-            )
-        sender_generation = None
-        if commit_failed:
-            sender_generation = _current_handoff_generation(
-                handoff,
-                "target",
-                expected_sid=request_sid,
-            )
-            if sender_generation is None:
-                raise PermissionError(
-                    "Playback handoff commit failure sender generation changed"
-                )
-        status = handoff.get("status")
-        if status == "cancelled" and not commit_failed:
-            _send_ack(request_id)
-            return handoff
-        if (
-            status == "failed"
-            and commit_failed
-            and handoff.get("errorCode") == "commit_failed"
-        ):
-            _send_ack(request_id)
-            return handoff
-        if status in {"completed", "failed", "timed_out"}:
-            raise ControlConflictError(
-                "Playback handoff is already terminal",
-                current_control_version=handoff.get("controlVersion"),
-            )
-        if current_client.get("clientId") not in (
-            handoff.get("sourceClientId"),
-            handoff.get("targetClientId"),
-            handoff.get("originClientId"),
-        ):
-            raise PermissionError("Only handoff members can cancel handoff")
-        if sender_role is not None and sender_generation is None:
-            sender_generation = _current_handoff_generation(
-                handoff,
-                sender_role,
-                expected_sid=request_sid,
-            )
-            if sender_generation is None:
-                raise PermissionError(
-                    "Playback handoff cancel sender generation changed"
-                )
-        terminal_status = "failed" if commit_failed else "cancelled"
-        terminal_result = terminateStrictPlaybackHandoff(
-            handoff.get("playbackContextId"),
-            handoff_id,
+    if not _handoff_lifecycle_locked:
+        sender_key = _physical_generation_key(
             current_user_name,
-            terminal_status,
-            error_code=error_code if commit_failed else None,
-            error_message=error_message if commit_failed else None,
-            expected_generation_role=sender_role,
-            expected_device_session_id=(
-                None
-                if sender_generation is None
-                else sender_generation["deviceSessionId"]
-            ),
-            expected_connection_nonce=(
-                None
-                if sender_generation is None
-                else sender_generation["connectionNonce"]
-            ),
-            expected_connection_epoch=(
-                None
-                if sender_generation is None
-                else sender_generation["connectionEpoch"]
-            ),
-            allow_restore_pending_cleanup=True,
+            current_client.get("clientId"),
         )
-        if terminal_result is None:
-            raise LookupError("Playback handoff not found")
-        handoff, transitioned = terminal_result
-        if handoff.get("status") != terminal_status:
-            raise ControlConflictError(
-                "Playback handoff is already terminal",
-                current_control_version=handoff.get("controlVersion"),
-            )
-        state.update_playback_handoff(
-            handoff_id,
-            status=terminal_status,
-            error_code=error_code if commit_failed else None,
-            error_message=error_message if commit_failed else None,
+        with _handoff_lifecycle_scope(
+            lambda: tuple(
+                item
+                for item in (getPlaybackHandoff(handoff_id),)
+                if item is not None
+            ),
+            base_keys=() if sender_key is None else (sender_key,),
+        ):
+            with _ordinary_control_dispatch_barrier(
+                handoff["playbackContextId"]
+            ):
+                locked_client = state.get_client_for_sid(request_sid)
+                if (
+                    locked_client is None
+                    or locked_client.get("clientId")
+                    != current_client.get("clientId")
+                    or locked_client.get("deviceSessionId")
+                    != current_client.get("deviceSessionId")
+                ):
+                    raise PermissionError(
+                        "Playback handoff cancel sender generation changed"
+                    )
+                return _handle_handoff_cancel(
+                    current_user_name,
+                    locked_client,
+                    payload,
+                    request_id,
+                    request_sid=request_sid,
+                    _handoff_lifecycle_locked=True,
+                )
+    handoff = getPlaybackHandoff(handoff_id)
+    if handoff is None:
+        raise LookupError("Playback handoff not found")
+    if payload.get("playbackContextId") != handoff.get("playbackContextId"):
+        raise ValueError("playback.handoff.cancel playbackContextId does not match")
+    reason = payload.get("reason") or "cancelled"
+    error_code = payload.get("errorCode")
+    error_message = payload.get("errorMessage")
+    commit_failed = reason == "commit_failed"
+    if commit_failed != (error_code == "commit_failed"):
+        raise ValueError(
+            "commit_failed reason and errorCode must be paired"
         )
-        if handoff.get("prepareId"):
-            state.finish_prepare_if_preparing(
-                handoff["prepareId"],
-                terminal_status,
+    if not commit_failed and (
+        error_code is not None or error_message is not None
+    ):
+        raise ValueError(
+            "playback.handoff.cancel error fields require commit_failed"
+        )
+    sender_role = None
+    if current_client.get("clientId") == handoff.get("sourceClientId"):
+        sender_role = "source"
+    elif current_client.get("clientId") == handoff.get("targetClientId"):
+        sender_role = "target"
+    if commit_failed and sender_role != "target":
+        raise PermissionError(
+            "Only the frozen handoff target can report commit_failed"
+        )
+    sender_generation = None
+    if commit_failed:
+        sender_generation = _current_handoff_generation(
+            handoff,
+            "target",
+            expected_sid=request_sid,
+        )
+        if sender_generation is None:
+            raise PermissionError(
+                "Playback handoff commit failure sender generation changed"
             )
+    status = handoff.get("status")
+    if status == "cancelled" and not commit_failed:
         _send_ack(request_id)
-        if not transitioned:
-            return handoff
-        _run_post_commit_push(
-            "playback.handoff.cancel",
-            request_id,
-            lambda: _broadcast_handoff_cancel(
-                    handoff,
-                    reason,
-                    include_sid=request_sid,
-            ),
-        )
-        _run_post_commit_push(
-            "playback.handoff.cancel",
-            request_id,
-            lambda: _broadcast_handoff_status(
-                    handoff,
-                    include_sid=request_sid,
-            ),
-        )
         return handoff
-    if handoff.get("status") == "ready":
-        expired_handoff = _expire_handoff_complete(handoff_id)
-        if expired_handoff is not None:
-            handoff = expired_handoff
-    if handoff.get("status") == "completed":
-        _send_ack(request_id, {"ignored": True, "handoffId": handoff_id, "status": "completed"})
+    if (
+        status == "failed"
+        and commit_failed
+        and handoff.get("errorCode") == "commit_failed"
+    ):
+        _send_ack(request_id)
         return handoff
-    if handoff.get("status") in ("canceled", "timed_out", "aborted", "superseded"):
-        _send_ack(
-            request_id,
-            {
-                "ignored": True,
-                "handoffId": handoff_id,
-                "status": handoff.get("status"),
-            },
+    if status in {"completed", "failed", "timed_out"}:
+        raise ControlConflictError(
+            "Playback handoff is already terminal",
+            current_control_version=handoff.get("controlVersion"),
         )
-        return handoff
     if current_client.get("clientId") not in (
         handoff.get("sourceClientId"),
         handoff.get("targetClientId"),
+        handoff.get("originClientId"),
     ):
-        raise PermissionError("Only handoff source or target can cancel handoff")
-    previous_status = handoff.get("status")
-    updated_handoff = state.update_playback_handoff(handoff_id, status="canceled")
-    if updated_handoff is None:
-        handoff = dict(handoff)
-        handoff["status"] = "canceled"
-    else:
-        handoff = updated_handoff
-    savePlaybackHandoff(handoff)
-    prepare_id = handoff.get("prepareId")
-    if prepare_id:
-        state.finish_prepare_if_preparing(prepare_id, "canceled")
-    if previous_status in ("preparing", "ready", "committed"):
-        _send_handoff_release(
+        raise PermissionError("Only handoff members can cancel handoff")
+    if sender_role is not None and sender_generation is None:
+        sender_generation = _current_handoff_generation(
             handoff,
-            handoff.get("targetClientId"),
-            "canceled",
-            request_id=request_id,
-            authority_client_id=handoff.get("sourceClientId"),
-            source_client_id=current_client.get("clientId"),
+            sender_role,
+            expected_sid=request_sid,
         )
-    context = _get_or_restore_playback_context(handoff.get("playbackContextId"))
-    _send_ack(
+        if sender_generation is None:
+            raise PermissionError(
+                "Playback handoff cancel sender generation changed"
+            )
+    terminal_status = "failed" if commit_failed else "cancelled"
+    terminal_result = terminateStrictPlaybackHandoff(
+        handoff.get("playbackContextId"),
+        handoff_id,
+        current_user_name,
+        terminal_status,
+        error_code=error_code if commit_failed else None,
+        error_message=error_message if commit_failed else None,
+        expected_generation_role=sender_role,
+        expected_device_session_id=(
+            None
+            if sender_generation is None
+            else sender_generation["deviceSessionId"]
+        ),
+        expected_connection_nonce=(
+            None
+            if sender_generation is None
+            else sender_generation["connectionNonce"]
+        ),
+        expected_connection_epoch=(
+            None
+            if sender_generation is None
+            else sender_generation["connectionEpoch"]
+        ),
+        allow_restore_pending_cleanup=True,
+    )
+    if terminal_result is None:
+        raise LookupError("Playback handoff not found")
+    handoff, transitioned = terminal_result
+    if handoff.get("status") != terminal_status:
+        raise ControlConflictError(
+            "Playback handoff is already terminal",
+            current_control_version=handoff.get("controlVersion"),
+        )
+    state.update_playback_handoff(
+        handoff_id,
+        status=terminal_status,
+        error_code=error_code if commit_failed else None,
+        error_message=error_message if commit_failed else None,
+    )
+    if handoff.get("prepareId"):
+        state.finish_prepare_if_preparing(
+            handoff["prepareId"],
+            terminal_status,
+        )
+    _send_ack(request_id)
+    if not transitioned:
+        return handoff
+    _run_post_commit_push(
+        "playback.handoff.cancel",
         request_id,
-        {
-            "canceled": True,
-            "handoffId": handoff_id,
-            "status": "canceled",
-            "authorityClientId": None if context is None else context.get("authorityClientId"),
-            "sourceKeptAuthority": (
-                context is not None
-                and context.get("authorityClientId") == handoff.get("sourceClientId")
-            ),
-        },
+        lambda: _broadcast_handoff_cancel(
+                handoff,
+                reason,
+                include_sid=request_sid,
+        ),
+    )
+    _run_post_commit_push(
+        "playback.handoff.cancel",
+        request_id,
+        lambda: _broadcast_handoff_status(
+                handoff,
+                include_sid=request_sid,
+        ),
     )
     return handoff
 
@@ -13253,9 +9953,6 @@ class EmoNamespace(Namespace):
         )
         if client_info is not None:
             _suspend_strict_broadcasts_for_authority_disconnect(client_info)
-            _broadcast_clients(client_info["userName"])
-        elif session_info is not None and session_info.get("userName"):
-            _broadcast_clients(session_info["userName"])
 
     def on_message(self, message):
         g.emo_request_started_at = time.monotonic()
@@ -13301,14 +9998,6 @@ class EmoNamespace(Namespace):
             and action in ACTION_SCHEMAS
             and action not in {"auth.login", "device.register"}
         )
-        strict_request = (
-            action == "auth.login"
-            or is_strict_registration_request(message)
-            or _is_strict_playback_context_v2(current_client)
-            or unregistered_strict_business
-            or action == "playback.context.list"
-        )
-        g.emo_strict_request = strict_request
         if unregistered_strict_business:
             if not _prepare_strict_request_cache(
                 message,
@@ -13332,28 +10021,27 @@ class EmoNamespace(Namespace):
                 request_id,
             )
             return
-        if strict_request:
-            try:
-                message = validate_strict_request(message)
-            except StrictRequestValidationError as exc:
-                _log_emo_event(
-                    logging.WARNING,
-                    "strict_v2_contract_rejected",
-                    result=exc.code,
-                    reason=str(exc),
-                    action=action,
-                    client_request_id=request_id,
-                    sid=request.sid,
-                )
-                if not exc.correlatable:
-                    disconnect(sid=request.sid, namespace="/emo")
-                else:
-                    _send_error(exc.code, str(exc), request_id)
-                return
-            action = message["action"]
-            request_id = message["requestId"]
+        try:
+            message = validate_strict_request(message)
+        except StrictRequestValidationError as exc:
+            _log_emo_event(
+                logging.WARNING,
+                "strict_v2_contract_rejected",
+                result=exc.code,
+                reason=str(exc),
+                action=action,
+                client_request_id=request_id,
+                sid=request.sid,
+            )
+            if not exc.correlatable:
+                disconnect(sid=request.sid, namespace="/emo")
+            else:
+                _send_error(exc.code, str(exc), request_id)
+            return
+        action = message["action"]
+        request_id = message["requestId"]
 
-        if strict_request and not _prepare_strict_request_cache(
+        if not _prepare_strict_request_cache(
             message,
             session_info,
             action,
@@ -13361,32 +10049,15 @@ class EmoNamespace(Namespace):
         ):
             return
 
-        payload = message.get("payload")
-        if payload is None:
-            payload = {}
-            message["payload"] = payload
-        elif not isinstance(payload, dict):
-            _log_emo_event(
-                logging.WARNING,
-                "bad_message",
-                result="bad_request",
-                reason="payload_not_object",
-                action=action,
-                client_request_id=request_id,
-            )
-            _send_error("bad_request", "Payload must be a JSON object", request_id)
-            return
+        payload = message["payload"]
 
-        strict_runtime_request = False
-        if strict_request:
-            strict_runtime_request = strict_v2_safety.begin_request()
-            if not strict_runtime_request:
-                _send_error(
-                    "internal_error",
-                    "Server is shutting down",
-                    request_id,
-                )
-                return
+        if not strict_v2_safety.begin_request():
+            _send_error(
+                "internal_error",
+                "Server is shutting down",
+                request_id,
+            )
+            return
 
         state.touch_session(request.sid)
         try:
@@ -13415,8 +10086,7 @@ class EmoNamespace(Namespace):
                     )
                 )
             finally:
-                if strict_runtime_request:
-                    strict_v2_safety.finish_request()
+                strict_v2_safety.finish_request()
             return
 
         if (session_info is None or not session_info.get("authenticated")) and action not in ALLOWED_PRE_AUTH:
@@ -13432,8 +10102,7 @@ class EmoNamespace(Namespace):
                 )
                 _send_error("unauthorized", "Authenticate first", request_id)
             finally:
-                if strict_runtime_request:
-                    strict_v2_safety.finish_request()
+                strict_v2_safety.finish_request()
             return
 
         try:
@@ -13535,17 +10204,16 @@ class EmoNamespace(Namespace):
                         if previous_session is not None
                         else None
                     )
-                    if _is_strict_playback_context_v2(prepared_client):
-                        broadcast_participant_replay = (
-                            _prepare_strict_broadcast_participant_registration(
-                                prepared_client
-                            )
+                    broadcast_participant_replay = (
+                        _prepare_strict_broadcast_participant_registration(
+                            prepared_client
                         )
-                        broadcast_source_terminal_replays = (
-                            _prepare_strict_broadcast_source_terminal_registration(
-                                prepared_client
-                            )
+                    )
+                    broadcast_source_terminal_replays = (
+                        _prepare_strict_broadcast_source_terminal_registration(
+                            prepared_client
                         )
+                    )
                     if _is_critical_broadcast_registration_replay(
                         broadcast_participant_replay
                     ):
@@ -13617,7 +10285,7 @@ class EmoNamespace(Namespace):
                     result="success",
                     user=current_user_name,
                     client_id=current_client.get("clientId"),
-                    session_id=current_client.get("sessionId"),
+                    device_session_id=current_client.get("deviceSessionId"),
                     roles=current_client.get("roles") or [],
                     client_request_id=request_id,
                     sid=request.sid,
@@ -13629,10 +10297,7 @@ class EmoNamespace(Namespace):
                             "deviceSessionId"
                         ),
                     }
-                    if _is_strict_playback_context_v2(current_client):
-                        ack_payload.update(_strict_registration_ack_fields(current_client, session_info))
-                    else:
-                        ack_payload["client"] = current_client
+                    ack_payload.update(_strict_registration_ack_fields(current_client, session_info))
                     _send_ack(request_id, ack_payload)
                 if not _is_critical_broadcast_registration_replay(
                     broadcast_participant_replay
@@ -13653,9 +10318,6 @@ class EmoNamespace(Namespace):
                 )
                 if previous_sid is not None and previous_sid != request.sid:
                     socketio.server.disconnect(previous_sid, namespace="/emo")
-                _broadcast_clients(current_user_name)
-                if not _is_strict_playback_context_v2(current_client):
-                    _restorePersistedState(request.sid, current_client.get("sessionId"))
             elif action == "device.list":
                 _emit_message(
                     _build_message(
@@ -13733,42 +10395,6 @@ class EmoNamespace(Namespace):
                     authority_client_id=payload.get("authorityClientId"),
                     context_count=len(bindings),
                 )
-            elif action in SESSION_ACTIONS:
-                if current_client is None:
-                    raise PermissionError("Register the device before managing subscriptions")
-                session_id = payload.get("sessionId")
-                if not isinstance(session_id, str) or not session_id:
-                    raise ValueError("Missing sessionId")
-                if action == "session.subscribe":
-                    if not any(
-                        device.get("sessionId") == session_id
-                        for device in _list_clients(user_name=current_user_name)
-                    ):
-                        raise PermissionError("Cannot subscribe to a session outside your scope")
-                    subscriptions = state.subscribe_session(request.sid, session_id)
-                    _log_emo_event(
-                        logging.INFO,
-                        "session_subscribe",
-                        result="success",
-                        user=current_user_name,
-                        session_id=session_id,
-                        client_id=current_client.get("clientId"),
-                        client_request_id=request_id,
-                    )
-                    _send_ack(request_id, {"subscriptions": subscriptions})
-                    _push_session_snapshot(request.sid, session_id)
-                else:
-                    subscriptions = state.unsubscribe_session(request.sid, session_id)
-                    _log_emo_event(
-                        logging.INFO,
-                        "session_unsubscribe",
-                        result="success",
-                        user=current_user_name,
-                        session_id=session_id,
-                        client_id=current_client.get("clientId"),
-                        client_request_id=request_id,
-                    )
-                    _send_ack(request_id, {"subscriptions": subscriptions})
             elif action in FOLLOW_ACTIONS:
                 if action == "follow.start":
                     relationship = _handle_follow_start(
@@ -13793,50 +10419,21 @@ class EmoNamespace(Namespace):
                     client_request_id=request_id,
                     source_client_id=None if current_client is None else current_client.get("clientId"),
                     target_client_id=None if relationship is None else relationship.get("sourceClientId"),
-                    session_id=None if relationship is None else relationship.get("sourceSessionId"),
+                    playback_context_id=None if relationship is None else relationship.get("sourcePlaybackContextId"),
                 )
             elif action in CONTROL_ACTIONS:
-                if current_client is None:
-                    raise PermissionError("Register the device before sending commands")
-                if action == "queue.playItem":
-                    if not (
-                        _is_strict_playback_context_v2(current_client)
-                        or _is_context_payload(payload)
-                    ):
-                        _validate_queue_play_item(message.get("targetClientId"), payload)
-                elif action == "player.requestState":
-                    _validate_player_request_state(payload)
-                if _handle_server_mediated_control(
-                    current_user_name,
-                    current_client,
-                    message,
-                    request_id,
-                ):
-                    _log_emo_event(
-                        logging.INFO,
-                        "control_forward",
-                        result="server_mediated",
-                        action=action,
-                        user=current_user_name,
-                        session_id=payload.get("sessionId") or current_client.get("sessionId"),
-                        source_client_id=current_client.get("clientId"),
-                        target_client_id=message.get("targetClientId"),
-                        client_request_id=request_id,
-                    )
-                    return
-                _route_command(current_client, message)
+                _handle_strict_v2_context_control(
+                    current_user_name, current_client, action, payload, request_id,
+                )
                 _log_emo_event(
                     logging.INFO,
                     "control_forward",
-                    result="success",
                     action=action,
+                    result="success",
                     user=current_user_name,
-                    session_id=payload.get("sessionId") or current_client.get("sessionId"),
-                    source_client_id=current_client.get("clientId"),
-                    target_client_id=message.get("targetClientId"),
                     client_request_id=request_id,
+                    source_client_id=current_client["clientId"],
                 )
-                _send_ack(request_id, {"forwarded": True})
             elif action in BROADCAST_ACTIONS:
                 updated_broadcast = _handle_broadcast_action(
                     current_user_name,
@@ -13923,11 +10520,7 @@ class EmoNamespace(Namespace):
                                 lambda: _send_handoff_release(
                                     handoff,
                                     handoff.get("sourceClientId"),
-                                    "handoff_completed",
                                     authority_client_id=handoff.get(
-                                        "targetClientId"
-                                    ),
-                                    source_client_id=handoff.get(
                                         "targetClientId"
                                     ),
                                 ),
@@ -14164,9 +10757,7 @@ class EmoNamespace(Namespace):
                     if playback_context is None
                     else playback_context.get("playbackContextId"),
                 )
-            elif action == "playback.update" and _is_strict_playback_context_v2(
-                current_client
-            ):
+            elif action == "playback.update":
                 result = _handle_strict_v2_playback_update(
                     current_user_name,
                     current_client,
@@ -14188,345 +10779,6 @@ class EmoNamespace(Namespace):
                         "appliedControlVersion"
                     ),
                 )
-            elif action == "playback.update":
-                if current_client is None:
-                    raise PermissionError("Register the device before publishing state")
-                strict_v2 = _is_strict_playback_context_v2(current_client)
-                context_payload = _is_context_payload(payload)
-                _reject_session_id_for_strict_v2(
-                    payload,
-                    strict_v2,
-                )
-                if strict_v2:
-                    if not isinstance(payload.get("state"), str) or not payload.get("state"):
-                        raise ValueError("playback.update requires a non-empty state")
-                    if not _is_non_negative_int(payload.get("positionMs")):
-                        raise ValueError("playback.update requires a non-negative positionMs")
-                payload_source_client_id = payload.get("sourceClientId")
-                if (
-                    payload_source_client_id is not None
-                    and payload_source_client_id != current_client.get("clientId")
-                ):
-                    raise PermissionError("Cannot publish playback for another client")
-                playback_payload = dict(payload)
-                playback_payload["sourceClientId"] = current_client.get("clientId")
-                broadcast_for_update = None
-                if payload.get("broadcastId") is not None:
-                    device_session_id = _resolve_device_session_id(
-                        payload,
-                        current_client,
-                    )
-                    if not isinstance(device_session_id, str) or not device_session_id:
-                        raise ValueError("playback.update requires a non-empty deviceSessionId")
-                    broadcast_for_update = _get_broadcast_from_payload(current_user_name, payload)
-                    playback_payload = _normalize_v2_playback_update_payload(
-                        playback_payload
-                    )
-                    broadcast_id = broadcast_for_update["broadcastId"]
-                    payload_playback_context_id = payload.get("playbackContextId")
-                    broadcast_playback_context_id = broadcast_for_update.get(
-                        "playbackContextId"
-                    )
-                    if payload_playback_context_id is not None:
-                        if (
-                            not isinstance(payload_playback_context_id, str)
-                            or not payload_playback_context_id
-                        ):
-                            raise ValueError("playback.update requires a non-empty playbackContextId")
-                        if (
-                            broadcast_playback_context_id is not None
-                            and payload_playback_context_id != broadcast_playback_context_id
-                        ):
-                            raise ValueError("playback.update playbackContextId does not match broadcast")
-                        broadcast_playback_context_id = payload_playback_context_id
-                    if not state.is_broadcast_participant(
-                        broadcast_id,
-                        current_client.get("clientId"),
-                    ):
-                        raise PermissionError("Broadcast playback update requires participant")
-                    if (
-                        state.get_active_broadcast_for_client(current_client.get("clientId"))
-                        != broadcast_id
-                    ):
-                        raise PermissionError(
-                            "Broadcast playback update requires active participant"
-                        )
-                    state.update_broadcast_participant_state(
-                        broadcast_for_update["broadcastId"],
-                        current_client.get("clientId"),
-                        device_session_id,
-                        playback_payload,
-                        online=True,
-                    )
-                    if broadcast_playback_context_id:
-                        playback_payload["playbackContextId"] = broadcast_playback_context_id
-                        playback_payload["deviceSessionId"] = device_session_id
-                        device_feedback = state.record_device_playback_state(
-                            broadcast_playback_context_id,
-                            device_session_id,
-                            current_client.get("clientId"),
-                            current_user_name,
-                            playback_payload,
-                            is_authority=False,
-                            mode="broadcast",
-                        )
-                        _save_device_playback_state_snapshot(
-                            current_user_name,
-                            device_feedback,
-                        )
-                    _log_emo_event(
-                        logging.INFO,
-                        "playback_update",
-                        result="participant_feedback",
-                        user=current_user_name,
-                        client_request_id=request_id,
-                        **_build_playback_summary(
-                            device_session_id,
-                            current_client.get("clientId"),
-                            playback_payload,
-                            broadcast_id=broadcast_id,
-                        ),
-                    )
-                    _send_ack(request_id, {"updated": True, "participantFeedback": True})
-                    return
-
-                use_v2_context = strict_v2 or context_payload
-                if use_v2_context:
-                    playback_context_id = _resolve_v2_playback_context_id(
-                        payload,
-                        strict_v2=strict_v2,
-                    )
-                    if not isinstance(playback_context_id, str) or not playback_context_id:
-                        raise ValueError("playback.update requires a non-empty playbackContextId")
-                    device_session_id = _resolve_v2_device_session_id(
-                        payload,
-                        current_client,
-                        strict_v2=strict_v2,
-                    )
-                    if not isinstance(device_session_id, str) or not device_session_id:
-                        raise ValueError("playback.update requires a non-empty deviceSessionId")
-                    playback_payload["playbackContextId"] = playback_context_id
-                    playback_payload["deviceSessionId"] = device_session_id
-                    context = _get_existing_playback_context(
-                        playback_context_id,
-                        current_user_name,
-                    )
-                    if context is None:
-                        raise LookupError("Playback context not found")
-                    _ensure_playback_context_for_user(context, current_user_name)
-                    _ensure_playback_context_active(context)
-                    if strict_v2 and device_session_id != current_client.get("deviceSessionId"):
-                        raise PermissionError(
-                            "deviceSessionId does not match the registered device"
-                        )
-                    authoritative_update = (
-                        context.get("authorityClientId") == current_client.get("clientId")
-                        and context.get("authorityDeviceSessionId") == device_session_id
-                    )
-                    playback_payload = _normalize_v2_playback_update_payload(
-                        playback_payload,
-                        playback_context=context,
-                        authoritative=authoritative_update,
-                    )
-
-                    if strict_v2:
-                        authoritative_context = context
-                        authoritative = authoritative_update
-                        device_feedback, feedback_created = (
-                            state.record_strict_device_playback_state(
-                                playback_context_id,
-                                device_session_id,
-                                current_client.get("clientId"),
-                                current_user_name,
-                                playback_payload,
-                                session_info.get("connectionNonce"),
-                                is_authority=authoritative,
-                            )
-                        )
-                    else:
-                        authoritative_context, authoritative = (
-                            state.apply_authority_playback_update(
-                                playback_context_id,
-                                device_session_id,
-                                current_client.get("clientId"),
-                                current_user_name,
-                                playback_payload,
-                                create_if_missing=False,
-                            )
-                        )
-                        device_feedback = state.record_device_playback_state(
-                            playback_context_id,
-                            device_session_id,
-                            current_client.get("clientId"),
-                            current_user_name,
-                            playback_payload,
-                            is_authority=authoritative,
-                            mode=playback_payload.get("mode") or "normal",
-                        )
-                        feedback_created = True
-                    if authoritative and not strict_v2:
-                        _update_playback_context_snapshot(
-                            current_user_name,
-                            authoritative_context,
-                        )
-                    if feedback_created:
-                        _save_device_playback_state_snapshot(
-                            current_user_name,
-                            device_feedback,
-                        )
-                    _log_emo_event(
-                        logging.INFO,
-                        "playback_update",
-                        result="authority" if authoritative else "device_feedback",
-                        user=current_user_name,
-                        client_request_id=request_id,
-                        **_build_playback_summary(
-                            device_session_id,
-                            current_client.get("clientId"),
-                            playback_payload,
-                            playback_context_id=playback_context_id,
-                        ),
-                    )
-                    ack_payload = {
-                        "updated": True,
-                        "playbackContextId": playback_context_id,
-                        "authorityClientId": (
-                            authoritative_context.get("authorityClientId")
-                            if authoritative_context is not None
-                            else None
-                        ),
-                        "authoritative": authoritative,
-                    }
-                    if not authoritative:
-                        ack_payload["deviceFeedback"] = True
-                        ack_payload["currentAuthorityClientId"] = (
-                            authoritative_context.get("authorityClientId")
-                            if authoritative_context is not None
-                            else None
-                        )
-                    _send_ack(request_id, ack_payload)
-                    if strict_v2:
-                        update_message = _build_v2_playback_update_message(
-                            device_feedback
-                        )
-                        _store_event_confirmations([update_message])
-                        if not feedback_created:
-                            _run_post_commit_push(
-                                action,
-                                request_id,
-                                lambda: _emit_message(
-                                    update_message,
-                                    request.sid,
-                                ),
-                            )
-                        else:
-                            _run_post_commit_push(
-                                action,
-                                request_id,
-                                lambda: _broadcast_v2_playback_update(
-                                    current_user_name,
-                                    playback_context_id,
-                                    device_feedback,
-                                ),
-                            )
-                    else:
-                        update_message = _broadcast_v2_playback_update(
-                            current_user_name,
-                            playback_context_id,
-                            device_feedback,
-                        )
-                    if authoritative and not strict_v2:
-                        _broadcast_playback_context_state_v2(
-                            current_user_name,
-                            playback_context_id,
-                        )
-                    return
-
-                playback_context_id = _resolve_playback_context_id(payload, current_client)
-                if not isinstance(playback_context_id, str) or not playback_context_id:
-                    raise ValueError("playback.update requires a non-empty playbackContextId")
-                device_session_id = _resolve_device_session_id(payload, current_client)
-                if not isinstance(device_session_id, str) or not device_session_id:
-                    raise ValueError("playback.update requires a non-empty deviceSessionId")
-                playback_payload["playbackContextId"] = playback_context_id
-                playback_payload["deviceSessionId"] = device_session_id
-                context = _get_or_restore_playback_context(playback_context_id)
-                if context is not None:
-                    _ensure_playback_context_for_user(context, current_user_name)
-                legacy_playback_payload = state.update_playback_state(
-                    device_session_id,
-                    current_client.get("clientId"),
-                    playback_payload,
-                )
-                authoritative_context, authoritative = state.apply_authority_playback_update(
-                    playback_context_id,
-                    device_session_id,
-                    current_client.get("clientId"),
-                    current_user_name,
-                    playback_payload,
-                )
-                if context is None:
-                    context = authoritative_context
-                device_feedback = state.record_device_playback_state(
-                    playback_context_id,
-                    device_session_id,
-                    current_client.get("clientId"),
-                    current_user_name,
-                    playback_payload,
-                    is_authority=authoritative,
-                )
-                if authoritative:
-                    _save_playback_context_snapshot(
-                        current_user_name,
-                        authoritative_context,
-                    )
-                _save_device_playback_state_snapshot(
-                    current_user_name,
-                    device_feedback,
-                )
-                savePlaybackState(
-                    device_session_id,
-                    current_user_name,
-                    current_client.get("clientId"),
-                    legacy_playback_payload,
-                )
-                _log_emo_event(
-                    logging.INFO,
-                    "playback_update",
-                    result="authority" if authoritative else "device_feedback",
-                    user=current_user_name,
-                    client_request_id=request_id,
-                    **_build_playback_summary(
-                        device_session_id,
-                        current_client.get("clientId"),
-                        playback_payload,
-                        playback_context_id=playback_context_id,
-                    ),
-                )
-                ack_payload = {
-                    "updated": True,
-                    "playbackContextId": playback_context_id,
-                    "authorityClientId": (
-                        authoritative_context.get("authorityClientId")
-                        if authoritative_context is not None
-                        else None
-                    ),
-                    "authoritative": authoritative,
-                }
-                if not authoritative:
-                    ack_payload["deviceFeedback"] = True
-                    ack_payload["currentAuthorityClientId"] = (
-                        authoritative_context.get("authorityClientId")
-                        if authoritative_context is not None
-                        else None
-                    )
-                _send_ack(request_id, ack_payload)
-                _broadcast_playback_state(current_user_name, device_session_id)
-                if authoritative:
-                    _broadcast_playback_context_state(
-                        current_user_name,
-                        playback_context_id,
-                    )
             elif action == "queue.context.sync":
                 playback_context = _handle_queue_context_sync(
                     current_user_name,
@@ -14546,360 +10798,6 @@ class EmoNamespace(Namespace):
                     playback_context_id=None
                     if playback_context is None
                     else playback_context.get("playbackContextId"),
-                )
-            elif action == "queue.local.get":
-                if current_client is None:
-                    raise PermissionError("Register the device before requesting local queue")
-                session_id = payload.get("sessionId") or current_client.get("sessionId")
-                client_id = payload.get("clientId") or current_client.get("clientId")
-                local_queue = state.get_local_queue(session_id, client_id)
-                if local_queue is None:
-                    local_queue = getLocalQueueState(session_id, client_id)
-                    if local_queue is not None:
-                        local_queue = state.restore_local_queue(
-                            session_id,
-                            client_id,
-                            local_queue,
-                        )
-                if local_queue is None:
-                    _log_emo_event(
-                        logging.INFO,
-                        "queue_local_get",
-                        result="miss",
-                        user=current_user_name,
-                        client_request_id=request_id,
-                        session_id=session_id,
-                        source_client_id=client_id,
-                    )
-                else:
-                    _log_emo_event(
-                        logging.INFO,
-                        "queue_local_get",
-                        result="hit",
-                        user=current_user_name,
-                        client_request_id=request_id,
-                        **_build_queue_summary(
-                            session_id,
-                            client_id,
-                            local_queue.get("queueSongIds") or [],
-                            local_queue.get("currentIndex", 0),
-                            local_queue.get("positionMs", 0),
-                        ),
-                    )
-                _send_ack(request_id, {"found": local_queue is not None})
-                if local_queue is not None:
-                    _emit_message(_build_message("state", "queue.local.set", local_queue))
-            elif action == "queue.local.set":
-                session_id, owner_client_id = _resolve_local_queue_owner(
-                    current_user_name,
-                    current_client,
-                    payload,
-                )
-                _ensure_not_follow_source_queue_update(
-                    current_client,
-                    session_id,
-                    owner_client_id,
-                )
-                queue_song_ids = payload.get("queueSongIds")
-                targetClientId = message.get("targetClientId")
-                if "targetClientId" in message:
-                    _validate_local_queue_target(current_user_name, targetClientId)
-                if not isinstance(queue_song_ids, list):
-                    raise ValueError("queueSongIds must be a list")
-                if not all(isinstance(song_id, str) and song_id for song_id in queue_song_ids):
-                    raise ValueError("queueSongIds must contain non-empty strings")
-                current_index = payload.get("currentIndex", 0)
-                position_ms = payload.get("positionMs", 0)
-                if not isinstance(current_index, int):
-                    raise ValueError("currentIndex must be an integer")
-                if not isinstance(position_ms, int):
-                    raise ValueError("positionMs must be an integer")
-                if queue_song_ids:
-                    if current_index < 0 or current_index >= len(queue_song_ids):
-                        raise ValueError("currentIndex is out of bounds")
-                elif current_index != 0 or position_ms != 0:
-                    raise ValueError("empty queue must use currentIndex=0 and positionMs=0")
-
-                local_queue = state.update_local_queue(
-                    session_id,
-                    owner_client_id,
-                    queue_song_ids,
-                    current_index,
-                    position_ms,
-                )
-                saveLocalQueueState(
-                    session_id,
-                    owner_client_id,
-                    queue_song_ids,
-                    current_index,
-                    position_ms,
-                )
-                _log_emo_event(
-                    logging.INFO,
-                    "queue_local_set",
-                    result="direct" if targetClientId is not None else "broadcast",
-                    user=current_user_name,
-                    client_request_id=request_id,
-                    target_client_id=targetClientId or "-",
-                    **_build_queue_summary(
-                        session_id,
-                        owner_client_id,
-                        queue_song_ids,
-                        current_index,
-                        position_ms,
-                    ),
-                )
-                _send_ack(request_id, {"updated": True})
-                if targetClientId is not None:
-                    logger.info("Broadcasting local queue update to specific client %s", targetClientId)
-                    _broadcast_local_queue_to_client(
-                        current_user_name,
-                        targetClientId,
-                        session_id,
-                        owner_client_id,
-                    )
-                else:
-                    logger.info("Broadcasting local queue update to all clients in session %s", session_id)
-                    _broadcast_local_queue(
-                        current_user_name,
-                        session_id,
-                        owner_client_id,
-                    )
-            elif action == "queue.session.sync":
-                if current_client is None:
-                    raise PermissionError("Register the device before syncing queue")
-                playback_context_id = _resolve_playback_context_id(payload, current_client)
-                if not isinstance(playback_context_id, str) or not playback_context_id:
-                    raise ValueError("queue.session.sync requires a non-empty playbackContextId")
-                device_session_id = _resolve_device_session_id(payload, current_client)
-                if not isinstance(device_session_id, str) or not device_session_id:
-                    raise ValueError("queue.session.sync requires a non-empty deviceSessionId")
-                current_client_id = payload.get("clientId") or current_client.get("clientId")
-                if not isinstance(current_client_id, str) or not current_client_id:
-                    raise ValueError("queue.session.sync clientId must be a non-empty string")
-                owner_client = current_client
-                if payload.get("clientId"):
-                    owner_client = state.get_client(
-                        current_client_id,
-                        user_name=current_user_name,
-                    )
-                    if owner_client is None:
-                        raise LookupError("Queue owner client is offline")
-                    if owner_client.get("userName") != current_user_name:
-                        raise PermissionError("Cross-user queue sync is not allowed")
-                if _device_session_id(owner_client) != device_session_id:
-                    raise ValueError("queue.session.sync clientId must belong to deviceSessionId")
-                _ensure_not_follow_source_queue_update(
-                    current_client,
-                    device_session_id,
-                    current_client_id,
-                )
-                queue_song_ids = payload.get("queueSongIds")
-                if not isinstance(queue_song_ids, list):
-                    raise ValueError("queueSongIds must be a list")
-                if not all(isinstance(song_id, str) and song_id for song_id in queue_song_ids):
-                    raise ValueError("queueSongIds must contain non-empty strings")
-                current_index = payload.get("currentIndex", 0)
-                position_ms = payload.get("positionMs", 0)
-                if not isinstance(current_index, int):
-                    raise ValueError("currentIndex must be an integer")
-                if not isinstance(position_ms, int):
-                    raise ValueError("positionMs must be an integer")
-                if queue_song_ids:
-                    if current_index < 0 or current_index >= len(queue_song_ids):
-                        raise ValueError("currentIndex is out of bounds")
-                elif current_index != 0 or position_ms != 0:
-                    raise ValueError("empty queue must use currentIndex=0 and positionMs=0")
-
-                is_context_payload = (
-                    "playbackContextId" in payload or "deviceSessionId" in payload
-                )
-                base_queue_revision = _get_base_queue_revision(payload)
-                existing_playback_context = _get_or_restore_playback_context(
-                    playback_context_id
-                )
-                previous_authority_device_session_id = None
-                if existing_playback_context is not None:
-                    _ensure_playback_context_for_user(
-                        existing_playback_context,
-                        current_user_name,
-                    )
-                    existing_authority_client_id = (
-                        existing_playback_context.get("authorityClientId")
-                    )
-                    if (
-                        is_context_payload
-                        and existing_authority_client_id
-                        and existing_authority_client_id != current_client_id
-                    ):
-                        raise PermissionError(
-                            "Playback context authority mismatch"
-                        )
-                    previous_authority_device_session_id = (
-                        existing_playback_context.get(
-                            "authorityDeviceSessionId"
-                        )
-                    )
-                try:
-                    if is_context_payload:
-                        playback_context = state.update_playback_context_queue(
-                            playback_context_id,
-                            device_session_id,
-                            queue_song_ids,
-                            current_index,
-                            position_ms,
-                            current_client_id,
-                            user_name=current_user_name,
-                            expected_queue_revision=base_queue_revision,
-                        )
-                        queue_state = state.update_queue(
-                            playback_context_id,
-                            queue_song_ids,
-                            current_index,
-                            position_ms,
-                            current_client_id,
-                        )
-                    else:
-                        queue_state = state.update_queue(
-                            playback_context_id,
-                            queue_song_ids,
-                            current_index,
-                            position_ms,
-                            current_client_id,
-                            expected_queue_revision=base_queue_revision,
-                        )
-                        playback_context = state.update_playback_context_queue(
-                            playback_context_id,
-                            device_session_id,
-                            queue_song_ids,
-                            current_index,
-                            position_ms,
-                            current_client_id,
-                            user_name=current_user_name,
-                        )
-                except QueueRevisionMismatchError as exc:
-                    raise QueueConflictError(
-                        "Queue revision conflict",
-                        current_queue_revision=exc.current_revision,
-                    )
-                supersede_timeline_id = (
-                    playback_context.get("timelineId")
-                    if is_context_payload
-                    else queue_state.get("timelineId")
-                )
-                _supersede_prepares_for_timeline(
-                    supersede_timeline_id
-                    or _source_timeline_id(playback_context_id, current_client_id)
-                )
-                _save_playback_context_snapshot(current_user_name, playback_context)
-                saveQueueState(
-                    playback_context_id,
-                    current_user_name,
-                    current_client_id,
-                    queue_song_ids,
-                    current_index,
-                    position_ms,
-                )
-                _log_emo_event(
-                    logging.INFO,
-                    "queue_session_sync",
-                    result="success",
-                    user=current_user_name,
-                    client_request_id=request_id,
-                    **_build_queue_summary(
-                        playback_context_id,
-                        current_client_id,
-                        queue_song_ids,
-                        current_index,
-                        position_ms,
-                        device_session_id=device_session_id,
-                        playback_context_id=playback_context_id,
-                    ),
-                )
-                ack_queue = playback_context if is_context_payload else queue_state
-                _send_ack(request_id, {"updated": True, "queue": ack_queue})
-                if is_context_payload:
-                    _run_post_commit_push(
-                        "queue.session.sync",
-                        request_id,
-                        lambda: _broadcast_playback_context_queue(
-                            current_user_name,
-                            playback_context_id,
-                        ),
-                    )
-                    authority_client_id = playback_context.get(
-                        "authorityClientId"
-                    )
-                    authority_device_session_id = playback_context.get(
-                        "authorityDeviceSessionId"
-                    )
-                    if (
-                        isinstance(authority_client_id, str)
-                        and authority_client_id
-                        and isinstance(authority_device_session_id, str)
-                        and authority_device_session_id
-                        and previous_authority_device_session_id
-                        != authority_device_session_id
-                    ):
-                        affected_authority_pairs = {
-                            (
-                                current_user_name,
-                                authority_client_id,
-                                authority_device_session_id,
-                            )
-                        }
-                        if (
-                            isinstance(
-                                previous_authority_device_session_id,
-                                str,
-                            )
-                            and previous_authority_device_session_id
-                        ):
-                            affected_authority_pairs.add(
-                                (
-                                    current_user_name,
-                                    authority_client_id,
-                                    previous_authority_device_session_id,
-                                )
-                            )
-                        _run_post_commit_push(
-                            "queue.session.sync",
-                            request_id,
-                            lambda: _broadcast_playback_context_bindings_changed(
-                                current_user_name,
-                                affected_authority_pairs,
-                            ),
-                        )
-                    _run_post_commit_push(
-                        "queue.session.sync",
-                        request_id,
-                        lambda: _broadcast_context_queue_v2(
-                            current_user_name,
-                            playback_context_id,
-                        ),
-                    )
-                else:
-                    _broadcast_queue(current_user_name, playback_context_id)
-            elif action == "queue.ready.complete":
-                ready_payload = _build_ready_complete_payload(current_client, payload)
-                _log_emo_event(
-                    logging.INFO,
-                    "queue_ready_complete",
-                    result="broadcast",
-                    user=current_user_name,
-                    client_request_id=request_id,
-                    session_id=ready_payload["sessionId"],
-                    source_client_id=ready_payload["sourceClientId"],
-                    queue_type=ready_payload["queueType"],
-                    queue_size=len(ready_payload.get("queueSongIds") or []),
-                    client_id=ready_payload.get("clientId") or "-",
-                )
-                _send_ack(request_id, {"synced": True})
-                _broadcast_queue_ready_complete(
-                    current_user_name,
-                    ready_payload["sessionId"],
-                    ready_payload,
-                    exclude_sid=request.sid,
                 )
             else:
                 _log_emo_event(
@@ -15211,10 +11109,7 @@ class EmoNamespace(Namespace):
                 retryAfterMs=exc.retry_after_ms,
             )
         except ClientSeqStaleError as exc:
-            strict_v2 = _is_strict_playback_context_v2(current_client)
-            error_code = (
-                "client_sequence_conflict" if strict_v2 else "stale_client_seq"
-            )
+            error_code = "client_sequence_conflict"
             _log_emo_event(
                 logging.WARNING,
                 _get_action_event_name(action) or "bad_message",
@@ -15256,7 +11151,7 @@ class EmoNamespace(Namespace):
                     message,
                 ),
             )
-            _send_error("follow_control_forbidden", str(exc), request_id)
+            _send_error("forbidden", str(exc), request_id)
         except PlaybackAuthorityOfflineError as exc:
             event_name = _get_action_event_name(action) or "bad_message"
             _log_emo_event(
@@ -15362,8 +11257,7 @@ class EmoNamespace(Namespace):
             )
             _send_error("internal_error", "Internal server error", request_id)
         finally:
-            if strict_runtime_request:
-                strict_v2_safety.finish_request()
+            strict_v2_safety.finish_request()
 
 
 socketio.on_namespace(EmoNamespace("/emo"))

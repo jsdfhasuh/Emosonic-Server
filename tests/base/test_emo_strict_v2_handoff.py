@@ -7,6 +7,7 @@ from unittest import mock
 
 from flask_socketio.test_client import SocketIOTestClient
 
+from supysonic.db import execute_sql_resource_script
 from supysonic.db_layer.core import db
 from supysonic.emo import ws as emo_ws
 from supysonic.emo import ws_state as emo_ws_state
@@ -24,7 +25,6 @@ from supysonic.emo.ws_store import (
     getPlaybackHandoff,
     getPlaybackHandoffByRequest,
     listPlaybackContexts,
-    saveQueueState,
 )
 from supysonic.emo.ws_state import get_state
 
@@ -2815,13 +2815,13 @@ class StrictV2HandoffTestCase(EmoWebSocketTestCase):
         )
         self.get_messages(target)
         self.get_messages(controller)
-        saveQueueState(
-            "context-handoff-1",
-            "alice",
-            "source-1",
-            ["song-legacy"],
-            0,
-            0,
+        # An upgraded database may still contain rows written by the old server.
+        execute_sql_resource_script("schema/migration/sqlite/20260322.sql")
+        db.execute_sql(
+            "INSERT INTO emo_session_queue "
+            "(id, session_id, user_name, owner_client_id, queue_json, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+            ("old-queue", "context-handoff-1", "alice", "source-1", '["song-legacy"]'),
         )
 
         error = self.get_error(
