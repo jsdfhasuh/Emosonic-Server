@@ -33,13 +33,14 @@
 
   <div class="strict-status">
     <span id="strict-connection-state">disconnected</span>
+    <button id="strict-retry-connection" type="button" class="btn btn-sm btn-outline-secondary" hidden data-i18n-en="Retry connection" data-i18n-zh="重试连接">重试连接</button>
     <span id="strict-context-state">no context</span>
     <span id="strict-follow-state">solo</span>
     <span id="strict-broadcast-state">no broadcast</span>
     <span id="strict-handoff-state">no handoff</span>
   </div>
   {% if not emo_web_bootstrap.coreReady %}
-  <div class="alert alert-warning" role="status" data-i18n-en="Realtime control is unavailable until the server enables strict-v2 Core." data-i18n-zh="服务端启用 strict-v2 Core 后才可使用实时控制。">Realtime control is unavailable until the server enables strict-v2 Core.</div>
+  <div id="strict-core-unavailable" class="alert alert-warning" role="status" data-i18n-en="Realtime control is unavailable until the server enables strict-v2 Core." data-i18n-zh="服务端启用 strict-v2 Core 后才可使用实时控制。">Realtime control is unavailable until the server enables strict-v2 Core.</div>
   {% endif %}
   <div class="alert alert-danger d-none" id="strict-player-error" role="alert"></div>
   <div class="alert alert-warning d-none" id="strict-owner-warning" role="alert">网页播放器已在另一个标签页运行。</div>
@@ -141,6 +142,7 @@
     ownerToken,
     onLost() {
       if (state.client) state.client.disconnect();
+      document.getElementById('strict-retry-connection').hidden = true;
       document.getElementById('strict-owner-warning').classList.remove('d-none');
       text('strict-connection-state', 'secondary tab');
     },
@@ -172,8 +174,10 @@
     handoffPrepareFingerprints: new Map(),
     processedCommands: new Set(),
     contextSnapshots: new Map(),
+    localMediaHandshakeGeneration: null,
     appliedControlVersions: new Map(),
     controlLeases: new Map(),
+    controlTail: null,
     queueMutation: Promise.resolve(),
     feedbackMutation: Promise.resolve(),
     volumeMutation: Promise.resolve(),
@@ -267,6 +271,10 @@
     updateHandoffUi();
   }
   function setContextId(value) {
+    if (state.contextId !== (value || null)) {
+      state.controlLeases.clear();
+      state.controlTail = null;
+    }
     state.contextId = value || null;
     text('strict-context-id', state.contextId || '-');
     text('strict-context-state', state.contextId ? 'context active' : 'no context');
@@ -400,6 +408,7 @@
   }
 
   async function sendFeedback(playbackContextId = null, terminal = null) {
+    if (terminal?.isCurrent && !terminal.isCurrent()) return;
     if (state.pendingPrepare || state.handoffPlayPending) return;
     if (typeof playbackContextId !== 'string') {
       playbackContextId = activeFeedbackContextId();
@@ -478,6 +487,16 @@
     return operation;
   }
 
+  function keepLocalMediaDuringHandshake(context) {
+    return state.localMediaHandshakeGeneration === state.client.bootstrapGeneration
+      && context?.playbackContextId === state.contextId
+      && context.authorityClientId === clientId
+      && context.authorityDeviceSessionId === deviceSessionId
+      && !state.followingContextId && !state.activeBroadcastId
+      && Boolean(audio.getAttribute('src'))
+      && audio.dataset.trackId === state.queue[state.index];
+  }
+
   async function createContext() {
     const queueSongIds = state.queue.slice();
     const payload = {
@@ -500,7 +519,7 @@
       playbackContextId,
       response.payload.controlVersion,
     );
-    await applyContext(response.payload);
+    if (!keepLocalMediaDuringHandshake(response.payload)) await applyContext(response.payload);
   }
 
   async function ensureContext() {
@@ -574,7 +593,8 @@
     if (!state.contextId) return;
     try {
       const response = await state.client.subscribe(state.contextId);
-      if (!state.followingContextId) await applyContext(response.payload.playbackContext);
+      const context = response.payload.playbackContext;
+      if (!state.followingContextId && !keepLocalMediaDuringHandshake(context)) await applyContext(context);
     } catch (error) {
       if (['not_found', 'context_closed'].includes(error.code)) {
         setContextId(null);
@@ -819,26 +839,77 @@
     if (state.pendingPrepare || state.handoffPlayPending) return;
     const commandControlVersion = payload.controlVersion;
     const leaseKey = `${payload.playbackContextId}\u0000${commandControlVersion}`;
-    const lease = Symbol(leaseKey);
+    const client = state.client;
+    const generation = client.bootstrapGeneration;
+    const receivedAt = client.monotonicNow();
+    const previous = state.controlTail;
+    const lease = { generation, contextId: payload.playbackContextId };
+    let release;
+    lease.done = new Promise((resolve) => { release = resolve; });
+    state.controlTail = lease;
     state.controlLeases.set(leaseKey, lease);
+    const isCurrent = () => state.controlLeases.get(leaseKey) === lease
+      && state.client === client && client.bootstrapGeneration === generation
+      && client.state === 'ready' && client.socket?.connected
+      && activeFeedbackContextId() === payload.playbackContextId;
     try {
+      if (previous?.generation === generation && previous.contextId === lease.contextId) {
+        await previous.done;
+      }
+      if (!isCurrent()) return;
+      if (payload.dependsOnControlVersion !== undefined
+        && (state.appliedControlVersions.get(lease.contextId) ?? 0) < payload.dependsOnControlVersion) {
+        return; // The service settles successors of an uncommitted prerequisite.
+      }
+      let positionMs = message.action === 'queue.playItem' ? 0 : payload.positionMs;
+      const scheduled = payload.effectiveAtServerMs !== undefined || payload.serverTimeMs !== undefined;
+      if (scheduled) {
+        if (!Number.isSafeInteger(payload.serverTimeMs) || payload.serverTimeMs < 0
+          || !Number.isSafeInteger(payload.effectiveAtServerMs)
+          || payload.effectiveAtServerMs - payload.serverTimeMs < 250) return;
+        while (isCurrent() && client.isClockSynchronized() && client.serverNowMs() < payload.effectiveAtServerMs) {
+          const delay = Math.ceil(payload.effectiveAtServerMs - client.serverNowMs());
+          await new Promise((resolve) => setTimeout(resolve, delay));
+        }
+        if (!isCurrent()) return;
+        if (!client.isClockSynchronized()) {
+          // Without an offset bound, even a failure must not settle before eligibility.
+          const remaining = receivedAt + payload.effectiveAtServerMs - payload.serverTimeMs - client.monotonicNow();
+          if (remaining > 0) await new Promise((resolve) => setTimeout(resolve, Math.ceil(remaining)));
+          if (!isCurrent()) return;
+          throw new Error('clock_unsynchronized');
+        }
+      }
       if (message.action === 'queue.playItem') {
-        await ensureMeta(payload.queueSongIds || []);
+        await ensureMeta(payload.queueSongIds || [], isCurrent);
+        if (!isCurrent()) return;
+      }
+      if (scheduled) {
+        const lateMs = Math.max(0, client.serverNowMs() - payload.effectiveAtServerMs);
+        if (lateMs > 1000) throw new Error('effective_at_missed');
+        if (!client.isClockSynchronized()) throw new Error('clock_unsynchronized');
+        const playingTarget = message.action === 'player.play' || message.action === 'queue.playItem'
+          || (message.action === 'player.seek' && !audio.paused && !audio.ended);
+        if (playingTarget && Number.isInteger(positionMs)) {
+          positionMs += Math.floor(lateMs * audio.playbackRate);
+        }
+      }
+      if (message.action === 'queue.playItem') {
         state.queue = payload.queueSongIds.slice();
-        if (!await playIndex(payload.queueIndex, 0, true, false, false)) {
+        if (!await playIndex(payload.queueIndex, positionMs, true, false, false)) {
           throw new Error('track_load_failed');
         }
       } else if (message.action === 'player.play') {
-        if (Number.isInteger(payload.positionMs)) loadCurrent(payload.positionMs);
+        if (Number.isInteger(positionMs)) loadCurrent(positionMs);
         if (!await safePlay('远程播放被浏览器阻止')) {
           throw new Error('playback_failed');
         }
       } else if (message.action === 'player.pause') {
-        if (Number.isInteger(payload.positionMs)) loadCurrent(payload.positionMs);
+        if (Number.isInteger(positionMs)) loadCurrent(positionMs);
         audio.pause();
         state.playbackState = 'paused';
       } else if (message.action === 'player.seek') {
-        loadCurrent(payload.positionMs);
+        loadCurrent(positionMs);
       } else if (message.action === 'player.next') {
         if (!await playIndex((state.index + 1) % state.queue.length, 0, true, false, false)) {
           throw new Error('track_load_failed');
@@ -848,29 +919,26 @@
           throw new Error('track_load_failed');
         }
       }
+      if (!isCurrent()) return;
+      await reportFeedback(payload.playbackContextId, {
+        executionStatus: 'committed', commandControlVersion, isCurrent,
+      });
     } catch (error) {
-      if (state.controlLeases.get(leaseKey) !== lease) return;
-      const errorCode = message.action === 'player.seek'
-        ? 'seek_failed'
-        : (error.message === 'track_load_failed' ? 'track_load_failed' : 'playback_failed');
+      if (!isCurrent()) return;
+      const errorCode = ['effective_at_missed', 'clock_unsynchronized', 'track_load_failed'].includes(error.message)
+        ? error.message : (message.action === 'player.seek' ? 'seek_failed' : 'playback_failed');
       await reportFeedback(payload.playbackContextId, {
         executionStatus: 'failed',
         commandControlVersion,
+        isCurrent,
         errorCode,
         errorMessage: error.message,
       });
-      if (state.controlLeases.get(leaseKey) === lease) {
-        state.controlLeases.delete(leaseKey);
-      }
       throw error;
-    }
-    if (state.controlLeases.get(leaseKey) !== lease) return;
-    await reportFeedback(payload.playbackContextId, {
-      executionStatus: 'committed',
-      commandControlVersion,
-    });
-    if (state.controlLeases.get(leaseKey) === lease) {
-      state.controlLeases.delete(leaseKey);
+    } finally {
+      if (state.controlLeases.get(leaseKey) === lease) state.controlLeases.delete(leaseKey);
+      if (state.controlTail === lease) state.controlTail = null;
+      release();
     }
   }
 
@@ -975,22 +1043,30 @@
     await state.client.request('playback.ready', handoffReadyPayload(prepared, ready, errorCode));
   }
 
-  function waitForHandoff(prepared, delay, media = false) {
+  function waitForHandoff(prepared, delay, mediaEvent = null) {
     return new Promise((resolve, reject) => {
       const finish = (error) => {
         clearTimeout(timer);
-        audio.removeEventListener('canplay', onMedia);
-        audio.removeEventListener('error', onError);
+        if (mediaEvent) {
+          audio.removeEventListener(mediaEvent, onMedia);
+          audio.removeEventListener('error', onError);
+        }
         prepared.cleanups.delete(cancel);
         if (error) reject(error); else resolve();
       };
       const cancel = () => finish();
-      const onMedia = () => finish();
+      const onMedia = () => {
+        if (mediaEvent !== 'seeked' || !audio.seeking) finish();
+      };
       const onError = () => finish(new Error('media_load_failed'));
-      const timer = setTimeout(() => finish(media ? new Error('media_load_failed') : null), delay);
+      const timer = setTimeout(() => {
+        if (mediaEvent === 'seeked') finish(new Error('seek_timeout'));
+        else if (mediaEvent) onError();
+        else finish();
+      }, delay);
       prepared.cleanups.add(cancel);
-      if (media) {
-        audio.addEventListener('canplay', onMedia);
+      if (mediaEvent) {
+        audio.addEventListener(mediaEvent, onMedia);
         audio.addEventListener('error', onError);
       }
     });
@@ -1113,7 +1189,7 @@
       audio.pause();
       audio.src = state.trackMeta[trackId].streamUrl;
       audio.dataset.trackId = trackId;
-      if (!handoffMediaMatches(prepared)) await waitForHandoff(prepared, 8000, true);
+      if (!handoffMediaMatches(prepared)) await waitForHandoff(prepared, 8000, 'canplay');
       if (!currentHandoff(prepared)) return;
       if (!handoffMediaMatches(prepared)) throw new Error('media_load_failed');
       audio.currentTime = payload.positionMs / 1000;
@@ -1173,11 +1249,19 @@
       state.handoffPlayPending = playing.catch(() => {});
       try { await playing; } finally { state.handoffPlayPending = null; updateHandoffUi(); }
       if (!currentHandoff(prepared)) return;
+      // Firefox may resolve play() while the commanded seek is still in flight.
+      if (audio.seeking) {
+        const remaining = payload.effectiveAtServerMs + 1000 - state.client.serverNowMs();
+        if (remaining <= 0) throw new Error('seek_timeout');
+        await waitForHandoff(prepared, Math.ceil(remaining), 'seeked');
+        if (!currentHandoff(prepared)) return;
+      }
       const sampledPositionMs = currentPositionMs();
       const sampledAt = Math.round(state.client.serverNowMs());
       const actualRate = audio.playbackRate;
       const expectedPosition = payload.positionMs + Math.floor(Math.max(0, sampledAt - payload.effectiveAtServerMs) * actualRate);
-      if (!handoffMediaMatches(prepared) || !handoffSourceMatches(prepared) || audio.paused || audio.ended || audio.seeking
+      if (state.broadcastRestorePending || document.visibilityState !== 'visible'
+        || !handoffMediaMatches(prepared) || !handoffSourceMatches(prepared) || audio.paused || audio.ended || audio.seeking
         || actualRate !== payload.playbackRate || !state.client.isClockSynchronized()
         || sampledAt < payload.effectiveAtServerMs || sampledAt - payload.effectiveAtServerMs > 1000
         || Math.abs(sampledPositionMs - Math.min(expectedPosition, durationMs() || Infinity)) > 1000
@@ -1197,7 +1281,27 @@
         appliedControlVersion: payload.controlVersion, clientSeq,
       });
       // Confirmation is applied only by onEvent's canonical identity checks.
-    } catch (_error) {
+    } catch (error) {
+      if (currentHandoff(prepared)) {
+        const internalReasons = ['invalid_commit', 'execution_unavailable', 'effective_at_missed', 'invalid_actual_proof',
+          'media_load_failed', 'seek_timeout'];
+        const mediaErrors = ['NotAllowedError', 'AbortError', 'NotSupportedError', 'InvalidStateError'];
+        const reason = internalReasons.includes(error?.message) ? error.message
+          : mediaErrors.includes(error?.name) ? error.name
+          : prepared.proofSent ? 'complete_request_failed' : 'playback_failed';
+        const cursor = state.client.cursor(prepared.playbackContextId);
+        log('handoff_commit_diagnostic ' + JSON.stringify({
+          reason, phase: prepared.phase, clockSynchronized: state.client.isClockSynchronized(),
+          lateMs: Math.round(state.client.serverNowMs() - payload.effectiveAtServerMs),
+          sourceMatches: handoffSourceMatches(prepared), mediaMatches: Boolean(handoffMediaMatches(prepared)),
+          sourceVersion: prepared.sourceVersion, cachedVersion: cursor?.version,
+          sourceControlVersion: prepared.controlVersion, cachedControlVersion: cursor?.controlVersion,
+          visible: document.visibilityState === 'visible', userGestureSeen: state.userGestureSeen,
+          restorePending: state.broadcastRestorePending, paused: audio.paused, ended: audio.ended,
+          seeking: audio.seeking, readyState: audio.readyState, positionMs: currentPositionMs(),
+          targetMs: payload.positionMs, durationMs: durationMs(), rate: audio.playbackRate,
+        }), 'warning');
+      }
       await failHandoffCommit(prepared);
     }
   }
@@ -1431,6 +1535,7 @@
         !state.followingContextId
         && !state.activeBroadcastId
         && context.playbackContextId === state.contextId
+        && (!message.requestId || !keepLocalMediaDuringHandshake(context))
       ) applyContext(context, false, message.payload.deviceStates).catch((error) => showError(error.message));
     } else if (
       action === 'queue.context.sync'
@@ -1570,6 +1675,12 @@
   }
 
   function bindUi() {
+    document.getElementById('strict-retry-connection').addEventListener('click', () => {
+      if (lock.acquired && state.client?.canRetryConnection) {
+        clearError();
+        try { state.client.retryConnection(); } catch (error) { showError(error.message); }
+      }
+    });
     text('strict-client-id', clientId);
     text('strict-device-id', deviceSessionId);
     text('strict-context-id', state.contextId || '-');
@@ -1671,7 +1782,14 @@
         capabilities,
       },
       onState(connectionState, detail) {
+        document.getElementById('strict-retry-connection').hidden = !lock.acquired || !state.client.canRetryConnection;
+        const unavailable = document.getElementById('strict-core-unavailable');
+        if (unavailable && connectionState === 'ready') unavailable.hidden = true;
         text('strict-connection-state', connectionState);
+        if (connectionState === 'connected') {
+          state.localMediaHandshakeGeneration = audio.getAttribute('src')
+            ? state.client.bootstrapGeneration : null;
+        }
         if (['disconnected', 'offline', 'protocol_error'].includes(connectionState)) {
           state.followLeaseKnown = false;
           suspendTransientFollow('connection lost');
@@ -1695,6 +1813,7 @@
       onEvent,
       onDebug(summary) { log(JSON.stringify(summary), 'debug'); },
       onReady() {
+        const generation = state.client.bootstrapGeneration;
         restoreFollowLease()
           .catch((error) => {
             state.followLeaseKnown = false;
@@ -1704,6 +1823,9 @@
           })
           .then(restoreContext)
           .then(ensureContext)
+          .finally(() => {
+            if (state.localMediaHandshakeGeneration === generation) state.localMediaHandshakeGeneration = null;
+          })
           .then(refreshBindings)
           .then(reportDeviceVolume)
           .then(async () => {
