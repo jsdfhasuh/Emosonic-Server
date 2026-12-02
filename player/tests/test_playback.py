@@ -525,11 +525,43 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.player.error)
         self.assertFalse(self.engine.sample['paused'])
 
+    async def test_pause_executes_while_periodic_progress_confirmation_is_pending(self):
+        await self.engine.play()
+        self.player.executed['state'] = 'playing'
+        pending, release = asyncio.Event(), asyncio.Event()
+        send = self.wire.send_confirmed
+
+        async def delay_progress(action, payload, *args, **kwargs):
+            if payload.get('origin') == 'passive':
+                pending.set()
+                await release.wait()
+                raise ProtocolError('conflict')
+            return await send(action, payload, *args, **kwargs)
+
+        with patch.object(self.wire, 'send_confirmed', side_effect=delay_progress):
+            self.tasks.append(asyncio.create_task(self.player._commands()))
+            progress = asyncio.create_task(self.player._progress())
+            self.tasks.append(progress)
+            try:
+                await asyncio.wait_for(pending.wait(), 3)
+                await self.player.on_event(self.command('player.pause'))
+                await self.wait_for(lambda: self.player.applied == 1)
+                self.assertTrue(self.engine.sample['paused'])
+                self.assertEqual(self.player.executed['state'], 'paused')
+                release.set()
+                await asyncio.sleep(0)
+                self.assertEqual(self.player.executed['state'], 'paused')
+                self.assertEqual(self.engine.run, self.player.run_id)
+            finally:
+                release.set()
+                progress.cancel()
+                await asyncio.gather(progress, return_exceptions=True)
+
     async def test_progress_sample_at_eof_leaves_queue_advance_to_engine_event(self):
         run = self.player.run_id
         self.engine.eof_run_id = run
         with patch.object(self.engine, 'snapshot', side_effect=MpvError('mpv_snapshot_superseded')):
-            await self.player._report('passive', periodic=True)
+            await self.player._report_progress()
         self.assertFalse(self.wire.emitted)
         self.start_events()
         await self.engine.events.put(PlaybackEvent('eof', run, 1))
@@ -541,7 +573,7 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
         self.engine.sample['position_ms'] = 57996
         with patch.object(self.wire, 'send_confirmed', side_effect=RateLimitedError(1000)):
             with self.assertRaises(RateLimitedError):
-                await self.player._report('passive', periodic=True)
+                await self.player._report_progress()
         await self.engine.stop()
         self.player.run_id = None
         await self.player._execute(self.command('player.play'), 1)
