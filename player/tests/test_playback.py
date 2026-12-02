@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, patch
 
 from emosonic_player.mpv import MpvError, PlaybackEvent
 from emosonic_player.playback import Player, PlaybackError
+from emosonic_player.protocol import ProtocolError, RateLimitedError
 
 
 def context():
@@ -309,12 +310,63 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
     def start_events(self):
         self.tasks.append(asyncio.create_task(self.player._engine_events()))
 
-    async def start_announcement(self):
+    async def start_announcement(self, *, volume=None):
         self.start_events()
-        request = asyncio.create_task(self.player.announce('/tmp/speech.wav', 5))
+        request = asyncio.create_task(self.player.announce('/tmp/speech.wav', 5, volume=volume))
         self.tasks.append(request)
         await self.wait_for(lambda: self.engine.loads[-1][0] == '/tmp/speech.wav' and not self.engine.sample['paused'])
         return request, self.engine.run
+
+    async def test_announcement_volume_is_temporary_and_restores_silence(self):
+        self.engine.sample['volume'] = 0
+        request, speech = await self.start_announcement(volume=60)
+        self.assertEqual(self.engine.sample['volume'], 60)
+        self.assertEqual((await self.player.cli('status', {}))['audio']['volume'], 0)
+        self.assertIsNone(self.player.volume.value)
+        await self.engine.events.put(PlaybackEvent('eof', speech, 1))
+        self.assertEqual(await request, {'completed': True})
+        self.assertEqual(self.engine.sample['volume'], 0)
+        self.assertIsNone(self.player.volume.value)
+
+    async def test_manual_volume_during_announcement_is_kept_after_eof(self):
+        self.engine.sample['volume'] = 33
+        request, speech = await self.start_announcement(volume=60)
+        await self.player._execute(self.command('device.setVolume', volume=41), 1)
+        await self.engine.events.put(PlaybackEvent('eof', speech, 1))
+        self.assertEqual(await request, {'completed': True})
+        self.assertEqual(self.engine.sample['volume'], 41)
+        self.assertEqual(self.player.volume.value, 41)
+
+    async def test_interrupted_announcement_restores_music_volume(self):
+        self.engine.sample['volume'] = 33
+        request, speech = await self.start_announcement(volume=60)
+        await self.player._execute(self.command('player.pause'), 1)
+        self.assertEqual(await request, {'completed': False, 'reason': 'interrupted'})
+        self.assertEqual(self.engine.sample['volume'], 33)
+        self.assertTrue(self.engine.sample['paused'])
+
+    async def test_manual_volume_equal_to_temporary_override_is_kept(self):
+        self.engine.sample['volume'] = 33
+        request, speech = await self.start_announcement(volume=60)
+        await self.player._execute(self.command('device.setVolume', volume=60), 1)
+        await self.engine.events.put(PlaybackEvent('eof', speech, 1))
+        self.assertEqual(await request, {'completed': True})
+        self.assertEqual(self.engine.sample['volume'], 60)
+        self.assertEqual(self.player.volume.value, 60)
+
+    async def test_failed_announcement_restores_music_volume(self):
+        self.engine.sample['volume'] = 33
+        request, speech = await self.start_announcement(volume=60)
+        await self.engine.events.put(PlaybackEvent('error', speech, 1))
+        with self.assertRaisesRegex(PlaybackError, 'announcement playback failed'):
+            await request
+        self.assertEqual(self.engine.sample['volume'], 33)
+
+    async def test_invalid_announcement_volume_does_not_prepare_or_play(self):
+        for value in (True, '60', -1, 101, float('nan'), float('inf')):
+            with self.subTest(value=value), self.assertRaisesRegex(PlaybackError, 'volume outside'):
+                await self.player.announce_file('/missing', 'notice.wav', value)
+        self.assertIsNone(self.player.announcement)
 
     async def test_announcement_restores_exact_music_cursor_and_never_advances_queue(self):
         self.engine.sample.update(paused=False, position_ms=3456)
@@ -428,6 +480,102 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.wire.emitted), count)
         self.assertEqual(len(self.engine.loads), 1)
 
+    async def test_rejected_progress_retries_with_new_sample_without_stopping(self):
+        await self.engine.play()
+        self.engine.sample['position_ms'] = 57996
+        self.player.executed['state'] = 'playing'
+        run = self.player.run_id
+        send = self.wire.send_confirmed
+        positions = []
+        delays = []
+
+        async def report(action, payload, *args, **kwargs):
+            self.assertEqual(action, 'playback.update')
+            positions.append(payload['positionMs'])
+            if len(positions) == 1:
+                raise RateLimitedError(2400)
+            if len(positions) == 2:
+                raise ProtocolError('canonical_timeout')
+            if len(positions) == 3:
+                raise ProtocolError('conflict')
+            return await send(action, payload, *args, **kwargs)
+
+        async def sleep(delay):
+            delays.append(delay)
+            self.assertFalse(self.player.lock.locked())
+            if len(delays) == 2:
+                self.assertEqual(self.player.executed['positionMs'], 57996)
+                self.engine.sample['position_ms'] = 60396
+            elif len(delays) == 4:
+                self.engine.sample['position_ms'] = 61396
+            elif len(delays) == 5:
+                self.engine.sample['position_ms'] = 62396
+            elif len(delays) == 6:
+                raise asyncio.CancelledError
+
+        with patch.object(self.wire, 'send_confirmed', side_effect=report), \
+                patch('emosonic_player.playback.asyncio.sleep', side_effect=sleep):
+            with self.assertRaises(asyncio.CancelledError):
+                await self.player._progress()
+        self.assertEqual(delays, [1, 2.4, 1, 1, 1, 1])
+        self.assertEqual(positions, [57996, 60396, 61396, 62396])
+        self.assertEqual(self.wire.requests, [])
+        self.assertEqual(self.engine.run, run)
+        self.assertEqual(self.player.run_id, run)
+        self.assertIsNone(self.player.error)
+        self.assertFalse(self.engine.sample['paused'])
+
+    async def test_progress_sample_at_eof_leaves_queue_advance_to_engine_event(self):
+        run = self.player.run_id
+        self.engine.eof_run_id = run
+        with patch.object(self.engine, 'snapshot', side_effect=MpvError('mpv_snapshot_superseded')):
+            await self.player._report('passive', periodic=True)
+        self.assertFalse(self.wire.emitted)
+        self.start_events()
+        await self.engine.events.put(PlaybackEvent('eof', run, 1))
+        await self.wait_for(lambda: len(self.engine.loads) == 2)
+        self.assertEqual(self.player.executed['currentIndex'], 1)
+
+    async def test_resume_without_a_loaded_track_uses_last_sample_even_if_report_was_limited(self):
+        await self.engine.play()
+        self.engine.sample['position_ms'] = 57996
+        with patch.object(self.wire, 'send_confirmed', side_effect=RateLimitedError(1000)):
+            with self.assertRaises(RateLimitedError):
+                await self.player._report('passive', periodic=True)
+        await self.engine.stop()
+        self.player.run_id = None
+        await self.player._execute(self.command('player.play'), 1)
+        self.assertEqual(len(self.engine.loads), 2)
+        self.assertEqual(self.engine.sample['position_ms'], 57996)
+        self.assertFalse(self.engine.sample['paused'])
+
+    async def test_plain_pause_and_resume_keep_actual_cursor_when_context_position_is_zero(self):
+        await self.engine.play()
+        self.engine.sample['position_ms'] = 57996
+        run = self.player.run_id
+        request = self.wire.request
+
+        async def stale_position(action, payload, **kwargs):
+            response = await request(action, payload, **kwargs)
+            if action == 'playback.context.status':
+                response['payload']['playbackContext']['positionMs'] = 0
+            return response
+
+        with patch.object(self.wire, 'request', side_effect=stale_position), \
+                patch.object(self.engine, 'seek', wraps=self.engine.seek) as seek:
+            for version, action in enumerate(('player.pause', 'player.play'), start=1):
+                await self.player._execute(self.command(action, version), 1)
+                self.assertEqual(self.engine.sample['paused'], action == 'player.pause')
+                self.assertEqual(self.engine.sample['position_ms'], 57996)
+                self.assertEqual(self.player.executed['positionMs'], 57996)
+                self.assertEqual(self.player.context['positionMs'], 0)
+                self.assertEqual(self.player.run_id, run)
+            seek.assert_not_awaited()
+            await self.player._execute(self.command('player.pause', 3, positionMs=0), 1)
+            seek.assert_awaited_once_with(0)
+            self.assertEqual(self.engine.sample['position_ms'], 0)
+        self.assertEqual(len(self.engine.loads), 1)
+
     async def test_canonical_required_before_applied_cursor(self):
         self.wire.auto_confirm = False
         task = asyncio.create_task(self.player._execute(self.command('player.pause'), 1))
@@ -517,14 +665,155 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.player.run_id, run)
         self.assertEqual(self.engine.run, run)
 
-    async def test_context_closed_stops_audio(self):
-        await self.player.on_event({'action': 'playback.context.closed',
-                                    'payload': {'playbackContextId': 'ctx'}})
+    def set_standby_result(self, context_id='standby'):
+        self.wire.canonical = dict(context(), playbackContextId=context_id,
+                                   state='idle', queueSongIds=[], currentIndex=None)
+
+    async def test_remote_close_rebinds_once_without_resuming_and_ignores_retired_context(self):
+        self.wire.negotiated = {'effectiveAtPlayback': True}
+        self.player.sequence, self.player.volume_sequence = 11, 7
+        self.set_standby_result()
+        await self.engine.play()
+        await self.wire.deliver('playback.context.closed', {'playbackContextId': 'ctx'})
         self.assertIsNone(self.player.run_id)
         self.assertIsNone(self.engine.run)
+        self.assertEqual(self.player.executed['queueSongIds'], [])
+        self.assertEqual(self.player.context['playbackContextId'], 'standby')
+        self.assertIsNone(self.player.error)
+        self.assertEqual(self.player.volume_sequence, 7)
+        [(action, fact)] = self.wire.emitted
+        self.assertEqual((action, fact['state'], fact['clientSeq'], fact['playbackContextId']),
+                         ('playback.update', 'idle', 12, 'standby'))
+        await self.wire.deliver('playback.context.closed', {'playbackContextId': 'ctx'})
+        await self.wire.deliver('queue.context.sync', context())
+        await self.player._execute(self.command(), self.wire.generation)
+        self.assertEqual(self.player.context['playbackContextId'], 'standby')
+        self.assertEqual(len(self.engine.loads), 1)
+        ensures = [fields for action, fields in self.wire.requests if action == 'playback.context.ensure']
+        self.assertEqual(ensures, [{'deviceSessionId': 'session', 'queueSongIds': [],
+                                    'state': 'idle', 'positionMs': 0}])
+
+    async def test_close_for_another_authority_is_ignored(self):
+        run = self.engine.run
+        await self.wire.deliver('playback.context.closed', {'playbackContextId': 'other'})
+        self.player.context['authorityClientId'] = 'other'
+        await self.wire.deliver('playback.context.closed', {'playbackContextId': 'ctx'})
+        self.assertEqual(self.engine.run, run)
+        self.assertFalse(self.wire.requests)
+        self.assertFalse(self.player._closed_contexts)
+
+    async def test_close_during_eof_load_does_not_start_the_retired_queue(self):
+        loading, release = asyncio.Event(), asyncio.Event()
+        load = self.engine.load
+
+        async def delayed_load(*args, **kwargs):
+            loading.set()
+            await release.wait()
+            await load(*args, **kwargs)
+
+        self.engine.load = delayed_load
+        self.engine.play = AsyncMock(wraps=self.engine.play)
+        self.start_events()
+        await self.engine.events.put(PlaybackEvent('eof', self.player.run_id, 1))
+        await asyncio.wait_for(loading.wait(), 1)
+        self.set_standby_result()
+        closing = asyncio.create_task(self.wire.deliver(
+            'playback.context.closed', {'playbackContextId': 'ctx'}))
+        await asyncio.sleep(0)
+        release.set()
+        await closing
+        self.engine.play.assert_not_awaited()
+        self.assertIsNone(self.engine.run)
+        self.assertEqual(self.player.executed['playbackContextId'], 'standby')
+
+    async def test_cli_stop_and_closed_event_share_standby(self):
+        request = self.wire.request
+        self.set_standby_result()
+
+        async def deliver_close(action, payload, **kwargs):
+            result = await request(action, payload, **kwargs)
+            if action == 'playback.context.close':
+                await self.wire.deliver('playback.context.closed', {'playbackContextId': 'ctx'})
+            return result
+
+        self.wire.request = deliver_close
+        self.assertEqual(await self.player.cli('stop', {}), {'stopped': True})
+        self.assertEqual([action for action, _ in self.wire.requests],
+                         ['playback.context.close', 'playback.context.ensure'])
+        self.assertEqual(self.player.context['playbackContextId'], 'standby')
+
+    async def test_failed_ensure_retries_without_replaying_the_closed_context(self):
+        # A stale reply must not resurrect the retired queue.
+        await self.wire.deliver('playback.context.closed', {'playbackContextId': 'ctx'})
+        self.assertIsNone(self.player.context)
+        self.assertEqual(self.player.error, 'standby_recovery_failed')
+        self.set_standby_result()
+        self.tasks.append(asyncio.create_task(self.player._progress()))
+        async with asyncio.timeout(4):
+            while self.player.context is None:
+                await asyncio.sleep(.025)
+        self.assertEqual(self.player.executed['playbackContextId'], 'standby')
+        self.assertIsNone(self.player.error)
+        self.assertIsNone(self.engine.run)
+        self.assertEqual(len(self.engine.loads), 1)
+
+    async def test_stop_ack_waits_for_concurrent_closed_event_to_stop_mpv(self):
+        stopping, release = asyncio.Event(), asyncio.Event()
+        request, stop = self.wire.request, self.engine.stop
+        self.set_standby_result()
+
+        async def delayed_stop():
+            stopping.set()
+            await release.wait()
+            await stop()
+
+        async def close_event_before_ack(action, payload, **kwargs):
+            if action == 'playback.context.close':
+                self.tasks.append(asyncio.create_task(self.wire.deliver(
+                    'playback.context.closed', {'playbackContextId': 'ctx'})))
+                await stopping.wait()
+            return await request(action, payload, **kwargs)
+
+        self.engine.stop = delayed_stop
+        self.wire.request = close_event_before_ack
+        cli_stop = asyncio.create_task(self.player.cli('stop', {}))
+        self.tasks.append(cli_stop)
+        await stopping.wait()
+        await asyncio.sleep(0)
+        self.assertFalse(cli_stop.done())
+        release.set()
+        self.assertEqual(await cli_stop, {'stopped': True})
+        self.assertIsNone(self.engine.run)
+        self.assertEqual(self.player.context['playbackContextId'], 'standby')
+
+    async def test_old_connection_ensure_reply_cannot_replace_reconnected_context(self):
+        requested, release = asyncio.Event(), asyncio.Event()
+        request = self.wire.request
+        self.set_standby_result('previous-connection')
+
+        async def delayed(action, payload, **kwargs):
+            result = await request(action, payload, **kwargs)
+            if action == 'playback.context.ensure' and not requested.is_set():
+                requested.set()
+                await release.wait()
+            return result
+
+        self.wire.request = delayed
+        closing = asyncio.create_task(self.wire.deliver(
+            'playback.context.closed', {'playbackContextId': 'ctx'}))
+        await requested.wait()
+        self.wire.generation += 1
+        self.wire.ready = False
+        loss = asyncio.create_task(self.player.disconnected())
+        release.set()
+        await asyncio.gather(closing, loss)
         self.assertIsNone(self.player.executed)
-        with self.assertRaises(PlaybackError):
-            await self.player._execute(self.command(), 1)
+        self.assertFalse(self.wire.emitted)
+        self.set_standby_result('reconnected')
+        self.wire.ready = True
+        await self.player.reconcile()
+        self.assertEqual(self.player.executed['playbackContextId'], 'reconnected')
+        self.assertIsNone(self.engine.run)
 
     async def test_engine_error_never_advances_queue(self):
         self.start_events()

@@ -42,6 +42,20 @@ class AnnouncementFileTests(unittest.TestCase):
 
 
 class SocketTests(unittest.IsolatedAsyncioTestCase):
+    async def test_announcement_volume_passes_through_private_socket(self):
+        player = AsyncMock()
+        player.announce_file.return_value = {'completed': True}
+        reader = asyncio.StreamReader()
+        reader.feed_data(b'{"action":"announce","params":{"file":"notice.wav","volume":60}}\n')
+        reader.feed_eof()
+        writer = MagicMock()
+        writer.drain, writer.wait_closed = AsyncMock(), AsyncMock()
+        writer.get_extra_info.return_value.getsockopt.return_value = struct.pack('3i', 99, 0, 0)
+        with patch('os.getuid', return_value=10001):
+            await serve_cli(reader, writer, player, Path('/ha/audio'))
+        self.assertTrue(json.loads(writer.write.call_args.args[0])['ok'])
+        player.announce_file.assert_awaited_once_with(Path('/ha/audio'), 'notice.wav', volume=60)
+
     async def test_root_allowed_only_on_ha_socket(self):
         for uid, ha, allowed in ((0, True, True), (0, False, False),
                                  (10001, False, True), (10002, True, False)):
