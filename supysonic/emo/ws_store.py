@@ -6500,23 +6500,29 @@ def _active_handoff_target_context_records(
     )
 
 
-def _require_idle_handoff_standby(
+def _require_handoff_target_context(
     record: EmoPlaybackContext,
     target_device_session_id: str,
-) -> None:
+    *,
+    restore_target_queue: bool,
+) -> bool:
     if record.authority_device_session_id != target_device_session_id:
         raise PlaybackHandoffTargetConflictError(
             "Handoff target Context belongs to another device session"
         )
-    if (
-        json.loads(record.queue_json)
-        or record.state != "idle"
-        or record.position_ms != 0
-        or record.track_id is not None
+    queue = json.loads(record.queue_json)
+    idle = not queue and record.state == "idle" and record.position_ms == 0 and record.track_id is None
+    if not idle and not (
+        restore_target_queue
+        and record.state in ("playing", "paused", "stopped")
+        and 0 <= record.current_index < len(queue)
+        and queue[record.current_index] == record.track_id
     ):
         raise PlaybackHandoffTargetConflictError(
             "Handoff target already has a non-idle Context"
         )
+    if not idle and _pending_context_controls(record.playback_context_id, record.epoch).exists():
+        raise PlaybackHandoffTargetConflictError("Handoff target has a pending control")
     active_prepare = EmoPlaybackPrepareTransaction.get_or_none(
         (EmoPlaybackPrepareTransaction.playback_context_id == record.playback_context_id)
         & (EmoPlaybackPrepareTransaction.epoch == record.epoch)
@@ -6526,6 +6532,7 @@ def _require_idle_handoff_standby(
         raise PlaybackHandoffTargetConflictError(
             "Handoff target idle Context has an active prepare"
         )
+    return not idle
 
 
 @_serialize_strict_playback_context_mutation
@@ -6533,6 +6540,8 @@ def createStrictPlaybackHandoff(
     playback_context_id: str,
     handoff: Dict[str, object],
     target_device_session_id: str,
+    *,
+    restore_target_queue: bool = False,
 ) -> Tuple[Dict[str, object], bool]:
     user_name = handoff["userName"]
     source_client_id = handoff["sourceClientId"]
@@ -6671,6 +6680,8 @@ def createStrictPlaybackHandoff(
                 "targetStandbyEpoch",
                 "targetStandbyAuthorityClientId",
                 "targetStandbyAuthorityDeviceSessionId",
+                "targetRestoreControlVersion",
+                "targetRestoreQueueRevision",
             ):
                 snapshot.pop(field_name, None)
             if target_contexts:
@@ -6691,10 +6702,13 @@ def createStrictPlaybackHandoff(
                         standby.playback_context_id,
                         restore_in_progress=True,
                     )
-                _require_idle_handoff_standby(
+                if _require_handoff_target_context(
                     standby,
                     target_device_session_id,
-                )
+                    restore_target_queue=restore_target_queue,
+                ):
+                    snapshot["targetRestoreControlVersion"] = standby.control_version
+                    snapshot["targetRestoreQueueRevision"] = standby.queue_revision
                 snapshot.update(
                     {
                         "targetStandbyPlaybackContextId": (
@@ -7249,10 +7263,18 @@ def _completeStrictPlaybackHandoffLocked(
                     raise PlaybackHandoffTargetConflictError(
                         "Handoff target standby binding changed"
                     )
-                _require_idle_handoff_standby(
+                restore_target_queue = "targetRestoreControlVersion" in snapshot
+                occupied = _require_handoff_target_context(
                     standby_record,
                     target_device_session_id,
+                    restore_target_queue=restore_target_queue,
                 )
+                if restore_target_queue and (
+                    not occupied
+                    or standby_record.control_version != snapshot["targetRestoreControlVersion"]
+                    or standby_record.queue_revision != snapshot["targetRestoreQueueRevision"]
+                ):
+                    raise PlaybackHandoffTargetConflictError("Handoff target queue changed during prepare")
                 closed_at = now()
                 standby_record.lifecycle = "closed"
                 standby_record.closed_at = closed_at

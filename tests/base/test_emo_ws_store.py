@@ -222,6 +222,7 @@ class EmoWebSocketStoreTestCase(unittest.TestCase):
         context_state="playing",
         source_client_id="source-player",
         target_client_id="target-player",
+        restore_target_queue=False,
     ):
         source_device_session_id = "device:%s" % source_client_id
         target_device_session_id = "device:%s" % target_client_id
@@ -279,6 +280,7 @@ class EmoWebSocketStoreTestCase(unittest.TestCase):
                 "snapshot": {},
             },
             target_device_session_id,
+            restore_target_queue=restore_target_queue,
         )
         self.assertTrue(created)
         return handoff
@@ -289,6 +291,7 @@ class EmoWebSocketStoreTestCase(unittest.TestCase):
         handoff_id,
         effective_at_server_ms=1000,
         track_duration_ms=None,
+        restore_target_queue=False,
     ):
         source_client_id = "source-%s" % handoff_id
         target_client_id = "target-%s" % handoff_id
@@ -297,6 +300,7 @@ class EmoWebSocketStoreTestCase(unittest.TestCase):
             handoff_id=handoff_id,
             source_client_id=source_client_id,
             target_client_id=target_client_id,
+            restore_target_queue=restore_target_queue,
         )
         committing, transitioned = commitStrictPlaybackHandoff(
             playback_context_id,
@@ -1483,6 +1487,30 @@ class EmoWebSocketStoreTestCase(unittest.TestCase):
                 replay_result.canonical_context,
                 getPlaybackContextState(source_context_id),
             )
+
+    def test_restorable_handoff_retires_original_only_when_target_proves_playing(self):
+        createStrictPlaybackContextState("original", "alice", "target-borrow", "device:target-borrow",
+                                         ["first", "second"], 1, 4321, "paused")
+        self._commit_exact_handoff_source("borrowed", "borrow", restore_target_queue=True)
+        self.assertEqual(getPlaybackContextState("original")["lifecycle"], "active")
+        self.assertEqual(getPlaybackContextState("borrowed")["authorityClientId"], "source-borrow")
+        result = self._complete_exact_handoff("borrowed", "borrow", "alice", "target-borrow", "device:target-borrow")
+        self.assertEqual(result.retired_context["playbackContextId"], "original")
+        self.assertEqual(getPlaybackContextState("borrowed")["authorityClientId"], "target-borrow")
+        self.assertEqual(getPlaybackContextState("original")["lifecycle"], "closed")
+
+    def test_restorable_handoff_preserves_newer_target_control_on_racing_complete(self):
+        createStrictPlaybackContextState("original", "alice", "target-borrow", "device:target-borrow",
+                                         ["first", "second"], 1, 4321, "paused")
+        self._commit_exact_handoff_source("borrowed", "borrow", restore_target_queue=True)
+        # Simulate a changed target between ready and its physical completion proof.
+        db.EmoPlaybackContext.update(control_version=2).where(
+            db.EmoPlaybackContext.playback_context_id == "original"
+        ).execute()
+        with self.assertRaises(PlaybackHandoffTargetConflictError):
+            self._complete_exact_handoff("borrowed", "borrow", "alice", "target-borrow", "device:target-borrow")
+        self.assertEqual(getPlaybackContextState("original")["lifecycle"], "active")
+        self.assertEqual(getPlaybackContextState("borrowed")["authorityClientId"], "source-borrow")
 
     def test_handoff_start_rejects_non_idle_or_preparing_target_context(self):
         createStrictPlaybackContextState(

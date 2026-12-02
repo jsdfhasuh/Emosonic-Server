@@ -16,6 +16,7 @@ _DESCRIPTOR_PATH = Path(__file__).with_name("strict_v2_registration_descriptor.j
 _BUILD_COMMIT_PATTERN = re.compile(r"^[0-9a-f]{40}$")
 _UNKNOWN_BUILD_COMMIT = "unknown"
 STRICT_V2_CONNECTION_EPOCH = 1
+HANDOFF_RESTORE_PROTOCOL_VERSION = "2.10.0"
 _WARNED_BUILD_COMMIT_VALUES = set()  # type: Set[str]
 
 
@@ -170,12 +171,14 @@ def get_strict_v2_metadata() -> Dict[str, str]:
     }
 
 
-def get_strict_v2_registration_metadata(connection_nonce: str) -> Dict[str, object]:
+def get_strict_v2_registration_metadata(connection_nonce: str, *, handoff_restore: bool = False) -> Dict[str, object]:
     connection_nonce = _require_non_empty_string(
         connection_nonce,
         "connectionNonce",
     )
     metadata = get_strict_v2_metadata()
+    if handoff_restore:
+        metadata["protocolVersion"] = HANDOFF_RESTORE_PROTOCOL_VERSION
     metadata.update(
         {
             "connectionNonce": connection_nonce,

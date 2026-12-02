@@ -3,6 +3,8 @@ import math
 import re
 from typing import Dict, NamedTuple, Optional, Set, Tuple
 
+from .protocol_metadata import HANDOFF_RESTORE_PROTOCOL_VERSION
+
 
 MAX_ID_BYTES = 128
 MAX_ACTION_BYTES = 64
@@ -49,7 +51,7 @@ ACTION_SCHEMAS = {
     "device.register": ActionSchema(
         "device",
         ("clientId", "deviceSessionId", "deviceName", "roles", "capabilities"),
-        ("alias",),
+        ("alias", "handoffRestoreVersion"),
     ),
     "device.list": ActionSchema("state", ()),
     "device.setVolume": ActionSchema(
@@ -430,6 +432,9 @@ def _validate_field(
         payload[field_name] = list(_validate_roles(value))
     elif field_name == "capabilities":
         payload[field_name] = _validate_capabilities(value)
+    elif field_name == "handoffRestoreVersion":
+        if not _is_int(value) or value != 1:
+            raise StrictRequestValidationError("handoffRestoreVersion must be integer 1")
     elif field_name == "origin":
         if not isinstance(value, str) or value not in {
             "passive",
@@ -1196,9 +1201,13 @@ def _validate_registration_ack(payload: Dict[str, object]) -> None:
             "negotiatedCapabilities",
             "strictV2",
         },
-        set(),
+        {"handoffRestoreVersion"},
         "system.ack payload",
     )
+    if "handoffRestoreVersion" in ack and (
+        not _is_int(ack["handoffRestoreVersion"]) or ack["handoffRestoreVersion"] != 1
+    ):
+        _output_error("system.ack payload.handoffRestoreVersion must be integer 1")
     for field_name in ("clientId", "deviceSessionId"):
         _output_string(ack[field_name], "system.ack payload.%s" % field_name)
     _validate_output_capabilities(
@@ -1232,6 +1241,8 @@ def _validate_registration_ack(payload: Dict[str, object]) -> None:
         "system.ack payload.strictV2",
     )
     _output_string(metadata["protocolVersion"], "strictV2.protocolVersion")
+    if ("handoffRestoreVersion" in ack) != (metadata["protocolVersion"] == HANDOFF_RESTORE_PROTOCOL_VERSION):
+        _output_error("strictV2.protocolVersion and handoffRestoreVersion must match")
     _output_string(metadata["serverBuildCommit"], "strictV2.serverBuildCommit")
     _output_string(metadata["connectionNonce"], "strictV2.connectionNonce")
     if metadata["connectionEpoch"] != 1 or isinstance(metadata["connectionEpoch"], bool):
