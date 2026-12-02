@@ -6,6 +6,7 @@ can settle an in-flight operation. Audio executions remain strictly serialized.
 import asyncio
 import copy
 from dataclasses import dataclass
+import logging
 import math
 from pathlib import Path
 import tempfile
@@ -18,7 +19,11 @@ from .broadcast import Broadcast
 from .errors import PlaybackError
 from .follow import Follow
 from .handoff import Handoff
+from .protocol import ProtocolError, RateLimitedError
 from .volume import SpeakerVolume
+
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -26,6 +31,7 @@ class Announcement:
     run_id: str
     finished: asyncio.Future
     music_sample: dict
+    volume_override: bool = False
 
 
 class Player:
@@ -41,6 +47,10 @@ class Player:
         self.lock = asyncio.Lock()
         self.commands = asyncio.Queue(maxsize=128)
         self.invalidated = set()
+        # Only our retired authority contexts, for the lifetime of this socket.
+        self._closed_contexts = set()
+        self._standby_generation = None
+        self._accept_contexts = True
         self.error = None
         self._tasks = []
         self.last_sample = None
@@ -53,7 +63,7 @@ class Player:
         self._track_retry_at = 0
         self.follow = Follow(self, state_dir)
         self.broadcast = Broadcast(self, state_dir)
-        self.handoff = Handoff(self)
+        self.handoff = Handoff(self, state_dir)
 
     @property
     def _other_audio(self):
@@ -71,6 +81,8 @@ class Player:
             await self.engine.set_volume(initial_volume if volume is None else volume)
 
     async def close(self):
+        self._accept_contexts = False
+        self._standby_generation = None
         self._interrupt_announcement()
         for task in self._tasks:
             task.cancel()
@@ -81,9 +93,11 @@ class Player:
         await self.engine.close()
 
     async def _safe_stop(self, *, require_confirmation=False):
-        self._interrupt_announcement()
+        announcement = self._interrupt_announcement()
         try:
             await self.engine.stop()
+            if announcement and announcement.volume_override:
+                await self.engine.set_volume(announcement.music_sample['volume'])
         except Exception:
             # close() terminates the owned process even after IPC loss.
             await self.engine.close()
@@ -97,6 +111,7 @@ class Player:
         announcement, self.announcement = self.announcement, None
         if announcement and not announcement.finished.done():
             announcement.finished.set_result('interrupted')
+        return announcement
 
     @staticmethod
     def _music_cursor(context):
@@ -108,7 +123,10 @@ class Player:
             return dict(self.announcement.music_sample)
         return await self.engine.snapshot()
 
-    async def announce_file(self, directory, name):
+    async def announce_file(self, directory, name, volume=None):
+        if volume is not None and (type(volume) not in (int, float)
+                                   or not math.isfinite(volume) or not 0 <= volume <= 100):
+            raise PlaybackError('announcement volume outside 0..100')
         if self._announcement_request or self.announcement:
             raise PlaybackError('announcement already in progress')
         interrupted = asyncio.Event()
@@ -120,11 +138,11 @@ class Player:
                     duration = await asyncio.to_thread(prepare_wave, directory, name, clip)
                 except (OSError, ValueError, EOFError, wave.Error):
                     raise PlaybackError('invalid announcement WAV') from None
-                return await self.announce(str(clip), duration, interrupted)
+                return await self.announce(str(clip), duration, interrupted, volume=volume)
         finally:
             self._announcement_request = None
 
-    async def announce(self, filename, duration, interrupted=None):
+    async def announce(self, filename, duration, interrupted=None, *, volume=None):
         async with self.lock:
             if interrupted and interrupted.is_set():
                 return {'completed': False, 'reason': 'interrupted'}
@@ -143,7 +161,8 @@ class Player:
                 self.executed['positionMs'] = round(sample['position_ms'])
             cursor = self._music_cursor(self.context)
             generation = self.wire.generation
-            speech = Announcement(uuid.uuid4().hex, asyncio.get_running_loop().create_future(), sample)
+            speech = Announcement(uuid.uuid4().hex, asyncio.get_running_loop().create_future(),
+                                  sample, volume is not None)
             self.announcement = speech
             self.run_id = None
         outcome = 'failed'
@@ -152,6 +171,8 @@ class Player:
                 if self.announcement is speech:
                     await self.engine.load(filename, speech.run_id)
                     if self.announcement is speech:
+                        if volume is not None:
+                            await self.engine.set_volume(volume)
                         await self.engine.play()
             async with asyncio.timeout(duration + 5):
                 outcome = await asyncio.shield(speech.finished)
@@ -166,6 +187,8 @@ class Player:
                             # Reopen the same configured PCM before restoring music.
                             await self.engine.close()
                             await self.engine.start()
+                            await self.engine.set_volume(sample['volume'])
+                        elif speech.volume_override:
                             await self.engine.set_volume(sample['volume'])
                         if (music_loaded and self.announcement is speech and self.wire.ready
                                 and self.wire.generation == generation and self.executed
@@ -197,6 +220,8 @@ class Player:
 
     async def reconcile(self):
         """Restore the queue on a new physical connection without starting audio."""
+        self._accept_contexts = True
+        self._standby_generation = None
         await self.handoff.reset()
         await self.follow.reconcile()
         if await self.broadcast.recover():
@@ -207,26 +232,97 @@ class Player:
             self.last_sample = self.last_sample_time = None
             self.applied = self.sequence = self.volume_sequence = 0
             self.invalidated.clear()
-            response = await self.wire.request('playback.context.ensure', {
-                'deviceSessionId': self.wire.device_session_id, 'queueSongIds': [],
-                'positionMs': 0, 'state': 'idle'}, reply_actions={'playback.context.ensure'})
-            context = response['payload']
-            if not self._is_ours(context):
-                raise PlaybackError('authority mismatch during reconciliation')
-            self.context = copy.deepcopy(context)
-            self.executed = copy.deepcopy(context)
-            self.applied = context['controlVersion']
-            if context['state'] == 'stopped':
-                # mpv confirmed idle. Keep the selected track unloaded until play.
-                await self._report('passive', state='stopped')
-            elif context.get('queueSongIds'):
-                await self._load(context, paused=True)
-                await self._report('passive', state='paused')
-            elif getattr(self.wire, 'negotiated', {}).get('effectiveAtPlayback'):
-                await self._report('passive', state='idle')
+            context, restored = await self.handoff.recovery.bind()
+            if not restored:
+                if self.handoff.recovery.borrowed(context) and self.handoff.recovery.record.get('ending'):
+                    self.context = copy.deepcopy(context)
+                    if await self._finish_borrowed_queue():
+                        return
+                await self._resume_ordinary(context)
             self.error = None
 
+    async def _resume_ordinary(self, context):
+        self.context = copy.deepcopy(context)
+        self.executed = copy.deepcopy(context)
+        self.applied = context['controlVersion']
+        if context['state'] == 'stopped':
+            await self._report('passive', state='stopped')
+        elif context.get('queueSongIds'):
+            await self._load(context, paused=True)
+            await self._report('passive', state='paused')
+        elif getattr(self.wire, 'negotiated', {}).get('effectiveAtPlayback'):
+            await self._report('passive', state='idle')
+
+    async def _ensure_context(self, original=None):
+        generation = self.wire.generation
+        fields = {'deviceSessionId': self.wire.device_session_id, 'queueSongIds': [], 'positionMs': 0, 'state': 'idle'}
+        if original and original['queueSongIds']:
+            fields.update({k: original[k] for k in ('queueSongIds', 'currentIndex', 'positionMs', 'state')})
+        response = await self.wire.request('playback.context.ensure', fields, reply_actions={'playback.context.ensure'})
+        context = response['payload']
+        if (not self._accept_contexts or not self.wire.ready or self.wire.generation != generation
+                or not self._is_ours(context) or context['playbackContextId'] in self._closed_contexts):
+            raise PlaybackError('invalid authority context during reconciliation')
+        return context
+
+    async def _context_closed(self, context_id, generation):
+        context = self.context or {}
+        if generation != self.wire.generation or not self._accept_contexts or not self.wire.ready:
+            return
+        if context_id == context.get('playbackContextId') and self._is_ours(context):
+            self._closed_contexts.add(context_id)
+        elif context_id not in self._closed_contexts or self._standby_generation != generation:
+            return
+        # A CLI close ACK can arrive while the closed event is stopping mpv.
+        # Both callers wait for the same audio transition.
+        async with self.lock:
+            context = self.context or {}
+            if (generation != self.wire.generation or not self._accept_contexts or not self.wire.ready
+                    or context_id != context.get('playbackContextId') or not self._is_ours(context)):
+                return
+            await self._release_closed_context(generation)
+
+    async def _release_closed_context(self, generation):
+        self.context = self.executed = self.run_id = None
+        self.last_sample = self.last_sample_time = None
+        self.applied = 0
+        self._standby_generation = generation
+        self.error = 'context_closed'
+        if not self._other_audio:
+            await self._safe_stop()
+        await self._restore_standby()
+
+    async def _restore_standby(self):
+        # Called under the execution lock. A synchronized role retains its own
+        # mpv run and recovery transaction. The progress loop retries once free.
+        generation = self._standby_generation
+        if (generation != self.wire.generation or not self.wire.ready or not self._accept_contexts
+                or self._other_audio or self.broadcast.occupied or self.handoff.source
+                or self.needs_engine_restart):
+            return
+        if (not self.handoff.recovery.record and self.executed and self.executed.get('queueSongIds')
+                and self.executed['playbackContextId'] not in self._closed_contexts):
+            self._standby_generation = None
+            return
+        try:
+            context, restored = await self.handoff.recovery.bind()
+            if not restored:
+                if self.handoff.recovery.borrowed(context) and self.handoff.recovery.record.get('ending'):
+                    self.context = copy.deepcopy(context)
+                    if await self._finish_borrowed_queue():
+                        return
+                await self._resume_ordinary(context)
+        except Exception:
+            if self._standby_generation == generation and self.wire.generation == generation:
+                self.error = 'standby_recovery_failed'
+            return
+        self._standby_generation = None
+        self.error = None
+
     async def disconnected(self):
+        self._accept_contexts = False
+        self._standby_generation = None
+        self._closed_contexts.clear()
         await self.handoff.reset()
         await self.follow.disconnected()
         await self.broadcast.disconnected()
@@ -240,6 +336,7 @@ class Player:
                 break
 
     async def on_event(self, message):
+        generation = self.wire.generation
         if await self.handoff.on_event(message):
             return
         if await self.follow.on_event(message):
@@ -250,6 +347,8 @@ class Player:
         p = message.get('payload', {})
         if action in ('queue.context.sync', 'playback.context.status', 'playback.context.ensure'):
             context = p.get('playbackContext', p)
+            if context.get('playbackContextId') in self._closed_contexts:
+                return
             if not self._is_ours(context):
                 if self.context and context.get('playbackContextId') == self.context['playbackContextId']:
                     self.run_id = None
@@ -270,11 +369,7 @@ class Player:
                 await self._safe_stop()
             self.context = copy.deepcopy(context)
         elif action == 'playback.context.closed':
-            if self.context and p.get('playbackContextId') == self.context['playbackContextId']:
-                self.run_id = None
-                self.executed = None
-                self.error = 'context_closed'
-                await self._safe_stop()
+            await self._context_closed(p['playbackContextId'], generation)
         elif action == 'playback.control.settled':
             version = p.get('commandControlVersion')
             self.invalidated.add((p.get('playbackContextId'), p.get('epoch'), version))
@@ -310,6 +405,8 @@ class Player:
 
     async def _execute(self, message, generation):
         action, p = message['action'], message['payload']
+        if p.get('playbackContextId') in self._closed_contexts:
+            return
         if self._other_audio and action != 'device.setVolume':
             return
         if action == 'playback.context.prepare':
@@ -376,6 +473,8 @@ class Player:
                 delay = (deadline - self.wire.server_time_ms()) / 1000
                 if delay > 0:
                     await asyncio.sleep(delay)
+                if p['playbackContextId'] in self._closed_contexts:
+                    return
                 if (generation != self.wire.generation or key in self.invalidated
                         or not self.wire.ready or self._other_audio
                         or self._music_cursor(self.executed) != self._music_cursor(previous)):
@@ -408,6 +507,8 @@ class Player:
                         await self.engine.seek(target['positionMs'] + late)
                     if action == 'player.play':
                         await self.engine.play()
+                if p['playbackContextId'] in self._closed_contexts:
+                    return
                 if generation != self.wire.generation or key in self.invalidated:
                     raise PlaybackError('execution invalidated')
                 self.executed = target
@@ -421,7 +522,8 @@ class Player:
             self.run_id = None
             await self._safe_stop()
             self.executed = previous
-            if generation == self.wire.generation and self.wire.ready and key not in self.invalidated:
+            if (generation == self.wire.generation and self.wire.ready and key not in self.invalidated
+                    and p['playbackContextId'] not in self._closed_contexts):
                 try:
                     await self._report('remoteCommand', command_version=version,
                                        state='paused' if previous.get('queueSongIds') else 'idle',
@@ -463,23 +565,33 @@ class Player:
             raise
 
     async def _load(self, context, paused):
+        if context['playbackContextId'] in self._closed_contexts:
+            raise PlaybackError('playback context closed')
         queue = context['queueSongIds']
         index = context['currentIndex']
         run = uuid.uuid4().hex
         self.run_id = None
         await self.engine.load(self.media.stream_url(queue[index]), run,
                                position_ms=context.get('positionMs', 0))
+        if context['playbackContextId'] in self._closed_contexts:
+            raise PlaybackError('playback context closed')
         self.run_id = run
         if not paused:
             await self.engine.play()
 
     async def _report(self, origin, command_version=None, state=None, failed=False,
-                      error_code='playback_failed'):
+                      error_code='playback_failed', *, periodic: bool = False):
         context = self.executed
-        if not context:
+        if not context or context['playbackContextId'] in self._closed_contexts:
             raise PlaybackError('missing execution context')
+        generation = self.wire.generation
         try:
             sample = await self.engine.snapshot()
+            if periodic and (context is not self.executed or not self.run_id
+                    or sample['run_id'] != self.run_id or sample['position_ms'] is None
+                    or generation != self.wire.generation or not self._accept_contexts
+                    or not self.wire.ready or context['playbackContextId'] in self._closed_contexts):
+                return
             self.last_sample = sample
             self.last_sample_time = self.wire.server_time_ms()
             sampled = sample.get('position_sampled_monotonic')
@@ -487,6 +599,9 @@ class Player:
                 elapsed = asyncio.get_running_loop().time() - sampled
                 self.last_sample_time -= max(0, round(elapsed * 1000))
         except Exception:
+            if periodic and self.run_id and self.engine.eof_run_id == self.run_id:
+                # The engine event loop consumes this EOF and advances the queue.
+                return
             if not failed and state != 'stopped':
                 raise
             sample = self.last_sample or {'position_ms': context.get('positionMs', 0), 'paused': True, 'buffering': False}
@@ -503,8 +618,14 @@ class Player:
                    'positionSampledAtServerMs': self.last_sample_time or self.wire.server_time_ms(),
                    'playbackRate': sample.get('speed') or 1.0, 'clientSeq': self.sequence,
                    'appliedControlVersion': self.applied}
+        if state == 'stopped' and context.get('state') == 'stopped' and self.run_id is None:
+            # An unloaded mpv has no playhead or rate for the selected song.
+            payload.update(positionMs=context['positionMs'], playbackRate=context.get('playbackRate', 1.0))
         if state != 'idle':
             payload['trackId'] = context['queueSongIds'][context['currentIndex']]
+        if periodic:
+            # The local cursor stays valid even when a progress sample cannot be delivered.
+            context.update(state=state, positionMs=payload['positionMs'])
         if origin == 'remoteCommand':
             payload.update(executionStatus='failed' if failed else 'committed',
                            commandControlVersion=command_version,
@@ -520,6 +641,8 @@ class Player:
                 (m['payload'].get('commandControlVersion') == command_version and
                  m['payload'].get('executionStatus') == 'failed' if failed else
                  m['payload'].get('appliedControlVersion') == payload['appliedControlVersion'])))
+        if periodic:
+            return
         proof = confirmation['payload']
         # The confirmation continues the SAME audio run. Do not replace run_id.
         # Fetch canonical cursors; concurrent later accepted controls may be ahead
@@ -528,19 +651,17 @@ class Player:
             {'playbackContextId': context['playbackContextId']}, type='state',
             reply_actions={'playback.context.status'})
         canonical = response['payload']['playbackContext']
-        if not self._is_ours(canonical) or canonical['epoch'] != context['epoch']:
+        if (not self._accept_contexts or not self.wire.ready or generation != self.wire.generation
+                or context['playbackContextId'] in self._closed_contexts
+                or not self._is_ours(canonical) or canonical['epoch'] != context['epoch']):
             raise PlaybackError('confirmation authority changed')
         self.context = copy.deepcopy(canonical)
         if failed:
             self.applied = proof['appliedControlVersion']
             self.executed = copy.deepcopy(canonical)
-            self.executed['state'] = proof['state']
-            self.executed['positionMs'] = proof['positionMs']
-        else:
-            self.executed['positionMs'] = proof['positionMs']
-            self.executed['state'] = proof['state']
-            if canonical['controlVersion'] == payload['appliedControlVersion']:
-                self.executed.update(copy.deepcopy(canonical))
+        elif canonical['controlVersion'] == payload['appliedControlVersion']:
+            self.executed.update(copy.deepcopy(canonical))
+        self.executed.update(positionMs=proof['positionMs'], state=proof['state'])
 
 
     async def _engine_events(self):
@@ -574,12 +695,18 @@ class Player:
                             await self._report('passive', state='stopped')
                         continue
                     self.run_id = None  # consume once, including duplicate song IDs
-                    if not self.wire.ready or not self.context or self.context['controlVersion'] != self.applied:
+                    if (not self.wire.ready or not self.context or self.context['controlVersion'] != self.applied
+                            or self.context['playbackContextId'] in self._closed_contexts):
                         continue
                     queue = self.executed['queueSongIds']
                     next_index = self.executed['currentIndex'] + 1
                     if next_index == len(queue):
-                        await self._report('passive', state='stopped')
+                        if self.handoff.recovery.borrowed(self.executed):
+                            recovery = self.handoff.recovery
+                            recovery.save(dict(recovery.record, ending=self._borrowed_selection(self.executed)))
+                            await self._finish_borrowed_queue()
+                        else:
+                            await self._report('passive', state='stopped')
                         continue
                     await self._sync_queue(queue, next_index)
                     await self._load(self.executed, paused=False)
@@ -589,6 +716,38 @@ class Player:
             except Exception:
                 self.error = 'queue_advance_failed'
                 await self._safe_stop()
+
+    @staticmethod
+    def _borrowed_selection(context):
+        return [context[key] for key in ('epoch', 'controlVersion', 'queueRevision', 'currentIndex')]
+
+    async def _finish_borrowed_queue(self):
+        """End only the queue occurrence whose native run reached its final EOF. Called under lock."""
+        recovery, context = self.handoff.recovery, self.context
+        if not recovery.borrowed(context) or not self.wire.ready:
+            return False
+        ending = recovery.record.get('ending')
+        if ending != self._borrowed_selection(context):
+            if ending:
+                record = dict(recovery.record)
+                del record['ending']
+                recovery.save(record)
+            return False
+        generation = self.wire.generation
+        context_id = context['playbackContextId']
+        try:
+            await self.wire.request('playback.context.close', {
+                'playbackContextId': context_id, 'expectedEpoch': context['epoch'], 'baseVersion': context['version']})
+        except ProtocolError:
+            # An update may have advanced the version, or the close ACK may have been lost.
+            if self.wire.ready and self.wire.generation == generation:
+                self._standby_generation = generation
+            return True
+        if (self.wire.ready and self.wire.generation == generation and self.context
+                and self.context['playbackContextId'] == context_id):
+            self._closed_contexts.add(context_id)
+            await self._release_closed_context(generation)
+        return True
 
     async def _sync_queue(self, queue, index, position_ms=0):
         context = copy.deepcopy(self.context)
@@ -607,7 +766,8 @@ class Player:
                 m['payload'].get('queueSongIds') == queue and
                 m['payload'].get('currentIndex') == index), type='state')
         canonical = result['payload']
-        if not self._is_ours(canonical) or canonical['epoch'] != context['epoch']:
+        if (context['playbackContextId'] in self._closed_contexts or not self._is_ours(canonical)
+                or canonical['epoch'] != context['epoch']):
             raise PlaybackError('queue authority changed')
         self.context = copy.deepcopy(canonical)
         self.executed = copy.deepcopy(canonical)
@@ -617,15 +777,28 @@ class Player:
     async def _progress(self):
         while True:
             await asyncio.sleep(1 if (self.executed or {}).get('state') == 'playing' else 2)
+            if self._standby_generation is not None and not self.lock.locked():
+                async with self.lock:
+                    await self._restore_standby()
             if self.lock.locked() or not self.run_id or not self.wire.ready or self._other_audio:
                 continue
             try:
                 async with self.lock:
                     if self.run_id and not self.announcement and not self._other_audio:
-                        await self._report('passive')
+                        await self._report('passive', periodic=True)
             except asyncio.CancelledError:
                 raise
-            except Exception:
+            except RateLimitedError as exc:
+                logger.warning('Progress report rate limited, retrying after %.2fs',
+                               exc.retry_after_seconds)
+                await asyncio.sleep(exc.retry_after_seconds)
+            except Exception as exc:
+                # A control can legitimately advance the version of a passive sample in flight.
+                if isinstance(exc, ProtocolError) and str(exc) in {
+                        'conflict', 'canonical_timeout', 'request_timeout', 'send_failed',
+                        'not_connected', 'connection_lost', 'server_error', 'internal_error'}:
+                    logger.warning('Progress report deferred: %s', exc)
+                    continue
                 self.error = 'state_confirmation_failed'
                 self.run_id = None
                 await self._safe_stop()
@@ -728,12 +901,13 @@ class Player:
         if action == 'stop':
             # Protocol has no player.stop. Closing context is the canonical stop.
             context = self.context
+            if not context or not self._is_ours(context):
+                raise PlaybackError('no confirmed authority')
+            generation = self.wire.generation
             await self.wire.request('playback.context.close', {
                 'playbackContextId': context['playbackContextId'], 'expectedEpoch': context['epoch'],
                 'baseVersion': context['version']})
-            await self._safe_stop()
-            self.run_id = None
-            await self.reconcile()
+            await self._context_closed(context['playbackContextId'], generation)
             return {'stopped': True}
         raise PlaybackError('unsupported CLI action')
 
