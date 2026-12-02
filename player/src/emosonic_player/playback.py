@@ -579,8 +579,7 @@ class Player:
         if not paused:
             await self.engine.play()
 
-    async def _report(self, origin, command_version=None, state=None, failed=False,
-                      error_code='playback_failed', *, periodic: bool = False):
+    async def _sample_feedback(self, origin, state=None, failed=False, *, periodic=False):
         context = self.executed
         if not context or context['playbackContextId'] in self._closed_contexts:
             raise PlaybackError('missing execution context')
@@ -626,23 +625,41 @@ class Player:
         if periodic:
             # The local cursor stays valid even when a progress sample cannot be delivered.
             context.update(state=state, positionMs=payload['positionMs'])
+        return payload
+
+    async def _send_feedback(self, payload):
+        def matches(message):
+            proof = message.get('payload', {})
+            if any(proof.get(key) != payload[key] for key in ('playbackContextId', 'deviceSessionId', 'clientSeq')):
+                return False
+            if payload.get('executionStatus') == 'failed':
+                return (proof.get('commandControlVersion') == payload['commandControlVersion']
+                        and proof.get('executionStatus') == 'failed')
+            return proof.get('appliedControlVersion') == payload['appliedControlVersion']
+
+        return await self.wire.send_confirmed('playback.update', payload, 'playback.update', matches)
+
+    async def _report_progress(self):
+        async with self.lock:
+            if not self.run_id or not self.wire.ready or self.announcement or self._other_audio:
+                return
+            payload = await self._sample_feedback('passive', periodic=True)
+        # The immutable sample has its own sequence. A late reply cannot change the player.
+        if payload is not None:
+            await self._send_feedback(payload)
+
+    async def _report(self, origin, command_version=None, state=None, failed=False,
+                      error_code='playback_failed'):
+        context = self.executed
+        generation = self.wire.generation
+        payload = await self._sample_feedback(origin, state, failed)
         if origin == 'remoteCommand':
             payload.update(executionStatus='failed' if failed else 'committed',
                            commandControlVersion=command_version,
                            appliedControlVersion=self.applied if failed else command_version)
             if failed:
                 payload['errorCode'] = error_code
-        expected_seq = self.sequence
-        confirmation = await self.wire.send_confirmed('playback.update', payload,
-            'playback.update', lambda m: (
-                m.get('payload', {}).get('playbackContextId') == context['playbackContextId'] and
-                m['payload'].get('deviceSessionId') == self.wire.device_session_id and
-                m['payload'].get('clientSeq') == expected_seq and
-                (m['payload'].get('commandControlVersion') == command_version and
-                 m['payload'].get('executionStatus') == 'failed' if failed else
-                 m['payload'].get('appliedControlVersion') == payload['appliedControlVersion'])))
-        if periodic:
-            return
+        confirmation = await self._send_feedback(payload)
         proof = confirmation['payload']
         # The confirmation continues the SAME audio run. Do not replace run_id.
         # Fetch canonical cursors; concurrent later accepted controls may be ahead
@@ -782,10 +799,9 @@ class Player:
                     await self._restore_standby()
             if self.lock.locked() or not self.run_id or not self.wire.ready or self._other_audio:
                 continue
+            run, generation, applied = self.run_id, self.wire.generation, self.applied
             try:
-                async with self.lock:
-                    if self.run_id and not self.announcement and not self._other_audio:
-                        await self._report('passive', periodic=True)
+                await self._report_progress()
             except asyncio.CancelledError:
                 raise
             except RateLimitedError as exc:
@@ -799,9 +815,12 @@ class Player:
                         'not_connected', 'connection_lost', 'server_error', 'internal_error'}:
                     logger.warning('Progress report deferred: %s', exc)
                     continue
-                self.error = 'state_confirmation_failed'
-                self.run_id = None
-                await self._safe_stop()
+                async with self.lock:
+                    if ((run, generation, applied) == (self.run_id, self.wire.generation, self.applied)
+                            and not self.announcement and not self._other_audio):
+                        self.error = 'state_confirmation_failed'
+                        self.run_id = None
+                        await self._safe_stop()
 
     async def cli(self, action, params):
         if action == 'status':
