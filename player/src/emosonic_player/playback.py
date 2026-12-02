@@ -6,6 +6,7 @@ can settle an in-flight operation. Audio executions remain strictly serialized.
 import asyncio
 import copy
 from dataclasses import dataclass
+import logging
 import math
 from pathlib import Path
 import tempfile
@@ -18,7 +19,11 @@ from .broadcast import Broadcast
 from .errors import PlaybackError
 from .follow import Follow
 from .handoff import Handoff
+from .protocol import ProtocolError, RateLimitedError
 from .volume import SpeakerVolume
+
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -563,13 +568,18 @@ class Player:
             await self.engine.play()
 
     async def _report(self, origin, command_version=None, state=None, failed=False,
-                      error_code='playback_failed'):
+                      error_code='playback_failed', *, periodic: bool = False):
         context = self.executed
         if not context or context['playbackContextId'] in self._closed_contexts:
             raise PlaybackError('missing execution context')
         generation = self.wire.generation
         try:
             sample = await self.engine.snapshot()
+            if periodic and (context is not self.executed or not self.run_id
+                    or sample['run_id'] != self.run_id or sample['position_ms'] is None
+                    or generation != self.wire.generation or not self._accept_contexts
+                    or not self.wire.ready or context['playbackContextId'] in self._closed_contexts):
+                return
             self.last_sample = sample
             self.last_sample_time = self.wire.server_time_ms()
             sampled = sample.get('position_sampled_monotonic')
@@ -577,6 +587,9 @@ class Player:
                 elapsed = asyncio.get_running_loop().time() - sampled
                 self.last_sample_time -= max(0, round(elapsed * 1000))
         except Exception:
+            if periodic and self.run_id and self.engine.eof_run_id == self.run_id:
+                # The engine event loop consumes this EOF and advances the queue.
+                return
             if not failed and state != 'stopped':
                 raise
             sample = self.last_sample or {'position_ms': context.get('positionMs', 0), 'paused': True, 'buffering': False}
@@ -595,6 +608,9 @@ class Player:
                    'appliedControlVersion': self.applied}
         if state != 'idle':
             payload['trackId'] = context['queueSongIds'][context['currentIndex']]
+        if periodic:
+            # The local cursor stays valid even when a progress sample cannot be delivered.
+            context.update(state=state, positionMs=payload['positionMs'])
         if origin == 'remoteCommand':
             payload.update(executionStatus='failed' if failed else 'committed',
                            commandControlVersion=command_version,
@@ -610,6 +626,8 @@ class Player:
                 (m['payload'].get('commandControlVersion') == command_version and
                  m['payload'].get('executionStatus') == 'failed' if failed else
                  m['payload'].get('appliedControlVersion') == payload['appliedControlVersion'])))
+        if periodic:
+            return
         proof = confirmation['payload']
         # The confirmation continues the SAME audio run. Do not replace run_id.
         # Fetch canonical cursors; concurrent later accepted controls may be ahead
@@ -626,13 +644,9 @@ class Player:
         if failed:
             self.applied = proof['appliedControlVersion']
             self.executed = copy.deepcopy(canonical)
-            self.executed['state'] = proof['state']
-            self.executed['positionMs'] = proof['positionMs']
-        else:
-            self.executed['positionMs'] = proof['positionMs']
-            self.executed['state'] = proof['state']
-            if canonical['controlVersion'] == payload['appliedControlVersion']:
-                self.executed.update(copy.deepcopy(canonical))
+        elif canonical['controlVersion'] == payload['appliedControlVersion']:
+            self.executed.update(copy.deepcopy(canonical))
+        self.executed.update(positionMs=proof['positionMs'], state=proof['state'])
 
 
     async def _engine_events(self):
@@ -719,10 +733,20 @@ class Player:
             try:
                 async with self.lock:
                     if self.run_id and not self.announcement and not self._other_audio:
-                        await self._report('passive')
+                        await self._report('passive', periodic=True)
             except asyncio.CancelledError:
                 raise
-            except Exception:
+            except RateLimitedError as exc:
+                logger.warning('Progress report rate limited, retrying after %.2fs',
+                               exc.retry_after_seconds)
+                await asyncio.sleep(exc.retry_after_seconds)
+            except Exception as exc:
+                # A control can legitimately advance the version of a passive sample in flight.
+                if isinstance(exc, ProtocolError) and str(exc) in {
+                        'conflict', 'canonical_timeout', 'request_timeout', 'send_failed',
+                        'not_connected', 'connection_lost', 'server_error', 'internal_error'}:
+                    logger.warning('Progress report deferred: %s', exc)
+                    continue
                 self.error = 'state_confirmation_failed'
                 self.run_id = None
                 await self._safe_stop()

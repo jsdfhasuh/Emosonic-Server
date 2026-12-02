@@ -82,6 +82,8 @@ class Bridge:
 
 
 class FakeEngine:
+    eof_run_id = None
+
     def __init__(self):
         self.events = asyncio.Queue()
         self.run = None
@@ -108,7 +110,7 @@ class FakeEngine:
         self.volume = volume
 
     async def snapshot(self):
-        return {'paused': self.paused, 'buffering': False,
+        return {'run_id': self.run, 'paused': self.paused, 'buffering': False,
                 'position_ms': self.position, 'volume': self.volume}
 
     async def stop(self):

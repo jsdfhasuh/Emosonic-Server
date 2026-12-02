@@ -24,6 +24,13 @@ class ProtocolError(RuntimeError):
     """Safe error category; never contains server text or credentials."""
 
 
+class RateLimitedError(ProtocolError):
+    def __init__(self, retry_after_ms: int | None = None):
+        super().__init__("rate_limited")
+        delay_ms = retry_after_ms if type(retry_after_ms) is int and retry_after_ms > 0 else 1000
+        self.retry_after_seconds = min(delay_ms, 60_000) / 1000
+
+
 class ProtocolClient:
     def __init__(self, server_url, username, password, client_id,
                  device_session_id, device_name, on_event=None,
@@ -152,6 +159,8 @@ class ProtocolClient:
                 if generation == self.generation:
                     self._clock_samples.append(sample)
                     self._clock_offset = min(self._clock_samples)[1]
+            except RateLimitedError as exc:
+                await asyncio.sleep(exc.retry_after_seconds)
             except ProtocolError:
                 if generation == self.generation:
                     self._connection_lost()
@@ -285,9 +294,12 @@ class ProtocolClient:
                 future.set_exception(ProtocolError("reply_action_mismatch"))
             elif action == "system.error":
                 code = message["payload"].get("code", "server_error")
+                if code == "rate_limited":
+                    future.set_exception(RateLimitedError(message["payload"].get("retryAfterMs")))
+                    return
                 # Do not trust free-form server error text (may echo URL/token).
                 known = {"unauthorized", "bad_request", "not_found", "conflict",
-                         "forbidden", "rate_limited", "authority_offline",
+                         "forbidden", "authority_offline",
                          "restore_in_progress", "internal_error", "core_not_ready",
                          "strict_v2_core_not_ready", "capability_required", "clock_not_ready",
                          "queue_required", "not_supported", "effective_at_missed"}
