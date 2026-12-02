@@ -1171,6 +1171,10 @@
       await failHandoffPrepare(prepared, state.userGestureSeen ? 'page_hidden' : 'autoplay_blocked');
       return;
     }
+    if (!state.client.isClockSynchronized()) {
+      await failHandoffPrepare(prepared, 'clock_unsynchronized');
+      return;
+    }
     try {
       const deadline = setTimeout(() => {
         failHandoffPrepare(prepared, 'media_load_failed');
@@ -1192,6 +1196,10 @@
       if (!handoffMediaMatches(prepared)) await waitForHandoff(prepared, 8000, 'canplay');
       if (!currentHandoff(prepared)) return;
       if (!handoffMediaMatches(prepared)) throw new Error('media_load_failed');
+      if (!state.client.isClockSynchronized()) {
+        await failHandoffPrepare(prepared, 'clock_unsynchronized');
+        return;
+      }
       audio.currentTime = payload.positionMs / 1000;
       audio.playbackRate = payload.playbackRate;
       if (audio.playbackRate !== payload.playbackRate) throw new Error('media_load_failed');
@@ -1864,6 +1872,10 @@
         clientId,
         deviceSessionId,
         handoffSamples: [],
+        async refreshClock() {
+          await state.client.request('system.ping', {});
+          return state.client.isClockSynchronized();
+        },
         snapshot() {
           return {
             connectionState: state.client.state,

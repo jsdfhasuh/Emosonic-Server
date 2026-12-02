@@ -23,6 +23,27 @@ for (const [label, options, errorCode] of [
   });
 }
 
+for (const timing of ['before prepare', 'while loading']) {
+  test(`Handoff reports clock_unsynchronized when the current clock loses sync ${timing}`, async (t) => {
+    const wait = deferred();
+    const page = await createPage({ metaWait: wait }); t.after(() => page.close());
+    if (timing === 'before prepare') page.client.clockSamples = [];
+    page.push('playback.prepare', prepare()); await page.flush();
+    if (timing === 'while loading') {
+      assert.equal(page.requests('playback.ready').length, 0);
+      page.client.clockSamples = [];
+      wait.resolve(); await page.flush();
+    }
+    const replies = page.requests('playback.ready');
+    assert.equal(replies.length, 1);
+    assert.equal(replies[0].payload.ready, false);
+    assert.equal(replies[0].payload.errorCode, 'clock_unsynchronized');
+    assert.equal(page.snapshot().pendingPrepareId, null);
+    assert.equal(page.audio.playCalls, 0);
+    wait.resolve();
+  });
+}
+
 test('actual page complete proves non-default rate and keeps N+1 provisional', async (t) => {
   const page = await createPage(); t.after(() => page.close());
   const prepared = { ...prepare(), playbackRate: 1.5 };

@@ -20,7 +20,14 @@ if re.fullmatch(r"[0-9a-f]{40}", server_build_commit) is None:
         "EMO_SERVER_BUILD_COMMIT must identify the exact 40-character acceptance build"
     )
 
+from flask import abort, jsonify, request
+
 from supysonic.db import Album, Artist, Folder, Track, User, close_connection
+from supysonic.emo.ws_store import (
+    getPlaybackContextStateForUser,
+    getPlaybackControlTransaction,
+)
+from supysonic.frontend import login_only
 from supysonic.managers.user import UserManager
 from supysonic.web import create_application
 from tests.testbase import TestConfig
@@ -115,6 +122,25 @@ def create_acceptance_application(state_dir: Path, port: int):
     )
     config.MIMETYPES["wav"] = "audio/wav"
     app = create_application(config)
+
+    @app.get(
+        "/emo/web-strict-v2-acceptance-state/transaction/<context_id>/<int:version>",
+        endpoint="frontend.acceptance_control_transaction",
+    )
+    @login_only
+    def control_transaction(context_id, version):
+        context = getPlaybackContextStateForUser(context_id, request.user.name)
+        if context is None:
+            abort(404)
+        transaction = getPlaybackControlTransaction(context_id, context["epoch"], version)
+        fields = (
+            "epoch", "action", "status", "commandControlVersion", "appliedControlVersion",
+            "requestingClientId", "authorityClientId", "authorityDeviceSessionId",
+            "errorCode", "errorMessage", "effectiveAtServerMs", "executionEligibleAtMs", "terminalAtMs",
+        )
+        result = {key: transaction.get(key) for key in fields} if transaction else None
+        return jsonify(transaction=result)
+
     with app.app_context():
         _seed_library(state_dir)
     close_connection()
