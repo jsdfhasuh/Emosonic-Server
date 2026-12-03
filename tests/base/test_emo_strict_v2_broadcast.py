@@ -6179,7 +6179,7 @@ class StrictV2BroadcastTestCase(EmoWebSocketTestCase):
         )
         self.assertEqual(participant_state.restore_pending, 1)
 
-    def test_passive_progress_pushes_at_most_once_per_second(self):
+    def test_same_track_drift_corrects_at_most_once_per_second(self):
         authority, participant, controller = self.connect_broadcast_devices()
         start_ack = self.get_ack(
             self.start_strict_broadcast(
@@ -6218,7 +6218,7 @@ class StrictV2BroadcastTestCase(EmoWebSocketTestCase):
                 authority,
                 3,
                 base_ms + 500,
-                positionMs=1600,
+                positionMs=5600,
             )
         self.get_messages(authority)
         self.assertFalse(
@@ -6249,7 +6249,7 @@ class StrictV2BroadcastTestCase(EmoWebSocketTestCase):
                 authority,
                 4,
                 base_ms + 1000,
-                positionMs=2100,
+                positionMs=6100,
             )
         second = self._push(
             self.get_messages(participant),
@@ -6257,9 +6257,74 @@ class StrictV2BroadcastTestCase(EmoWebSocketTestCase):
         )
         self._push(self.get_messages(controller), "broadcast.progress")
         self.assertEqual(second["payload"]["broadcastRevision"], 3)
+        self.assertEqual(second["payload"]["positionMs"], 6350)
         self.assertEqual(
             getPlaybackContextState("context-broadcast-source"),
             before_context,
+        )
+
+    def test_continuous_progress_coalesces_only_mirror_deliveries(self):
+        authority, participant, controller = self.connect_broadcast_devices()
+        start = self.start_strict_broadcast(controller, participants=["participant-1"])
+        broadcast_id = self.get_ack(start, "broadcast-start-1")["payload"]["broadcastId"]
+        delivery = self._push(self.get_messages(participant), "broadcast.start")["payload"]
+        self.send_broadcast_feedback(participant, broadcast_id, delivery)
+        self._push(self.get_messages(participant), "broadcast.feedback")
+        before_context = getPlaybackContextState("context-broadcast-source")
+        base_ms = int(time.time() * 1000)
+        now_ms = base_ms
+        delivered_at = []
+        with mock.patch.object(
+            emo_ws, "_server_time_ms", side_effect=lambda: now_ms
+        ), mock.patch.object(
+            emo_ws.strict_v2_safety, "_time_fn", side_effect=lambda: now_ms / 1000
+        ):
+            for second in range(65):
+                now_ms = base_ms + second * 1000
+                # Jitter within the stable band; the mirror still gets the latest sample.
+                position_ms = 1100 + second * 1000 + (second % 5) * 20
+                self.update_source_playback(
+                    authority, second + 2, now_ms - 100, positionMs=position_ms
+                )
+                observed = getDevicePlaybackState("context-broadcast-source", "authority-1")
+                self.assertEqual(
+                    (observed["clientSeq"], observed["positionMs"]),
+                    (second + 2, position_ms),
+                )
+                self.get_messages(authority)
+                self.get_messages(controller)
+                for message in self.get_messages(participant):
+                    if message["action"] != "broadcast.progress":
+                        continue
+                    delivered_at.append(second)
+                    delivery = message["payload"]
+                    self.assertEqual(delivery["positionMs"], position_ms + 350)
+                    self.send_broadcast_feedback(
+                        participant,
+                        broadcast_id,
+                        delivery,
+                        request_id=f"progress-feedback-{second}",
+                        client_seq=len(delivered_at) + 1,
+                    )
+                    self._push(self.get_messages(participant), "broadcast.feedback")
+            self.assertEqual(getPlaybackContextState("context-broadcast-source"), before_context)
+            now_ms += 100
+            self.update_source_playback(
+                authority, 67, now_ms, state="paused", positionMs=position_ms
+            )
+            self._push(self.get_messages(participant), "broadcast.pause")
+
+        self.assertEqual(delivered_at, list(range(0, 65, 3)))
+        persisted = emo_ws.getPersistentBroadcastState(broadcast_id)
+        self.assertEqual(
+            [revision["action"] for revision in persisted["revisions"]],
+            ["start"] + ["progress"] * len(delivered_at) + ["pause"],
+        )
+        self.assertEqual(
+            db.EmoBroadcastFeedbackSettlement.select().where(
+                db.EmoBroadcastFeedbackSettlement.broadcast_id == broadcast_id
+            ).count(),
+            len(delivered_at) + 1,
         )
 
     def test_last_track_natural_terminal_derives_one_broadcast_pause(self):
