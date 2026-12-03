@@ -9,6 +9,7 @@ import uuid
 
 from .config import recovery_scope
 from .errors import PlaybackError
+from .mpv import MpvError
 
 
 class BroadcastError(PlaybackError):
@@ -249,6 +250,7 @@ class Broadcast:
             async with self.player.lock:
                 if not current():
                     return True
+                previous_run = self.run
                 if action in {'broadcast.resync', 'broadcast.restore'}:
                     if action == 'broadcast.restore':
                         self.record['lastApplied'] = p['lastAppliedBroadcastRevision']
@@ -286,36 +288,65 @@ class Broadcast:
                                        'mirrorPositionMs': result['positionMs'],
                                        'mirrorPlaybackRate': result['playbackRate']}
         except Exception as exc:
-            self.error = str(exc) if isinstance(exc, BroadcastError) else (
+            error = str(exc) if isinstance(exc, BroadcastError) else (
                 'restore_failed' if is_terminal or not self.record.get('original') else 'execution_failed')
-            if current():
-                self.mirror = {}
-                if self.record.get('original'):
-                    async with self.player.lock:
-                        if current() and (is_terminal or not self._run_ended):
-                            await self.player._safe_stop()
-                            self._queue_item = self.run = None
-                result = {'executionStatus': 'failed', 'failedBroadcastRevision': revision,
-                          'lastAppliedBroadcastRevision': self.record.get('lastApplied', 0),
-                          'errorCode': self.error}
-            else:
-                return True
+            async with self.player.lock:
+                if not current():
+                    return True
+                keep_playing = (action == 'broadcast.progress' and error == 'effective_at_missed'
+                                and await self._still_playing_progress_target(p, previous_run))
+                if not current():
+                    return True
+                self.error = error
+                self._previous_progress = None
+                if not keep_playing:
+                    self.mirror = {}
+                    if self.record.get('original') and (is_terminal or not self._run_ended):
+                        await self.player._safe_stop()
+                        self._queue_item = self.run = None
+                result = {'executionStatus': 'failed', 'failedBroadcastRevision': revision, 'errorCode': error}
         if current() and result is not None:
             try:
                 async with self._feedback_lock:
                     if not current():
                         return True
+                    if result['executionStatus'] == 'failed':
+                        # A preceding delivery may have been confirmed while this failure waited.
+                        result['lastAppliedBroadcastRevision'] = self.record.get('lastApplied', 0)
                     await self._feedback(p, result)
                     if not self.record or self.record['broadcastId'] != p['broadcastId']:
                         return True
                     if result['executionStatus'] == 'applied':
                         self.record['lastApplied'] = revision
-                        self.error = None
+                        if current():
+                            self.error = None
                         if is_terminal:
                             self._clear()
             except Exception:
-                self.error = 'broadcast_feedback_unconfirmed'
+                if current():
+                    self.error = 'broadcast_feedback_unconfirmed'
         return True
+
+    async def _still_playing_progress_target(self, p, previous_run):
+        """A missed calibration alone does not invalidate a healthy, unchanged mirror."""
+        context = self.mirror.get('mirrorContext', {})
+        if (previous_run is None or self.run != previous_run or self._run_ended
+                or self._queue_item != (p['currentIndex'], p['trackId'])
+                or self.mirror.get('mirrorState') != 'playing' or p['state'] != 'playing'
+                or context.get('playbackContextId') != p['playbackContextId']
+                or context.get('epoch') != p.get('sourceEpoch')
+                or context.get('queueRevision') != p.get('sourceQueueRevision')
+                or context.get('controlVersion') != p.get('sourceControlVersion')
+                or self.mirror.get('mirrorPlaybackRate') != p['playbackRate']):
+            return False
+        try:
+            sample = await self.player.engine.snapshot()
+        except MpvError:
+            return False
+        speed = sample.get('speed')
+        return (sample.get('run_id') == previous_run and sample.get('paused') is False
+                and sample.get('buffering') is False and sample.get('position_ms') is not None
+                and isinstance(speed, (int, float)) and abs(speed - p['playbackRate']) <= .001)
 
     async def _capture(self, p, terminal):
         context = self.player.executed

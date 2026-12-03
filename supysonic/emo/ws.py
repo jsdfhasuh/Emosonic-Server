@@ -906,6 +906,9 @@ DEFAULT_CONTROL_EXECUTION_TIMEOUT_MS = 15000
 HANDOFF_PREPARE_TIMEOUT_MS = 8000
 HANDOFF_COMPLETE_TIMEOUT_MS = 5000
 BROADCAST_AUTHORITY_DISCONNECT_TIMEOUT_MS = 30000
+BROADCAST_PROGRESS_MIN_INTERVAL_MS = 1000
+BROADCAST_PROGRESS_REFRESH_INTERVAL_MS = 3000
+BROADCAST_PROGRESS_DRIFT_TOLERANCE_MS = 200
 
 
 class BroadcastConflictError(Exception):
@@ -4294,7 +4297,8 @@ def _commit_r18_source_playback_update(
         last_progress_ms = getLastBroadcastProgressAtMsInTransaction(
             persisted["broadcastId"]
         )
-        if server_time_ms - last_progress_ms < 1000:
+        elapsed_progress_ms = server_time_ms - last_progress_ms
+        if last_progress_ms and elapsed_progress_ms < BROADCAST_PROGRESS_MIN_INTERVAL_MS:
             return None
 
     effective_at_server_ms = server_time_ms + 250
@@ -4316,6 +4320,21 @@ def _commit_r18_source_playback_update(
             playback_rate,
             duration_ms=track_duration_ms,
         )
+        if (
+            action == "broadcast.progress"
+            and last_progress_ms
+            and elapsed_progress_ms < BROADCAST_PROGRESS_REFRESH_INTERVAL_MS
+        ):
+            # Both positions describe the same instant, including delivery lead time.
+            expected_ms = projectBroadcastPositionMs(
+                previous_snapshot["positionMs"],
+                previous_snapshot["serverUpdatedAtMs"],
+                effective_at_server_ms,
+                playback_rate,
+                duration_ms=track_duration_ms,
+            )
+            if abs(position_ms - expected_ms) <= BROADCAST_PROGRESS_DRIFT_TOLERANCE_MS:
+                return None
     return _commit_r18_broadcast_projection(
         persisted,
         playback_context,

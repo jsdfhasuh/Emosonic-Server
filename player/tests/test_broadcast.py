@@ -141,6 +141,7 @@ class BroadcastTests(unittest.IsolatedAsyncioTestCase):
         loop = asyncio.get_running_loop()
         rate = 1.
         await self.b.on_event(self.event('start', 1, playbackRate=rate))
+        run = self.b.run
         for rev, extra_delay in [(2, 0), (4, 240)]:
             stamp += 1000
             self.engine.sample.update(position_ms=410, position_sampled_monotonic=loop.time())
@@ -160,8 +161,105 @@ class BroadcastTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.engine.sample['speed'], rate)
             if extra_delay:
                 self.assertEqual((result['executionStatus'], result['errorCode']), ('failed', 'effective_at_missed'))
+                self.assertEqual(result['lastAppliedBroadcastRevision'], rev)
+                self.assertEqual(self.engine.run, run)
+                self.assertFalse(self.engine.sample['paused'])
+                self.assertIsNone(self.b._previous_progress)
             else:
                 self.assertEqual(result['appliedBroadcastRevision'], rev + 1)
+
+    async def test_expired_progress_keeps_the_playing_run_until_fresh_delivery(self):
+        stamp = 100000
+        self.wire.server_time_ms = lambda: stamp
+        await self.b.on_event(self.event('start', 1, positionMs=4000))
+        run = self.b.run
+        self.engine.stop = AsyncMock(wraps=self.engine.stop)
+        self.engine.load = AsyncMock(wraps=self.engine.load)
+        self.engine.seek = AsyncMock(wraps=self.engine.seek)
+        for revision in (2, 3, 4):
+            stamp += 2000
+            await self.b.on_event(self.event('progress', revision, lead=-1400))
+            failed = self.wire.emitted[-1]
+            self.assertEqual((failed['executionStatus'], failed['errorCode'],
+                              failed['failedBroadcastRevision'], failed['lastAppliedBroadcastRevision']),
+                             ('failed', 'effective_at_missed', revision, 1))
+            self.assertNotIn('positionMs', failed)
+            self.assertEqual(self.b.status()['mirrorState'], 'playing')
+            self.assertEqual(self.b.status()['lastApplied'], 1)
+            self.assertEqual(self.engine.run, run)
+        self.engine.sample['position_ms'] = 12000
+        await self.b.on_event(self.event('progress', 5, positionMs=12000))
+        self.assertEqual(self.wire.emitted[-1]['appliedBroadcastRevision'], 5)
+        self.assertEqual(self.b.status()['lastApplied'], 5)
+        self.assertIsNone(self.b.error)
+        self.engine.stop.assert_not_awaited()
+        self.engine.load.assert_not_awaited()
+        self.engine.seek.assert_not_awaited()
+        await self.b.on_event(self.event('seek', 6, positionMs=5000))
+        self.engine.seek.assert_awaited_once_with(5000)
+        await self.b.on_event(self.event('pause', 7, state='paused', positionMs=5000))
+        self.assertTrue(self.engine.sample['paused'])
+
+    async def test_expired_progress_for_next_occurrence_cannot_keep_old_audio(self):
+        queue = ['mirror', 'mirror']
+        await self.b.on_event(self.event('start', 1, queueSongIds=queue))
+        await self.b.on_event(self.event('progress', 2, lead=-1400, queueSongIds=queue, currentIndex=1))
+        self.assertEqual(self.wire.emitted[-1]['errorCode'], 'effective_at_missed')
+        self.assertIsNone(self.engine.run)
+        self.assertNotIn('mirrorState', self.b.status())
+
+    async def test_newer_control_supersedes_expired_progress_during_engine_check(self):
+        self.wire.server_time_ms = lambda: 100000
+        await self.b.on_event(self.event('start', 1))
+        run = self.b.run
+        checking, release = asyncio.Event(), asyncio.Event()
+        snapshot = self.engine.snapshot
+        async def delayed_snapshot():
+            if not checking.is_set():
+                checking.set()
+                await release.wait()
+                return {'run_id': None}
+            return await snapshot()
+        self.engine.snapshot = delayed_snapshot
+        async with asyncio.timeout(2):
+            late = asyncio.create_task(self.b.on_event(self.event('progress', 2, lead=-1400)))
+            await checking.wait()
+            superseded = self.b.changed
+            pause = asyncio.create_task(self.b.on_event(self.event('pause', 3, state='paused')))
+            await superseded.wait()
+            release.set()
+            await asyncio.gather(late, pause)
+        self.assertEqual(self.engine.run, run)
+        self.assertTrue(self.engine.sample['paused'])
+        self.assertEqual([p['appliedBroadcastRevision'] for p in self.wire.emitted], [1, 3])
+        self.assertIsNone(self.b.error)
+
+    async def test_expired_progress_reports_the_last_confirmed_revision(self):
+        self.wire.server_time_ms = lambda: 100000
+        await self.b.on_event(self.event('start', 1))
+        sending, release, checked = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        send = self.wire.send_confirmed
+        async def delayed_feedback(action, payload, *args, **kwargs):
+            if payload['deliveryId'] == 'progress2':
+                sending.set()
+                await release.wait()
+            return await send(action, payload, *args, **kwargs)
+        self.wire.send_confirmed = delayed_feedback
+        async with asyncio.timeout(2):
+            progress = asyncio.create_task(self.b.on_event(self.event('progress', 2)))
+            await sending.wait()
+            snapshot = self.engine.snapshot
+            async def observed_snapshot():
+                checked.set()
+                return await snapshot()
+            self.engine.snapshot = observed_snapshot
+            late = asyncio.create_task(self.b.on_event(self.event('progress', 3, lead=-1400)))
+            await checked.wait()
+            release.set()
+            await asyncio.gather(progress, late)
+        failed = self.wire.emitted[-1]
+        self.assertEqual((failed['failedBroadcastRevision'], failed['lastAppliedBroadcastRevision']), (3, 2))
+        self.assertEqual(self.b.error, 'effective_at_missed')
 
     async def test_late_final_paused_observation_fails_delivery(self):
         stamp = 100000
@@ -223,14 +321,18 @@ class BroadcastTests(unittest.IsolatedAsyncioTestCase):
         await engine.load('ordinary', self.player.run_id, 980)
 
         queue = ['mirror', 'next']
-        await self.b.on_event(self.event('start', 119, queueSongIds=queue))
-        self.assertEqual(self.wire.emitted[-1]['appliedBroadcastRevision'], 119)
+        await self.b.on_event(self.event('start', 118, queueSongIds=queue))
+        self.assertEqual(self.wire.emitted[-1]['appliedBroadcastRevision'], 118)
         fake.props.pop('time-pos')
         fake.props['idle-active'] = True
         await fake.event('end-file', playlist_entry_id=fake.entry, reason='eof')
         ended = await asyncio.wait_for(engine.events.get(), 1)
         self.assertEqual((ended.kind, ended.run_id), ('eof', self.b.run))
         last_entry = fake.entry
+        await self.b.on_event(self.event('progress', 119, lead=-1400, queueSongIds=queue, positionMs=192720))
+        self.assertEqual(self.wire.emitted[-1]['errorCode'], 'effective_at_missed')
+        self.assertNotIn('mirrorState', self.b.status())
+        self.assertEqual(fake.entry, last_entry)
         await self.b.on_event(self.event('progress', 120, queueSongIds=queue, positionMs=192720))
         self.assertEqual(self.wire.emitted[-1]['executionStatus'], 'failed')
         await self.b.on_event(self.event('pause', 121, state='paused', queueSongIds=queue,
@@ -238,7 +340,7 @@ class BroadcastTests(unittest.IsolatedAsyncioTestCase):
         failed = self.wire.emitted[-1]
         self.assertEqual((failed['deliveryId'], failed['executionStatus'], failed['errorCode']),
                          ('pause121', 'failed', 'execution_failed'))
-        self.assertEqual(failed['lastAppliedBroadcastRevision'], 119)
+        self.assertEqual(failed['lastAppliedBroadcastRevision'], 118)
         self.assertFalse(self.player.needs_engine_restart)
         self.assertIs(engine._writer, writer)
         self.assertEqual(fake.entry, last_entry, 'late reports must not reload the ended occurrence')
