@@ -356,37 +356,52 @@ class MpvTests(unittest.IsolatedAsyncioTestCase):
                      "requires mpv and explicit non-physical integration opt-in")
 class RealMpvTests(unittest.IsolatedAsyncioTestCase):
     @unittest.skipUnless(sys.platform.startswith("linux"), "requires ALSA plug/file plugins")
-    async def test_plughw_low_volume_reaches_s16_output(self):
+    async def test_plughw_preserves_low_volume_and_silence_at_s16_output(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             media = root / "signal.wav"
-            capture = root / "capture.s16"
-            config = root / "alsa.conf"
-            config.write_text(
-                "pcm.null { type null }\n"
-                "pcm.plughw { type plug slave { pcm capture format S16_LE rate 48000 channels 2 } }\n"
-                f'pcm.capture {{ type file slave.pcm null file "{capture}" format raw }}\n'
-            )
             with wave.open(str(media), "wb") as stream:
                 stream.setparams((2, 2, 44100, 0, "NONE", ""))
                 stream.writeframes((b"\x00\x40" * 128 + b"\x00\xc0" * 128) * 384)
-            player = MpvPlayer("alsa/plughw", directory, timeout=5)
-            try:
-                with patch.dict(os.environ, ALSA_CONFIG_PATH=str(config)):
-                    await player.start()
-                await player.set_volume(10)
-                await player.load(str(media), "low-volume")
-                # ALSA's null slave can drain the file before play() samples the live state.
-                await player._command(["set_property", "pause", False])
-                event = await asyncio.wait_for(player.events.get(), 8)
-                self.assertEqual((event.kind, event.run_id), ("eof", "low-volume"))
-            finally:
-                await player.close()
-            samples = struct.iter_unpack("<h", capture.read_bytes())
-            peak = max(abs(sample) for (sample,) in samples)
-            # Half-scale signal with mpv's cubic gain at 10% is about 16 S16 counts.
-            self.assertGreater(peak, 8)
-            self.assertLess(peak, 32)
+
+            for volume in (10, 0):
+                with self.subTest(volume=volume):
+                    capture = root / f"capture-{volume}.s16"
+                    config = root / "alsa.conf"
+                    config.write_text(
+                        "pcm.null { type null }\n"
+                        "pcm.plughw {\n"
+                        "    @args [ CARD DEV ]\n"
+                        "    @args.CARD { type string }\n"
+                        "    @args.DEV { type integer default 0 }\n"
+                        "    type plug\n"
+                        "    slave { pcm capture format S16_LE rate 48000 channels 2 }\n"
+                        "}\n"
+                        f'pcm.capture {{ type file slave.pcm null file "{capture}" format raw }}\n',
+                        encoding="utf-8",
+                    )
+                    player = MpvPlayer("alsa/plughw:CARD=Lab,DEV=0", directory, timeout=5)
+                    try:
+                        with patch.dict(os.environ, ALSA_CONFIG_PATH=str(config)):
+                            await player.start()
+                        await player.set_volume(volume)
+                        await player.load(str(media), "volume-test")
+                        # ALSA's null slave can drain the file before play() samples the live state.
+                        await player._command(["set_property", "pause", False])
+                        event = await asyncio.wait_for(player.events.get(), 8)
+                        self.assertEqual((event.kind, event.run_id), ("eof", "volume-test"))
+                    finally:
+                        await player.close()
+                    pcm = capture.read_bytes()
+                    # Require at least one second of stereo S16, including when muted.
+                    self.assertGreaterEqual(len(pcm), 48000 * 2 * 2)
+                    peak = max(abs(sample) for (sample,) in struct.iter_unpack("<h", pcm))
+                    if volume == 0:
+                        self.assertEqual(peak, 0)
+                    else:
+                        # Half-scale signal with mpv's cubic gain at 10% is about 16 S16 counts.
+                        self.assertGreater(peak, 8)
+                        self.assertLess(peak, 32)
 
     async def test_real_process_load_seek_and_eof(self):
         # Null audio validates process/IPC, never claims USB output or audible sound.
