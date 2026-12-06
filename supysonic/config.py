@@ -142,7 +142,7 @@ class DefaultConfig:
         "discovery_model": "gpt-6.2-sol",
         "avatar_generation_enabled": True,
         "daily_avatar_username": "",
-        "daily_avatar_subject": "a music listener wearing headphones",
+        "daily_avatar_subject": "an adult music listener",
         "daily_selection_enabled": False,
         "profile_refresh_interval_seconds": 21600,
         "profile_batch_size": 2,

@@ -1,4 +1,4 @@
-"""On-demand, budgeted image generation for the web avatar editor."""
+"""Budgeted image generation for manual and daily account avatars."""
 
 import base64
 import json
@@ -44,6 +44,12 @@ def generate_avatar(config, style: str, description: str) -> bytes:
         "One clear central motif, legible at 56px and within a circular crop. "
         f"No lettering or logos. The visual theme is: {description.strip()}"
     )
+    return request_avatar_image(config, prompt)
+
+
+def request_avatar_image(config, prompt: str) -> bytes:
+    if not generation_enabled(config):
+        raise AvatarGenerationError("disabled")
     settings = recommendation_settings(config)
     try:
         credentials = get_track_metadata_llm_config(SimpleNamespace(TRACK_METADATA_LLM=settings))

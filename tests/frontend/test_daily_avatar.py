@@ -8,7 +8,8 @@ from PIL import Image
 
 from supysonic.account_avatars import account_avatar_path, avatar_png, publish_avatar
 from supysonic.avatar_generation import AvatarGenerationError, ENDPOINT
-from supysonic.daily_avatar import rotate_daily_avatar
+from supysonic.avatar_listening import AvatarListeningShift
+from supysonic.daily_avatar import build_daily_avatar_prompt, rotate_daily_avatar
 from supysonic.db import User, close_connection
 from .frontendtestbase import FrontendTestBase
 
@@ -20,7 +21,8 @@ class DailyAvatarTests(FrontendTestBase):
         self.config["BASE"] = dict(self.config["BASE"], tempdatafolder=self.config["WEBAPP"]["cache_dir"])
         self.config["RECOMMENDATION_AGENT"] = dict(
             self.config["RECOMMENDATION_AGENT"], enabled=True, provider="openai",
-            api_base_url=ENDPOINT, daily_avatar_username="bob", daily_avatar_subject="male listener",
+            api_base_url=ENDPOINT, profile_enabled=True, daily_avatar_username="bob",
+            daily_avatar_subject="an adult male music listener wearing headphones",
         )
         self.user = User.get(User.name == "bob")
         self.current = account_avatar_path(self.config, self.user)
@@ -29,7 +31,7 @@ class DailyAvatarTests(FrontendTestBase):
         self.draw.return_value = self.png("blue")
 
     def enter_draw(self):
-        mock = patch("supysonic.daily_avatar.generate_avatar")
+        mock = patch("supysonic.daily_avatar.request_avatar_image")
         self.addCleanup(mock.stop)
         return mock.start()
 
@@ -43,11 +45,20 @@ class DailyAvatarTests(FrontendTestBase):
         previous = avatar_png(self.png("red"))
         publish_avatar(self.current, data=previous)
         self.assertEqual(rotate_daily_avatar(self.config, self.morning - timedelta(seconds=1)), "idle")
-        with patch("supysonic.daily_avatar.build_profile_home",
-                   return_value={"moods": [{"value": "gentle"}], "tags": [{"value": "piano"}]}):
+        with patch("supysonic.daily_avatar.build_avatar_listening_shift", return_value=AvatarListeningShift(
+            moods=("gentle", "wistful"), scenes=("late evening",), track_title="Low sun",
+        )) as listening, patch("supysonic.daily_avatar.get_cached_openai_profile", return_value={
+            "summary": "Warm and nostalgic", "recentTrend": "Quieter than usual", "stale": False,
+        }) as profile:
             self.assertEqual(rotate_daily_avatar(self.config, self.morning), "applied")
-        self.assertIn("male listener", self.draw.call_args.args[2])
-        self.assertIn("gentle, piano", self.draw.call_args.args[2])
+        listening.assert_called_once_with(self.user)
+        profile.assert_called_once_with(self.user)
+        prompt = self.draw.call_args.args[1]
+        for value in ("adult male music listener", "Warm and nostalgic", "Quieter than usual",
+                      "gentle", "wistful", "late evening", "Low sun"):
+            self.assertIn(value, prompt)
+        self.assertNotIn("wearing headphones", prompt)
+        self.assertIn("Avoid headphones, earbuds", prompt)
         self.assertEqual(rotate_daily_avatar(self.config, self.morning + timedelta(hours=15)), "idle")
         self.draw.assert_called_once()
         history = self.current.parent / "history" / self.current.stem
@@ -63,6 +74,19 @@ class DailyAvatarTests(FrontendTestBase):
         self.config["RECOMMENDATION_AGENT"]["daily_avatar_username"] = ""
         self.assertEqual(rotate_daily_avatar(self.config, self.morning + timedelta(days=2)), "idle")
         self.assertEqual(self.draw.call_count, 2)
+
+    def test_art_direction_rotates_with_missing_listening_data(self):
+        with patch("supysonic.daily_avatar.get_cached_openai_profile", return_value=None):
+            empty = [build_daily_avatar_prompt(self.config, self.user, self.morning.date() + timedelta(days=i))
+                     for i in range(7)]
+        self.assertEqual(len(set(empty)), 7)
+        self.assertTrue(all("adult male music listener" in prompt for prompt in empty))
+        with patch("supysonic.daily_avatar.get_cached_openai_profile", return_value={
+            "summary": "Warm and nostalgic", "recentTrend": "Old trend", "stale": True,
+        }):
+            stale = build_daily_avatar_prompt(self.config, self.user, self.morning.date())
+        self.assertIn("Warm and nostalgic", stale)
+        self.assertNotIn("Old trend", stale)
 
     def test_network_failure_retries_after_30_minutes_and_archives_same_day(self):
         previous = avatar_png(self.png("red"))

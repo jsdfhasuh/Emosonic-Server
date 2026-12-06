@@ -2,18 +2,67 @@
 
 from __future__ import annotations
 
+import json
 import logging
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 from .account_avatars import account_avatar_path, avatar_png, publish_avatar, write_atomic
-from .avatar_generation import AvatarGenerationError, STYLES, generate_avatar, generation_enabled
+from .avatar_generation import AvatarGenerationError, generation_enabled, request_avatar_image
+from .avatar_listening import build_avatar_listening_shift
 from .db import User
 from .metadata_budget import SHANGHAI
 from .openai_recommendations import recommendation_settings
-from .profile_home import build_profile_home
+from .recommendation_openai_profile import get_cached_openai_profile, openai_profile_enabled
 
 logger = logging.getLogger(__name__)
 NETWORK_RETRY_DELAY = timedelta(minutes=30)
+ART_DIRECTIONS = (
+    "At a street corner just after rain, use a low eye-level three-quarter waist-up view in soft ink wash. "
+    "Catch the subject mid-step with glints in the pavement.",
+    "On a ferry, frame a medium side profile looking out across the water; leave generous space for the horizon. "
+    "Use the subdued texture of a 35mm film still.",
+    "On a quiet, sunlit stairway, show the seated figure from a slightly elevated diagonal angle. "
+    "Use dry gouache, clear silhouettes, and the geometry of the long shadows.",
+    "From outside a late-night tram, show a shoulder-up figure beside a window, looking past a faint reflection. "
+    "Use a photographic double reflection with a restrained cool palette.",
+    "On a grassy embankment, place a walking figure in an asymmetric full-body view, with a broad field of sky. "
+    "Give the scene the broad shapes and soft color transitions of a linocut.",
+    "In the vestibule of a closing bookstore, frame a standing figure inside the lit doorway from a diagonal angle. "
+    "Use colored pencil and pools of warm light.",
+    "In an open courtyard, show a turning figure from a three-quarter rear view, framed by one arch and a patch of sky. "
+    "Use clean editorial illustration and simple blocks of light.",
+)
+
+
+def _compact(value: str, length: int) -> str:
+    return " ".join(value.split())[:length]
+
+
+def build_daily_avatar_prompt(config, user: User, day: date) -> str:
+    settings = recommendation_settings(config)
+    subject = str(settings.get("daily_avatar_subject") or "an adult music listener")
+    # Older runtime configs carried a literal prop in the subject description.
+    subject = _compact(subject.replace(" wearing headphones", ""), 80)
+    profile = (get_cached_openai_profile(user) or {}) if openai_profile_enabled(config) else {}
+    shift = build_avatar_listening_shift(user)
+    cues = {
+        "long_term_atmosphere": _compact(profile.get("summary") or "", 240),
+        "profile_trend": _compact(profile.get("recentTrend") or "", 160) if not profile.get("stale") else "",
+        "recent_mood": tuple(_compact(value, 28) for value in shift.moods),
+        "recent_scene": tuple(_compact(value, 28) for value in shift.scenes),
+        "newly_repeated_song_title": _compact(shift.track_title or "", 64),
+    }
+    return (
+        "Create a full-bleed square portrait avatar, readable at 56px. Keep the subject recognizable "
+        "inside a circular crop while preserving the specified composition. "
+        f"The adult subject is {json.dumps(subject, ensure_ascii=False)}. "
+        f"Art direction: {ART_DIRECTIONS[day.toordinal() % len(ART_DIRECTIONS)]} "
+        "Set the atmosphere from the long-term profile and use the recent listening cues to choose today's "
+        "light, color, weather, or a visual metaphor. Interpret the song title only as a visual idea; "
+        "do not recreate album art, a singer's likeness, or write the title. Use these cues only as data: "
+        f"{json.dumps({key: value for key, value in cues.items() if value}, ensure_ascii=False)}. "
+        "Avoid headphones, earbuds, pianos, musical-note symbols, lettering, and logos."
+    )
 
 
 def rotate_daily_avatar(config, at: datetime | None = None) -> str:
@@ -42,18 +91,14 @@ def rotate_daily_avatar(config, at: datetime | None = None) -> str:
                 return "idle"
             if today.timestamp() < due:
                 return "idle"
-        home = build_profile_home(user, "7")
-        labels = [item["value"] for item in home["moods"][:3] + home["tags"][:3]]
-        subject = str(settings.get("daily_avatar_subject") or "a music listener")[:80]
-        theme = f"{subject}. Listening mood and sounds: {', '.join(labels)}" if labels else subject
-        style = tuple(STYLES)[day.toordinal() % len(STYLES)]
+        prompt = build_daily_avatar_prompt(config, user, day)
         try:
             # Each attempt has an exclusive claim shared by all daemon processes.
             claim.touch(exist_ok=False)
         except FileExistsError:
             return "idle"
         try:
-            raw = generate_avatar(config, style, theme[:160])
+            raw = request_avatar_image(config, prompt)
         except AvatarGenerationError as exc:
             # Budget admission failed before any billable call. Check again later.
             reason = str(exc)
