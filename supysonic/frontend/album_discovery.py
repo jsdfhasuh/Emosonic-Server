@@ -6,7 +6,9 @@ from flask import abort, current_app, flash, redirect, render_template, request,
 
 from ..album_discovery_daily import album_discovery_metrics
 from ..album_discovery_service import AlbumDiscoveryError, AlbumDiscoveryService
-from ..album_discovery_settings import AlbumDiscoverySettingsError, album_discovery_target_user
+from ..album_discovery_settings import (
+    AlbumDiscoverySettingsError, album_discovery_target_user, load_album_discovery_settings,
+)
 from . import frontend
 
 
@@ -52,6 +54,14 @@ def album_discovery_index():
     preview = metrics = error = None
     tracked = ()
     try:
+        if load_album_discovery_settings(current_app.config).storefront == "tr":
+            from ..regional_discovery import preview_status
+            report = preview_status(current_app.config, request.user, request_preview=generate)
+            response = current_app.make_response(render_template(
+                "regional_discovery.html", report=report, csrf_token=_csrf_token(),
+            ))
+            response.headers["Cache-Control"] = "no-store"
+            return response
         service = AlbumDiscoveryService.from_config(current_app.config, with_catalog=generate)
         preview = service.preview(request.user, generate=generate)
         metrics = album_discovery_metrics(request.user, service.library_key)
@@ -74,6 +84,8 @@ def album_discovery_confirm(preview_id: UUID):
     if len(selected) != 1:
         abort(400)
     try:
+        if load_album_discovery_settings(current_app.config).storefront == "tr":
+            abort(409)
         result = AlbumDiscoveryService.from_config(current_app.config).confirm(
             request.user, preview_id, selected[0],
             representative_song_id=request.form.get("representative_song_id"),

@@ -20,6 +20,7 @@ class AlbumDiscoverySettingsError(ValueError):
 class AlbumDiscoverySettings:
     max_albums_per_day: int = 1
     auto_submit: bool = False
+    storefront: str = "cn"
 
 
 @dataclass(frozen=True)
@@ -157,4 +158,10 @@ def load_album_discovery_settings(
     auto_submit = discovery.get("autoSubmit", defaults.auto_submit)
     if not isinstance(auto_submit, bool):
         raise AlbumDiscoverySettingsError("aiDiscovery.autoSubmit must be a boolean.")
-    return AlbumDiscoverySettings(max_albums_per_day=max_albums, auto_submit=auto_submit)
+    storefront = discovery.get("storefront", "cn")
+    if storefront not in ("cn", "tr"):
+        raise AlbumDiscoverySettingsError("aiDiscovery.storefront must be cn or tr.")
+    if storefront == "tr":
+        # Turkish discovery is a preview. Even stale CN submission flags cannot reserve a slot.
+        return AlbumDiscoverySettings(0, False, storefront)
+    return AlbumDiscoverySettings(max_albums, auto_submit, storefront)

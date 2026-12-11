@@ -87,6 +87,53 @@ class AlbumDiscoveryFrontendTestCase(FrontendTestBase):
             self.assertEqual(self.client.get(url).status_code, 404)
             self.assertEqual(self.client.post(confirm, data={"csrf": token, "album_id": "101"}).status_code, 404)
 
+    def test_turkish_preview_is_manual_and_rejects_old_confirmations(self) -> None:
+        from supysonic.album_discovery_settings import load_album_discovery_settings
+        from supysonic.daemon.server import Daemon
+        from supysonic.regional_discovery import run_requested_preview
+
+        url = "/recommendations/discovery"
+        self._login("alice", "Alic3")
+        with self.app_context():
+            config = current_app.config
+            path = Path(config["ALBUM_DISCOVERY"]["library_root"]) / "settings.json"
+            path.write_text('{"aiDiscovery":{"storefront":"tr","autoSubmit":true,"maxAlbumsPerDay":13}}')
+            config["ALBUM_DISCOVERY"]["settings_file"] = str(path)
+            settings = load_album_discovery_settings(config)
+            self.assertFalse(settings.auto_submit)
+            self.assertEqual(settings.max_albums_per_day, 0)
+
+        ready = {"status": "ready", "as_of": "2026-12-11T15:00:00+08:00", "albums": [
+            {"album": "A test album", "artist": "A", "title": "B", "reason": "listening",
+             "track_count": 5, "evidence": ["A", "C"]},
+        ]}
+        with patch.object(AlbumDiscoveryService, "from_config", side_effect=AssertionError), patch(
+                "supysonic.regional_discovery.generate_preview", return_value=ready) as generate:
+            page = self.client.get(url)
+            self.assertEqual(page.headers["Cache-Control"], "no-store")
+            self.assertIn("土耳其区专辑预演", page.data)
+            self.assertEqual(self.client.post(url).status_code, 403)
+            with self.client.session_transaction() as session:
+                token = session["album_discovery_csrf"]
+            old = url + "/00000000-0000-0000-0000-000000000001/confirm"
+            self.assertEqual(self.client.post(old, data={"csrf": token, "album_id": "101"}).status_code, 409)
+            self.assertIn("已排队", self.client.post(url, data={"csrf": token}).data)
+            self.client.post(url, data={"csrf": token})
+            generate.assert_not_called()
+            with self.app_context():
+                daemon = Daemon(config)
+                self.assertEqual(daemon._Daemon__run_bilibili_discovery()["status"], "paused")
+                self.assertEqual(daemon._Daemon__reconcile_album_discovery()["status"], "paused")
+                self.assertEqual(daemon._Daemon__run_album_discovery()["status"], "ready")
+                self.assertEqual(run_requested_preview(config)["status"], "paused")
+            generate.assert_called_once()
+            self.assertIn("A test album", self.client.get(url).data)
+            self.assertEqual(db.AlbumDiscoveryOrder.select().count(), 0)
+            self.assertEqual(db.AlbumDiscoveryPreview.select().count(), 0)
+            self._logout()
+            self._login("bob", "B0b")
+            self.assertEqual(self.client.get(url).status_code, 404)
+
     def test_preview_shows_candidates_when_model_abstains(self) -> None:
         url = "/recommendations/discovery"
         self._login("alice", "Alic3")

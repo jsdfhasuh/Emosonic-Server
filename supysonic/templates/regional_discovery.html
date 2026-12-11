@@ -1,0 +1,48 @@
+{% extends "layout.html" %}
+{% block title %}土耳其区专辑预演 · Emosonic Server{% endblock %}
+{% block document_title_en %}Türkiye album preview · Emosonic Server{% endblock %}
+{% block document_title_zh %}土耳其区专辑预演 · Emosonic Server{% endblock %}
+{% block page_title %}<span data-i18n-en="Türkiye album preview" data-i18n-zh="土耳其区专辑预演">土耳其区专辑预演</span>{% endblock %}
+{% block body %}
+<div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3">
+  <p class="mb-0">近 30 天的听歌和 B 站记录 · 自动派单已暂停</p>
+  {% if report.status in ("pending", "running") %}
+    <a class="btn btn-outline-primary" href="{{ url_for('frontend.album_discovery_index') }}">刷新进度</a>
+  {% else %}
+    <form method="post">
+      <input type="hidden" name="csrf" value="{{ csrf_token }}">
+      <button type="submit" class="btn btn-primary">重新预演</button>
+    </form>
+  {% endif %}
+</div>
+{% if report.status == "ready" %}
+  <p class="text-muted">截至 {{ report.as_of[:16] | replace("T", " ") }}（上海时间） · {{ report.plays }} 次播放 · {{ report.events }} 条观看记录</p>
+  <p>{{ report.seed_count }} 首种子曲 · {{ report.style_count }} 种风格 · {{ report.pool_size }} 个候选 · 选出 {{ report.total_ranked or report.albums | length }} 个发行版本{% if report.total_ranked %}，显示前 {{ report.albums | length }} 个{% endif %}</p>
+  {% if report.partial %}<p class="alert alert-warning">部分目录查询未完成，结果仅覆盖本轮查到的条目。</p>{% endif %}
+  {% if report.albums %}
+  <div class="table-responsive">
+    <table class="table align-middle">
+      <thead><tr><th>歌手与发行版本</th><th>代表曲</th><th>推荐依据</th><th>土区曲目</th></tr></thead>
+      <tbody>
+      {% for item in report.albums %}
+        <tr>
+          <td><strong>{{ item.album }}</strong><br>{{ item.album_artist or item.artist }}</td>
+          <td>{{ item.title }}</td>
+          <td>{% if item.reason == "style" %}{{ item.evidence[0] }} · {{ item.evidence[1:] | join("、") }}
+              {% elif item.reason == "bilibili_artist" %}B 站 · {{ item.evidence[0] }}（{{ item.evidence[1] }} 天）
+              {% else %}{{ "B 站" if item.reason == "bilibili_song" else "听歌" }} · {{ item.evidence[0] }}《{{ item.evidence[1] }}》{% endif %}</td>
+          <td>{{ item.track_count }} 首{% if item.video_count %} + {{ item.video_count }} 个 MV{% endif %}{% if item.status == "partial" %} · 待核实{% elif item.status == "complete" %} · 已核对{% endif %}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+{% elif report.status in ("pending", "running") %}
+  <p role="status">{{ "已排队，等待后台开始预演。" if report.status == "pending" else "正在核对曲库和土耳其区目录，稍后可刷新进度。" }}</p>
+{% elif report.status == "unavailable" %}
+  <p class="alert alert-warning">本次预演未完成，请稍后重试。</p>
+{% else %}
+  <p>还没有土耳其区预演记录。</p>
+{% endif %}
+{% endblock %}

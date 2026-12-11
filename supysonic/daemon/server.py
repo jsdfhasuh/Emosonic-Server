@@ -256,14 +256,19 @@ class Daemon:
         from ..bilibili_discovery.service import run_bilibili_discovery
 
         try:
+            if load_album_discovery_settings(self.__config).storefront == "tr":
+                return {"status": "paused"}
             return run_bilibili_discovery(self.__config)
-        except BilibiliDiscoverySettingsError:
+        except (BilibiliDiscoverySettingsError, AlbumDiscoverySettingsError):
             logger.warning("Bilibili discovery scheduling unavailable: invalid settings")
             return {"status": "unavailable"}
 
     def __run_album_discovery(self) -> dict:
         try:
             settings = load_album_discovery_settings(self.__config)
+            if settings.storefront == "tr":
+                from ..regional_discovery import run_requested_preview
+                return run_requested_preview(self.__config)
             if not settings.auto_submit:
                 return {"status": "paused"}
             return AlbumDiscoveryService.from_config(self.__config).run_nightly()
@@ -273,6 +278,9 @@ class Daemon:
 
     def __reconcile_album_discovery(self) -> dict:
         try:
+            # Reconciliation can retry a pending submission, even with zero new slots.
+            if load_album_discovery_settings(self.__config).storefront == "tr":
+                return {"status": "paused"}
             return AlbumDiscoveryService.from_config(
                 self.__config, with_catalog=False
             ).reconcile_orders()
