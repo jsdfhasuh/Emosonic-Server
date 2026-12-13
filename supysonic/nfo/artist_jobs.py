@@ -91,7 +91,11 @@ def _discover(config, album_ids: set) -> int:
                 samples.setdefault(name, track)
                 albums[name].add(track.album_id)
     # Ask only about artist names. A suggestion has no authority to create an artist.
-    artists = {str(i): name for i, name in enumerate(samples, 1) if _unique(name)}
+    artists = {}
+    for i, name in enumerate(samples, 1):
+        artist = _unique(name)
+        if artist and not artist.aliases.exists():
+            artists[str(i)] = name
     if not artists:
         return 0
     proposed = propose_names(config, artists)

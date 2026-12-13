@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional, Tuple, TYPE_CHECKING
 from ..db import Album, AlbumArtist, Folder, Track, TrackArtist
 from ..nfo.nfo import NfoHandler
 from .scanner_lookup import findArtist
+from .scanner_persist import match_nfo_track
 from .scanner_relations import recordAlbumArtists, recordTrackArtists
 from .scanner_trace import logTrace
 
@@ -105,26 +106,19 @@ def _renowAlbumMetadata(
             scanner,
             nfoArtists,
             albumElement.name,
-            main_artist=albumElement.artist,
+            main_artist=albumElement.artist, existing=albumElement,
         )
         albumElement.save()
 
 
 def _validateTrackNumbers(allTracks: List[Track], logger: logging.Logger) -> bool:
-    existNums = []
-    for dbTrack in allTracks:
-        if dbTrack.disc is None or dbTrack.number is None:
-            logger.warning(
-                f"Track {dbTrack.path} has no disc or track number, skip renow artist"
-            )
+    positions = set()
+    for track in allTracks:
+        identity = (track.disc, track.number, track.title)
+        if not track.disc or not track.number or identity in positions:
+            logger.warning("Ambiguous track identity, skipping NFO refresh")
             return False
-        if dbTrack.number not in existNums:
-            existNums.append((dbTrack.disc, dbTrack.number))
-        else:
-            logger.warning(
-                f"Track {dbTrack.path} has duplicate disc and track number, skip renow artist"
-            )
-            return False
+        positions.add(identity)
     return True
 
 
@@ -135,16 +129,10 @@ def _renowTrackArtists(
     logger: logging.Logger,
 ) -> None:
     nfoTracks = nfoData.get("album", {}).get("track", [])
-    dbTracks = Track.select().where(Track.album == albumElement.id)
-    for nfoTrack in nfoTracks:
-        dbTrack = dbTracks.where(
-            (Track.disc == nfoTrack.get("cdnum"))
-            & (Track.number == nfoTrack.get("position"))
-        ).first()
-        if not dbTrack:
+    for track in albumElement._nfo_folder_tracks:
+        nfoTrack = match_nfo_track(nfoTracks, track.disc, track.number, track.title)
+        if not nfoTrack:
             continue
-
-        track = dbTrack
         if not nfoTrack.get("artist"):
             continue
         track.artist = findArtist(scanner, nfoTrack["artist"][0])
@@ -171,6 +159,10 @@ def renowAlbumByNfo(scanner: Scanner, path: str, logger: logging.Logger) -> None
         return
 
     albumElement = trackElement.album
+    if any(t.album != albumElement for t in allTracks):
+        logger.warning("Multiple albums in folder, skipping NFO refresh")
+        return
+    albumElement._nfo_folder_tracks = allTracks
     _renowAlbumMetadata(scanner, albumElement, nfoData, logger)
     if not _validateTrackNumbers(allTracks, logger):
         logTrace(

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+import re
+
 from peewee import IntegrityError
 from typing import Iterable, List, Optional, Tuple, TYPE_CHECKING, Union
 
@@ -21,11 +24,41 @@ def _normalize_artist_names(scanner: Scanner, artists: Iterable[Optional[str]]) 
     return artist_names
 
 
+def edition_directory(path: str) -> Path:
+    directory = Path(path).parent
+    if re.fullmatch(r"(?:cd|disc)\s*\d{1,3}", directory.name, re.I):
+        return directory.parent
+    return directory
+
+
+def _album_for_file(name: str, artist: Artist, path: str) -> Tuple[Album, bool]:
+    # A single edition may span CD1/CD2. Distinct release directories must not merge.
+    directory = edition_directory(path)
+    matches = Album.select().where(Album.name == name, Album.artist == artist)
+    by_directory, empty = [], []
+    for album in matches:
+        paths = [row[0] for row in album.tracks.select(Track.path).tuples()]
+        if path in paths:
+            return album, False
+        if not paths:
+            empty.append(album)
+        elif any(edition_directory(p) == directory for p in paths):
+            by_directory.append(album)
+    if len(by_directory) == 1:
+        return by_directory[0], False
+    if not by_directory and len(empty) == 1:
+        return empty[0], False
+    if len(by_directory) > 1:
+        raise ValueError("Multiple matching albums in the same release directory")
+    return Album.create(name=name, artist=artist), True
+
+
 def recordAlbumArtists(
     scanner: Scanner,
     artists: Iterable[Optional[str]],
     album: str,
     main_artist: Optional[Union[Artist, str]] = None,
+    *, path: Optional[str] = None, existing: Optional[Album] = None,
 ) -> Tuple[List[AlbumArtist], Album, Artist]:
     artist_names = _normalize_artist_names(scanner, artists)
     with Artist._meta.database.atomic():
@@ -38,7 +71,12 @@ def recordAlbumArtists(
         else:
             main = findArtist(scanner, main_artist)
 
-        album_row, created = Album.get_or_create(name=album, artist=main)
+        if existing is not None:
+            album_row, created = existing, False
+        elif path is not None:
+            album_row, created = _album_for_file(album, main, path)
+        else:
+            album_row, created = Album.get_or_create(name=album, artist=main)
         if created:
             scanner.stats().added.albums += 1
             rememberNewAlbum(scanner, album_row)

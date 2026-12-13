@@ -91,7 +91,7 @@ def resolveAlbumContext(
     artists = album_section.get("artist", []) or raw_artists or raw_albumartists or ["unknown"]
     if album_section.get("artist"):
         album_artists = list(dict.fromkeys([*album_artists, *album_section["artist"]]))
-    _, album_id, _ = recordAlbumArtists(scanner, album_artists, sanitizeString(tag.album))
+    _, album_id, _ = recordAlbumArtists(scanner, album_artists, sanitizeString(tag.album), path=path)
     trace_context = {
         "album_artists": album_artists,
         "album_artist_source": "fallback unknown",

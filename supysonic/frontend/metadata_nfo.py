@@ -7,6 +7,7 @@ from typing import Dict, List, Optional, Protocol
 
 from ..db import Album, AlbumReviewTask, Track
 from ..nfo.nfo import NfoHandler
+from ..scanner_func.scanner_persist import match_nfo_track
 from ..nfo.artist_credits import album_data, album_nfo_path
 
 
@@ -48,19 +49,17 @@ def mergeReviewAlbumNfo(existingData: Dict[str, object], reviewData: Dict[str, o
     reviewAlbum = dict(reviewData.get("album", {}))
     existingTracks = _normalizeTrackList(mergedAlbum.get("track"))
     reviewTracks = _normalizeTrackList(reviewAlbum.get("track"))
-    existingTrackMap = {
-        (str(track.get("cdnum")), str(track.get("position"))): dict(track)
-        for track in existingTracks
-    }
-
     for key in ("title", "year", "albumartist", "artist"):
         mergedAlbum[key] = reviewAlbum.get(key)
 
     mergedAlbum["track"] = []
     for index, reviewTrack in enumerate(reviewTracks):
-        trackKey = (str(reviewTrack.get("cdnum")), str(reviewTrack.get("position")))
-        mergedTrack = dict(existingTrackMap.get(trackKey, {}))
-        if not mergedTrack and index < len(existingTracks):
+        matched = match_nfo_track(
+            existingTracks, int(reviewTrack.get("cdnum") or 1),
+            int(reviewTrack.get("position") or 1), reviewTrack.get("title", ""),
+        )
+        mergedTrack = dict(matched or {})
+        if not matched and index < len(existingTracks) and not existingTracks[index].get("position"):
             mergedTrack = dict(existingTracks[index])
         mergedTrack.update(reviewTrack)
         mergedAlbum["track"].append(mergedTrack)
