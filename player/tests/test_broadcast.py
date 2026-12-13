@@ -168,6 +168,98 @@ class BroadcastTests(unittest.IsolatedAsyncioTestCase):
             else:
                 self.assertEqual(result['appliedBroadcastRevision'], rev + 1)
 
+    async def test_slow_join_reuses_paused_media_only_on_fresh_progress(self):
+        stamp = 100000
+        self.wire.server_time_ms = lambda: stamp
+        load = self.engine.load
+        async def slow_load(*args, **kwargs):
+            nonlocal stamp
+            await load(*args, **kwargs)
+            stamp += 1615
+        self.engine.load = AsyncMock(side_effect=slow_load)
+        self.engine.play = AsyncMock(wraps=self.engine.play)
+        self.engine.seek = AsyncMock(wraps=self.engine.seek)
+        start = self.event('start', 1, lead=250, positionMs=5000, playbackRate=1.)
+        start['payload']['serverTimeMs'] = stamp
+        await self.b.on_event(start)
+        prepared = self.engine.run
+        self.assertIsNotNone(prepared)
+        await self.b.on_event(self.event('progress', 2, lead=-1200, playbackRate=1.))
+        self.assertEqual(len(self.wire.emitted), 2)
+        for i, result in enumerate(self.wire.emitted, 1):
+            self.assertEqual((result['executionStatus'], result['errorCode']),
+                             ('failed', 'effective_at_missed'))
+            self.assertEqual((result['failedBroadcastRevision'], result['lastAppliedBroadcastRevision']), (i, 0))
+            self.assertNotIn('positionMs', result)
+        self.assertEqual(self.b.status()['lastApplied'], 0)
+        self.assertNotIn('mirrorState', self.b.status())
+        self.assertTrue(self.engine.sample['paused'])
+        self.engine.play.assert_not_awaited()
+        stamp = 104000
+        await self.b.on_event(self.event('progress', 3, lead=-100, positionMs=9000, playbackRate=1.))
+        self.engine.load.assert_awaited_once()
+        self.engine.seek.assert_awaited_once_with(9100)
+        self.engine.play.assert_awaited_once()
+        self.assertEqual(self.engine.run, prepared)
+        self.assertEqual(self.wire.emitted[-1]['appliedBroadcastRevision'], 3)
+        self.assertEqual(self.b.status()['mirrorState'], 'playing')
+        self.assertIsNone(self.b.error)
+
+    async def test_slow_seek_during_join_cannot_reuse_another_occurrence(self):
+        stamp = 100000
+        self.wire.server_time_ms = lambda: stamp
+        queue = ['mirror', 'mirror']
+        await self.b.on_event(self.event('start', 1, queueSongIds=queue, state='paused'))
+        run = self.b.run
+        seek = self.engine.seek
+        async def slow_seek(position):
+            nonlocal stamp
+            await seek(position)
+            stamp += 1200
+        self.engine.seek = slow_seek
+        await self.b.on_event(self.event('play', 2, queueSongIds=queue, positionMs=4000))
+        self.assertEqual(self.wire.emitted[-1]['errorCode'], 'effective_at_missed')
+        self.assertEqual(self.b.run, run)
+        self.assertNotIn('mirrorState', self.b.status())
+        self.assertTrue(self.engine.sample['paused'])
+        await self.b.on_event(self.event('playItem', 3, queueSongIds=queue, currentIndex=1))
+        self.assertNotEqual(self.b.run, run)
+        self.assertEqual(self.wire.emitted[-1]['appliedBroadcastRevision'], 3)
+        self.assertEqual(self.b.status()['mirrorQueueIndex'], 1)
+
+    async def test_terminal_supersedes_late_join_during_paused_run_check(self):
+        self.wire.server_time_ms = lambda: 100000
+        await self.b.on_event(self.event('start', 1, state='paused'))
+        checking, release = asyncio.Event(), asyncio.Event()
+        snapshot = self.engine.snapshot
+        async def delayed_snapshot():
+            checking.set()
+            await release.wait()
+            return await snapshot()
+        self.engine.snapshot = delayed_snapshot
+        async with asyncio.timeout(2):
+            late = asyncio.create_task(self.b.on_event(self.event('play', 2, lead=-1400)))
+            await checking.wait()
+            changed = self.b.changed
+            stop = asyncio.create_task(self.b.on_event(self.event('stop', 3)))
+            await changed.wait()
+            release.set()
+            await asyncio.gather(late, stop)
+        self.assertEqual([p['appliedBroadcastRevision'] for p in self.wire.emitted], [1, 3])
+        self.assertTrue(self.wire.emitted[-1]['restoreCompleted'])
+        self.assertIsNone(self.b.run)
+        self.assertEqual(self.engine.loads[-1][0], 'https://music.test/first')
+        self.assertTrue(self.engine.sample['paused'])
+
+    async def test_expired_play_cannot_keep_unverified_paused_media(self):
+        self.wire.server_time_ms = lambda: 100000
+        await self.b.on_event(self.event('start', 1, state='paused'))
+        self.engine.sample['run_id'] = 'unrelated'
+        await self.b.on_event(self.event('play', 2, lead=-1400))
+        self.assertEqual(self.wire.emitted[-1]['errorCode'], 'effective_at_missed')
+        self.assertIsNone(self.b.run)
+        self.assertIsNone(self.engine.run)
+
     async def test_expired_progress_keeps_the_playing_run_until_fresh_delivery(self):
         stamp = 100000
         self.wire.server_time_ms = lambda: stamp

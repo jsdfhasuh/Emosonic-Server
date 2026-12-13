@@ -293,15 +293,18 @@ class Broadcast:
             async with self.player.lock:
                 if not current():
                     return True
-                keep_playing = (action == 'broadcast.progress' and error == 'effective_at_missed'
+                missed = error == 'effective_at_missed'
+                keep_playing = (missed and action == 'broadcast.progress'
                                 and await self._still_playing_progress_target(p, previous_run))
+                keep_prepared = (missed and not keep_playing and current()
+                                 and await self._prepared_for_retry(p))
                 if not current():
                     return True
                 self.error = error
                 self._previous_progress = None
                 if not keep_playing:
                     self.mirror = {}
-                    if self.record.get('original') and (is_terminal or not self._run_ended):
+                    if not keep_prepared and self.record.get('original') and (is_terminal or not self._run_ended):
                         await self.player._safe_stop()
                         self._queue_item = self.run = None
                 result = {'executionStatus': 'failed', 'failedBroadcastRevision': revision, 'errorCode': error}
@@ -326,6 +329,19 @@ class Broadcast:
                 if current():
                     self.error = 'broadcast_feedback_unconfirmed'
         return True
+
+    async def _prepared_for_retry(self, p: dict) -> bool:
+        """Keep silent media across a missed deadline. Only a new delivery may start it."""
+        if (p['lifecycleState'] != 'active' or p['state'] != 'playing'
+                or self.run is None or self._run_ended
+                or self._queue_item != (p['currentIndex'], p['trackId'])):
+            return False
+        try:
+            sample = await self.player.engine.snapshot()
+        except MpvError:
+            return False
+        return (sample.get('run_id') == self.run and sample.get('paused') is True
+                and sample.get('buffering') is False and sample.get('position_ms') is not None)
 
     async def _still_playing_progress_target(self, p, previous_run):
         """A missed calibration alone does not invalidate a healthy, unchanged mirror."""
