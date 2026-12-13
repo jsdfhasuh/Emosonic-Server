@@ -223,6 +223,12 @@ class Daemon:
             enabled=self.__config.DAEMON.get("track_metadata_enrichment", False),
         )
         self.__scheduler.register(
+            "artist-nfo",
+            self.__process_artist_nfo,
+            120,
+            enabled=True,
+        )
+        self.__scheduler.register(
             "openai-profile-refresh",
             self.__refresh_openai_profiles,
             self.__get_recommend_refresh_interval(),
@@ -319,6 +325,11 @@ class Daemon:
         finally:
             if opened:
                 close_connection()
+
+    def __process_artist_nfo(self):
+        from ..nfo.artist_jobs import process_pending
+
+        return process_pending(self.__config, self.__watcher)
 
     def __run_track_metadata_enrichment(self):
         provider_name = str(

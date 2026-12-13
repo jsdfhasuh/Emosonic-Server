@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, TYPE_CHECKING, Union
 
 import mediafile
 
 from ..db import Album, Track
+from ..nfo.artist_credits import album_nfo_path
 from .scanner_common import sanitizeString, tryLoadTag
 from .scanner_nfo import readNfo
 from .scanner_relations import recordAlbumArtists
@@ -73,7 +75,7 @@ def resolveAlbumContext(
     path: str,
     tag: mediafile.MediaFile,
 ) -> Tuple[Dict[str, Any], List[str], Album, Dict[str, Any]]:
-    album_info_path = os.path.join(os.path.dirname(path), "album.nfo")
+    album_info_path = str(album_nfo_path(Path(path).parent))
     nfo_data = readNfo(album_info_path)
     raw = getattr(tag, "mgfile", {})
     raw_artists = _coerceArtistList(raw.get("artist", [])) if hasattr(raw, "get") else []
@@ -87,6 +89,8 @@ def resolveAlbumContext(
     album_section = nfo_data.get("album", {})
     album_artists = album_section.get("albumartist", []) or raw_albumartists or raw_artists or ["unknown"]
     artists = album_section.get("artist", []) or raw_artists or raw_albumartists or ["unknown"]
+    if album_section.get("artist"):
+        album_artists = list(dict.fromkeys([*album_artists, *album_section["artist"]]))
     _, album_id, _ = recordAlbumArtists(scanner, album_artists, sanitizeString(tag.album))
     trace_context = {
         "album_artists": album_artists,

@@ -124,7 +124,7 @@ class SupysonicWatcherEventHandler(PatternMatchingEventHandler):
         _, ext = os.path.splitext(event.src_path)
         if ext in covers.EXTENSIONS:
             op |= FLAG_COVER
-        if NfoHandler.is_nfo_file(event.src_path):
+        if NfoHandler.is_nfo_file(event.src_path) or NfoHandler.is_nfo_file(event.dest_path):
             op |= FLAG_NFO
         self.queue.put(event.dest_path, op, src_path=event.src_path)
 

@@ -17,14 +17,16 @@ if TYPE_CHECKING:
 
 
 def _splitArtists(value: Optional[str]) -> List[str]:
-    return value.split(",") if value else []
+    values = value if isinstance(value, list) else [value]
+    return [part.strip() for name in values if isinstance(name, str)
+            for part in name.split(",") if part.strip()]
 
 
 def readNfo(nfoPath: str) -> Dict[str, Any]:
     if not os.path.exists(nfoPath):
         return {}
 
-    nfoData = NfoHandler.read(nfoPath)
+    nfoData = NfoHandler.read(nfoPath) or {}
     # Normalize artist-like fields to lists so later scan steps can treat
     # file-backed and folder-backed NFO data the same way.
     if "album" in nfoData:
@@ -143,7 +145,9 @@ def _renowTrackArtists(
             continue
 
         track = dbTrack
-        track.artist = albumElement.artist
+        if not nfoTrack.get("artist"):
+            continue
+        track.artist = findArtist(scanner, nfoTrack["artist"][0])
         TrackArtist.delete().where(TrackArtist.track_id == track).execute()
         recordTrackArtists(scanner, nfoTrack.get("artist"), track)
         track.save()

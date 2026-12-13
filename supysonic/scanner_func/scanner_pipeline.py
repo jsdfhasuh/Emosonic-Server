@@ -6,6 +6,7 @@ import logging
 import os
 from typing import TYPE_CHECKING, Union
 
+from ..db import Track
 from .scanner_file import (
     buildTrackData,
     getScanTargetInfo,
@@ -95,6 +96,10 @@ def processScanFile(scanner: Scanner, path_or_direntry: Union[str, os.DirEntry])
         return
 
     replaceTrackArtists(scanner, track_artists, track)
+    if isinstance(track, Track):
+        from ..nfo.artist_jobs import queue_album
+
+        queue_album(track.album_id, discover=True)
     album_section = nfo_data.get("album", {})
     tag_artists = track_data.pop("_tag_artists", [])
     track_artist_source = _getTrackArtistSource(nfo_data, track_data, track_artists, artists)

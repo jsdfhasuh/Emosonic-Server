@@ -3,7 +3,7 @@ from contextlib import nullcontext
 
 from PIL import Image
 
-from supysonic.db import AlbumArtist, TrackArtist, db
+from supysonic.db import AlbumArtist, Artist, TrackArtist, db
 from supysonic.tool import read_dict_from_json, write_dict_to_json
 
 
@@ -97,6 +97,9 @@ def assignPrimaryArtist(oldArtist, primaryArtist):
   transactionContext = db.atomic() if getattr(db, "obj", None) is not None else nullcontext()
 
   with transactionContext:
+    if isinstance(oldArtist, Artist):
+      from supysonic.nfo.artist_jobs import queue_artist
+      queue_artist(oldArtist)
     for album in list(oldArtist.albums):
       album.artist = resolvedPrimaryArtist
       album.save()

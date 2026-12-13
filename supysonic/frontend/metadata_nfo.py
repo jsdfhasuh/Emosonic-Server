@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import os
 import tempfile
+from pathlib import Path
 from typing import Dict, List, Optional, Protocol
 
 from ..db import Album, AlbumReviewTask, Track
 from ..nfo.nfo import NfoHandler
+from ..nfo.artist_credits import album_data, album_nfo_path
 
 
 class NfoSuppressClient(Protocol):
@@ -30,29 +32,14 @@ def getReviewAlbumNfoPath(album: Album) -> str:
     if not tracks or tracks[0].folder is None or not tracks[0].folder.path:
         raise ValueError("album folder not found")
 
-    return os.path.join(tracks[0].folder.path, "album.nfo")
+    return str(album_nfo_path(Path(tracks[0].folder.path)))
 
 
 def buildReviewAlbumNfoData(album: Album) -> Dict[str, Dict[str, object]]:
     tracks = getReviewAlbumTracks(album)
-
-    return {
-        "album": {
-            "title": album.name,
-            "year": album.year or "",
-            "albumartist": album.artist.get_artist_name(),
-            "artist": album.artist.get_artist_name(),
-            "track": [
-                {
-                    "title": track.title,
-                    "cdnum": track.disc,
-                    "position": track.number,
-                    "artist": track.artist.get_artist_name(),
-                }
-                for track in tracks
-            ],
-        }
-    }
+    if not tracks:
+        raise ValueError("album folder not found")
+    return album_data(tracks)
 
 
 def mergeReviewAlbumNfo(existingData: Dict[str, object], reviewData: Dict[str, object]) -> Dict[str, object]:
