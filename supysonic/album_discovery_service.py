@@ -7,7 +7,7 @@ from datetime import date, datetime, timezone
 from typing import Callable, Dict, Optional, Tuple, Union
 from uuid import UUID
 
-from peewee import SqliteDatabase
+from peewee import DatabaseError, SqliteDatabase
 
 from .album_discovery import (
     AlbumDiscoveryAvailability,
@@ -615,6 +615,7 @@ class AlbumDiscoveryService:
                 .limit(30)
             )
         checked = ready = 0
+        newly_ready = []
         for release in releases:
             album = _release_album(release)
             song_ids = {track.song_id for track in album.tracks}
@@ -658,5 +659,15 @@ class AlbumDiscoveryService:
                 require_receipts=order is not None,
             )
             checked += 1
-            ready += int(self._save_inventory(release, inventory) and inventory.ready)
+            result = self._save_inventory(release, inventory) and inventory.ready
+            ready += int(result)
+            if result and not release.ready_at and getattr(release, "storefront", "cn") != "cn":
+                newly_ready.append(release.id)
+        if newly_ready:
+            from .album_discovery_credits import normalize_ready_artists
+
+            try:
+                normalize_ready_artists(self.config, newly_ready)
+            except (KeyError, TypeError, ValueError, DatabaseError) as exc:
+                logger.warning("Artist localization skipped: %s", type(exc).__name__)
         return {"checked": checked, "ready": ready}

@@ -13,6 +13,7 @@ from typing import BinaryIO, Dict, Iterable, List, Mapping, Optional, Tuple
 from mediafile import MediaFile, UnreadableFileError
 
 from .album_discovery_catalog import CatalogAlbum, CatalogTrack
+from .album_discovery_credits import matches_index
 from .album_discovery_oracle import DeliveryManifest, cn_album_id, parse_delivery_path
 from .db import Album, Artist, Track, connection_scope
 
@@ -251,6 +252,7 @@ def _inspect_path(
     records: List[Track],
     receipts: List[_Receipt],
     require_receipts: bool,
+    artist_matches: Dict[object, bool],
 ) -> Optional[ReconciledTrack]:
     guessed = expected.get(_position_from_path(path)) if _is_album(
         path.parts[1], path.parts[0], album
@@ -310,8 +312,11 @@ def _inspect_path(
     if len(records) != 1:
         return _result(track, "ambiguous_index", path, receipt=receipt)
     indexed = records[0]
+    if indexed.album_id not in artist_matches:
+        artist_matches[indexed.album_id] = matches_index(indexed.album, album.artist)
     if (
-        not _is_album(indexed.album.name, indexed.album.artist.name, album)
+        _normalize(indexed.album.name) != _normalize(album.title)
+        or not artist_matches[indexed.album_id]
         or indexed.disc != track.disc_number or indexed.number != track.track_number
         or _normalize(indexed.title) != _normalize(track.title)
         or not _same_duration(indexed.duration, track.duration_ms)
@@ -366,10 +371,11 @@ def reconcile_album(
     delivery_paths = _delivery_paths(album, deliveries, previous_tracks)
     indexed_paths = _indexed_paths(root, album, delivery_paths)
     reports: Dict[str, List[ReconciledTrack]] = {}
+    artist_matches = {}
     for path in sorted(set(delivery_paths) | set(indexed_paths)):
         result = _inspect_path(
             root, path, album, expected, indexed_paths.get(path, []),
-            delivery_paths.get(path, []), require_receipts,
+            delivery_paths.get(path, []), require_receipts, artist_matches,
         )
         if result is not None:
             reports.setdefault(result.song_id, []).append(result)
