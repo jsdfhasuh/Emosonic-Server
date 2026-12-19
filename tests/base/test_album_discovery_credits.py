@@ -49,6 +49,11 @@ class ArtistCreditsTest(unittest.TestCase):
         self.assertFalse(_apply(self.source.name, self.target.name, {str(self.album.id)}))
         db.Artist.create(name="Alias", real_artist=self.source)
         self.assertTrue(matches_index(self.album, "Alias"))
+        guest = db.Artist.create(name="Guest")
+        db.AlbumArtist.create(album_id=self.album, artist_id=guest)
+        self.assertTrue(matches_index(self.album, "Alias"))
+        self.assertFalse(matches_index(self.album, "Guest"))
+        self.assertFalse(matches_index(self.album, "Alias & Missing"))
         self.assertFalse(matches_index(self.album, "Unrelated"))
 
     def test_slash_is_not_a_separator(self):

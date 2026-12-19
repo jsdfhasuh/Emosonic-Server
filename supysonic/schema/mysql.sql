@@ -983,7 +983,7 @@ CREATE TABLE IF NOT EXISTS album_discovery_placement (
     track_id CHAR(32) NOT NULL,
     position INTEGER NOT NULL,
     created_at DATETIME NOT NULL,
-    UNIQUE(user_id, day),
+    UNIQUE(user_id, day, position),
     FOREIGN KEY (selection_id) REFERENCES album_discovery_selection(id) ON DELETE CASCADE,
     FOREIGN KEY (user_id) REFERENCES user(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;

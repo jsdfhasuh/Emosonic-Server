@@ -27,6 +27,7 @@ from .recommendation_feedback import (
     track_matches_negative_recommendation_feedback,
 )
 from .recommendation_selection import DEFAULT_MAX_ARTIST_RATIO
+from .recording_identity import RecordingSet
 
 
 DISCOVERY_POSITION = 4
@@ -35,9 +36,8 @@ OBSERVATION_WINDOW = timedelta(days=7)
 
 @dataclass(frozen=True)
 class DailyDiscovery:
-    selection: AlbumDiscoverySelection
-    track: Track
-    position: int
+    selections: List[AlbumDiscoverySelection]
+    positions: List[int]
     tracks: List[Track]
 
 
@@ -71,29 +71,27 @@ def get_ready_discovery_selections(
     )
 
 
-def _with_representative(
-    tracks: Sequence[Track], representative: Track, requested_count: int, position: int,
-) -> List[Track]:
-    kept = list(tracks)
-    for index, track in enumerate(kept):
-        if track.id == representative.id:
-            del kept[index]
-            break
-    else:
-        counts = Counter(track.artist_id for track in kept)
-        artist_cap = max(1, math.ceil(requested_count * DEFAULT_MAX_ARTIST_RATIO))
-        remove_at = len(kept) - 1
-        if counts[representative.artist_id] >= artist_cap:
-            # Keep the ordinary artist count intact even when the original list
-            # had to relax its cap to fill the available slots.
-            remove_at = next(
-                index for index in range(remove_at, -1, -1)
-                if kept[index].artist_id == representative.artist_id
-            )
-        del kept[remove_at]
+def _mix_discoveries(
+    tracks: Sequence[Track], chosen: List[AlbumDiscoverySelection], requested_count: int,
+) -> DailyDiscovery:
+    # Reserve all selected representatives before removing any ordinary entries.
+    representatives = [item.representative_track for item in chosen]
+    reserved = {track.id for track in representatives}
+    original = {track.id for track in tracks}
+    kept = [track for track in tracks if track.id not in reserved]
+    artist_cap = max(1, math.ceil(requested_count * DEFAULT_MAX_ARTIST_RATIO))
+    for track in representatives:
+        if track.id in original:
+            continue
+        same_artist = [i for i, other in enumerate(kept) if other.artist_id == track.artist_id]
+        # At most one representative per artist, so only ordinary entries count here.
+        kept.pop(same_artist[-1] if len(same_artist) >= artist_cap else -1)
 
-    kept.insert(position - 1, representative)
-    return kept
+    first = min(DISCOVERY_POSITION, len(tracks) // len(chosen))
+    positions = [first + i * len(tracks) // len(chosen) for i in range(len(chosen))]
+    for position, track in zip(positions, representatives):
+        kept.insert(position - 1, track)
+    return DailyDiscovery(chosen, positions, kept)
 
 
 def select_daily_discovery(
@@ -102,8 +100,11 @@ def select_daily_discovery(
     tracks: Sequence[Track],
     requested_count: int,
     recent_track_ids: Set[str],
+    *,
+    percent: int = 20,
+    limit: int = 6,
 ) -> Optional[DailyDiscovery]:
-    if not tracks or not selections:
+    if not tracks or not selections or not percent or not limit:
         return None
 
     played_ids = {
@@ -116,34 +117,45 @@ def select_daily_discovery(
         ).distinct()
     }
     preferences = get_recommendation_feedback_preferences(user)
-    position = min(DISCOVERY_POSITION, len(tracks))
+    target = min(limit, max(1, (len(tracks) * percent + 50) // 100))
+    chosen = []
+    recordings = RecordingSet(tracks)
+    artists, albums, track_ids = set(), set(), set()
     for selection in selections:
         track = selection.representative_track
         if (
             track.id in played_ids
+            or track.id in track_ids
+            or track.artist_id in artists
+            or track.album_id in albums
+            or recordings.contains_other(track)
             or str(track.id) in recent_track_ids
             or track_matches_negative_recommendation_feedback(track, preferences)
             or not _matches_current_library(selection, track)
         ):
             continue
-        return DailyDiscovery(
-            selection, track, position,
-            _with_representative(tracks, track, requested_count, position),
-        )
-    return None
+        chosen.append(selection)
+        recordings.add(track)
+        artists.add(track.artist_id)
+        albums.add(track.album_id)
+        track_ids.add(track.id)
+        if len(chosen) == target:
+            break
+    return _mix_discoveries(tracks, chosen, requested_count) if chosen else None
 
 
 def record_daily_discovery(
     user: User, playlist: Playlist, day: date, discovery: DailyDiscovery,
 ) -> None:
-    AlbumDiscoveryPlacement.create(
-        selection=discovery.selection,
-        user=user,
-        playlist_id=playlist.id,
-        day=day,
-        track_id=discovery.track.id,
-        position=discovery.position,
-    )
+    for selection, position in zip(discovery.selections, discovery.positions):
+        AlbumDiscoveryPlacement.create(
+            selection=selection,
+            user=user,
+            playlist_id=playlist.id,
+            day=day,
+            track_id=selection.representative_track_id,
+            position=position,
+        )
 
 
 def _read_json(value: str) -> object:
@@ -158,7 +170,7 @@ def get_playlist_discovery_reason(
 ) -> Dict[str, str]:
     if user is None or playlist.user_id != user.id:
         return {}
-    placement = (
+    placements = (
         AlbumDiscoveryPlacement.select(AlbumDiscoveryPlacement, AlbumDiscoverySelection)
         .join(AlbumDiscoverySelection)
         .where(
@@ -166,11 +178,15 @@ def get_playlist_discovery_reason(
             & (AlbumDiscoveryPlacement.playlist_id == playlist.id)
             & (AlbumDiscoverySelection.user == user)
         )
-        .first()
+        .order_by(AlbumDiscoveryPlacement.position)
     )
-    if placement is None:
-        return {}
+    reasons = {}
+    for placement in placements:
+        reasons.update(_discovery_reason(placement))
+    return reasons
 
+
+def _discovery_reason(placement: AlbumDiscoveryPlacement) -> Dict[str, str]:
     selection = placement.selection
     evidence = _read_json(selection.evidence)
     titles = []
@@ -358,7 +374,7 @@ def album_discovery_metrics(
             & (placement.created_at <= observed_at)
         )
         .order_by(placement.created_at.desc(), placement.id)
-        .limit(days + 1)
+        .limit((days + 1) * 6)
     )
     return {
         "days": days,

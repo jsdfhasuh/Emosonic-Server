@@ -470,6 +470,8 @@ class Daemon:
                 config=self.__config,
             )
             self.__lastRecommendRefreshDay = recommendationDay
+            from ..library_quality import log_weekly_library_report
+            log_weekly_library_report(recommendationDay)
             logger.info(
                 format_log_event(
                     "daemon",

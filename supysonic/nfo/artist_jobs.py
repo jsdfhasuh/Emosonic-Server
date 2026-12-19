@@ -9,12 +9,12 @@ from xml.parsers.expat import ExpatError
 import requests
 
 from ..album_discovery_credits import (
-    _HAN, _apply, _key, _unique, apple_confirms, credits, propose_names,
+    _HAN, _apply, _key, _unique, apple_confirms, credits, propose_names, rejected,
 )
 from ..album_discovery_settings import AlbumDiscoverySettingsError, load_album_discovery_settings
 from ..db import Album, Artist, Folder, Meta, Track, TrackArtist, connection_scope
 from ..openai_recommendations import OpenAIRecommendationError, recommendation_lease, validate_recommendation_settings
-from .artist_credits import allows_localization, artist_aliases, plan_folder, write_plan
+from .artist_credits import allows_localization, artist_aliases, plan_folder, verified_aliases, write_plan
 
 logger = logging.getLogger(__name__)
 _PREFIX = "nfo:"
@@ -79,18 +79,17 @@ def _discover(config, album_ids: set) -> int:
                 album_ids.remove(album_id)
         except (OSError, ValueError, ExpatError):
             album_ids.remove(album_id)
-    samples = {}
-    albums = defaultdict(set)
+    samples = defaultdict(dict)
     lead = Artist.alias()
     tracks = (Track.select(Track, Artist, Album, lead).join(Artist, on=Track.artist == Artist.id)
               .switch(Track).join(Album).join(lead, on=Album.artist == lead.id)
               .where(Track.album.in_(album_ids)).order_by(Track.disc, Track.number))
     for track in tracks:
-        for name in (track.album.artist.name, track.artist.name):
-            if not _HAN.search(name) and credits(name) == [name] and name != "unknown":
-                samples.setdefault(name, track)
-                albums[name].add(track.album_id)
-    # Ask only about artist names. A suggestion has no authority to create an artist.
+        name = track.artist.name
+        if (track.album.artist.name == name and not _HAN.search(name)
+                and credits(name) == [name] and name != "unknown"):
+            samples[name].setdefault(track.album_id, track)
+    # Provide one public recording for disambiguation. Never send paths or account data.
     artists = {}
     for i, name in enumerate(samples, 1):
         artist = _unique(name)
@@ -98,15 +97,27 @@ def _discover(config, album_ids: set) -> int:
             artists[str(i)] = name
     if not artists:
         return 0
-    proposed = propose_names(config, artists)
+    examples = {}
+    for key, source in artists.items():
+        sample = next(iter(samples[source].values()))
+        examples[key] = {"album": sample.album.name[:128], "track": sample.title[:128]}
+    proposed = propose_names(config, artists, examples)
     changed = 0
     for key, name in proposed.items():
         source = artists[key]
-        if not _unique(name) or list(proposed.values()).count(name) != 1:
+        if list(proposed.values()).count(name) != 1:
+            rejected(source, "non_unique_proposal")
             continue
-        identifier = _recording_artist(source, samples[source], country)
-        if identifier and apple_confirms(identifier, source, name):
-            changed += int(_apply(source, name, albums[source]))
+        # The alias affects every album. Check a recording on each one for homonyms.
+        identifiers = {_recording_artist(source, track, country) for track in samples[source].values()}
+        if len(identifiers) != 1 or None in identifiers:
+            rejected(source, "recording_id_unconfirmed")
+            continue
+        identifier = identifiers.pop()
+        if not apple_confirms(identifier, source, name):
+            rejected(source, "cn_name_or_id_unconfirmed")
+        else:
+            changed += int(_apply(source, name, set(samples[source]), identifier=identifier, storefront=country))
     return changed
 
 
@@ -138,12 +149,13 @@ def process_pending(config, watcher=None, *, limit=12) -> dict:
         except OpenAIRecommendationError as exc:
             logger.info("Artist suggestions unavailable: %s", exc.reason)
         aliases = artist_aliases()
+        identities = verified_aliases()
         for album_id, job in jobs.items():
             folders = Folder.select().where(Folder.id.in_(
                 Track.select(Track.folder).where(Track.album == album_id)))
             try:
                 for folder in folders:
-                    plan = plan_folder(folder, aliases)
+                    plan = plan_folder(folder, aliases, identities)
                     if plan:
                         write_plan(plan, watcher)
                         summary["written"] += 1

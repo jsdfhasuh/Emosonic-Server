@@ -8,8 +8,32 @@ import shutil
 import tempfile
 from xml.dom import Node, minidom
 
-from ..db import AlbumArtist, Artist, Folder, Track, TrackArtist
+from ..db import AlbumArtist, Artist, Folder, Meta, Track, TrackArtist
 from .nfo import NfoHandler
+
+APPLE_ALIAS_PREFIX = "apple-id:"
+
+
+def verified_aliases() -> dict:
+    """Export evidence only while the originally verified alias still points to the same ID."""
+    target = Artist.alias()
+    active = {(alias, name, artist_id.hex) for alias, name, artist_id in
+              Artist.select(Artist.name, target.name, target.id)
+              .join(target, on=Artist.real_artist == target.id)
+              .where(target.real_artist.is_null()).tuples()}
+    bindings = {}
+    for row in Meta.select().where(Meta.key.startswith(APPLE_ALIAS_PREFIX)):
+        values = row.value.split(":")
+        if len(values) != 4:
+            continue
+        artist_id, country, source, name = values
+        if (source, name, artist_id) in active:
+            bindings[name] = {
+                "original": source, "canonical": name,
+                "appleArtistId": row.key[len(APPLE_ALIAS_PREFIX):],
+                "verifiedBy": "apple-music", "storefront": country, "localizedStorefront": "cn",
+            }
+    return bindings
 
 
 def artist_aliases() -> dict:
@@ -54,7 +78,7 @@ def allows_localization(folder: Folder) -> bool:
         return doc.documentElement.tagName == "album" and not _locked(doc.documentElement)
 
 
-def update_xml(raw: bytes, aliases: dict) -> bytes:
+def update_xml(raw: bytes, aliases: dict, identities=None) -> bytes:
     """Only edit whole credited names in album/track fields. Preserve custom XML."""
     if b"<!DOCTYPE" in raw.upper() or b"\x00" in raw:
         raise ValueError("unsupported NFO")
@@ -65,11 +89,13 @@ def update_xml(raw: bytes, aliases: dict) -> bytes:
         if _locked(album):
             return raw
         changed = False
+        credited = set()
         for parent in [album] + _elements(album, {"track"}):
             for node in _elements(parent, {"albumartist", "artist"}):
                 if any(c.nodeType == Node.ELEMENT_NODE for c in node.childNodes):
                     continue
                 original = [name.strip() for name in _text(node).split(",")]
+                credited.update(aliases.get(name, name) for name in original)
                 if not any(name in aliases for name in original):
                     continue
                 names = list(dict.fromkeys(aliases.get(name, name) for name in original if name))
@@ -77,6 +103,18 @@ def update_xml(raw: bytes, aliases: dict) -> bytes:
                     if child.nodeType in (Node.TEXT_NODE, Node.CDATA_SECTION_NODE):
                         node.removeChild(child)
                 node.appendChild(doc.createTextNode(", ".join(names)))
+                changed = True
+        if identities:
+            for name in sorted(credited.intersection(identities)):
+                identity = identities[name]
+                nodes = _elements(album, {"emosonicArtistAlias"})
+                if any(n.getAttribute("appleArtistId") == identity["appleArtistId"]
+                       or n.getAttribute("original") == identity["original"] for n in nodes):
+                    continue
+                alias = doc.createElement("emosonicArtistAlias")
+                for key, value in identity.items():
+                    alias.setAttribute(key, value)
+                album.appendChild(alias)
                 changed = True
         return doc.toxml(encoding="utf-8") if changed else raw
 
@@ -125,7 +163,7 @@ def album_nfo_path(directory: Path) -> Path:
     return path
 
 
-def plan_folder(folder: Folder, aliases: dict):
+def plan_folder(folder: Folder, aliases: dict, identities=None):
     """Return the file, old bytes and new bytes. No mutation during a preview."""
     directory = Path(folder.path)
     path = album_nfo_path(directory)
@@ -134,7 +172,7 @@ def plan_folder(folder: Folder, aliases: dict):
         return None
     if path.is_file():
         raw = path.read_bytes()
-        updated = update_xml(raw, aliases)
+        updated = update_xml(raw, aliases, identities)
         if updated == raw:
             return None
     else:
@@ -153,6 +191,8 @@ def plan_folder(folder: Folder, aliases: dict):
             return None
         data["album"]["lock_data"] = "False"
         updated = NfoHandler.write(data, pretty=True).encode("utf-8")
+        if identities:
+            updated = update_xml(updated, {}, identities)
     return path, raw, updated
 
 

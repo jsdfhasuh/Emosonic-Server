@@ -360,18 +360,93 @@ class AlbumDiscoveryDailyTestCase(TestBase):
         _, _, tracks = _save_new_recommended_playlist(self.user, "2026-11-29", ordinary, 4, 3)
         self.assertEqual(tracks[3], representative)
 
-    def test_preserves_artist_cap_and_shifts_other_ready_albums_to_future_days(self) -> None:
+    def test_default_spreads_distinct_discoveries_and_reports_every_reason(self) -> None:
+        ordinary = self._ordinary(30)
+        first = self._track("Same artist", ordinary[0].album)
+        # Already in the ordinary ranking, at both ends of the removal range.
+        expected = [first, ordinary[-1], ordinary[2], *self._ordinary(3)]
+        repeated_artist = self._track("Same artist twice", first.album)
+        skipped = self._track("Skipped feedback")
+        set_recommendation_feedback(self.user, str(skipped.album_id), "hide_album")
+        offered = [first, repeated_artist, skipped, *expected[1:], self._track("Next day")]
+        for i, track in enumerate(offered, 1):
+            self._store_ready_selection(str(700 + i), track, priority=i, seed_titles=(f"Seed {i}",))
+        playlist, created, tracks = _save_new_recommended_playlist(
+            self.user, self.FIRST_DAY, ordinary, 30, 3,
+        )
+        self.assertTrue(created)
+        self.assertEqual(len(tracks), 30)
+        self.assertEqual(len({track.id for track in tracks}), 30)
+        self.assertLessEqual(sum(t.artist_id == first.artist_id for t in tracks), 3)
+        self.assertNotIn(skipped, tracks)
+        self.assertNotIn(repeated_artist, tracks)
+        positions = [4, 9, 14, 19, 24, 29]
+        self.assertEqual([tracks[i - 1] for i in positions], expected)
+        rows = list(AlbumDiscoveryPlacement.select().order_by(AlbumDiscoveryPlacement.position))
+        self.assertEqual([row.position for row in rows], positions)
+        self.assertEqual([row.track_id for row in rows], [track.id for track in expected])
+        reasons = buildRecommendationReasonMap(self.user, tracks, playlist=playlist)
+        for track in expected:
+            self.assertIn("Seed", reasons[str(track.id)])
+        again, was_created, _ = _save_new_recommended_playlist(
+            self.user, self.FIRST_DAY, ordinary, 30, 3,
+        )
+        self.assertFalse(was_created)
+        self.assertEqual(again.id, playlist.id)
+        self.assertEqual(AlbumDiscoveryPlacement.select().count(), 6)
+        metrics = album_discovery_metrics(self.user, self.LIBRARY, days=1, now=rows[0].created_at + timedelta(hours=1))
+        self.assertEqual(len(metrics["placements"]), 6)
+
+    def test_duplicate_recording_in_ordinary_playlist_keeps_ordinary_version(self) -> None:
+        ordinary = self._ordinary(5)
+        duplicate = self._track(ordinary[0].title, ordinary[0].album)
+        for track in (ordinary[0], duplicate):
+            Path(track.path).write_bytes(b"fLaC" + bytes([0, 0, 0, 34]) + b"x" * 34)
+        self._store_ready_selection("791", duplicate, priority=0)
+        fallback = self._track("Other recording")
+        self._store_ready_selection("792", fallback, priority=1)
+        _, _, tracks = _save_new_recommended_playlist(self.user, self.FIRST_DAY, ordinary, 5, 3)
+        self.assertNotIn(duplicate, tracks)
+        self.assertIn(ordinary[0], tracks)
+        self.assertEqual(tracks[3], fallback)
+        self.assertEqual(AlbumDiscoveryPlacement.get().track_id, fallback.id)
+
+    def test_configurable_share_and_zero_disable_discovery_only(self) -> None:
+        settings = Path(self.root.path) / "settings.json"
+        self.config.ALBUM_DISCOVERY = {"settings_file": str(settings)}
         ordinary = self._ordinary(10)
+        for i in range(7):
+            self._store_ready_selection(str(801 + i), self._track(f"New {i}"), priority=i)
+        for day, percent, limit, expected in (
+            ("2026-11-27", 0, 6, 0), ("2026-11-28", 20, 0, 0),
+            ("2026-11-29", 30, 5, 3), ("2026-11-30", 50, 2, 2),
+        ):
+            settings.write_text(json.dumps({"aiDiscovery": {
+                "dailyDiscoveryPercent": percent, "dailyDiscoveryLimit": limit,
+            }}), encoding="utf-8")
+            playlist, _, tracks = _save_new_recommended_playlist(
+                self.user, day, ordinary, 10, 3, config=self.config,
+            )
+            placements = AlbumDiscoveryPlacement.select().where(
+                AlbumDiscoveryPlacement.playlist_id == playlist.id
+            )
+            self.assertEqual(placements.count(), expected)
+            self.assertEqual(len(tracks), len(ordinary))
+            if not expected:
+                self.assertEqual(tracks, ordinary)
+
+    def test_preserves_artist_cap_and_shifts_other_ready_albums_to_future_days(self) -> None:
+        ordinary = self._ordinary(5)
         shared_artist = self._track("Same artist as a selected song", ordinary[1].album)
         scheduled_first = self._store_ready_selection("401", shared_artist, priority=1)
         remaining = self._track("Distinct discovery")
         scheduled_second = self._store_ready_selection("402", remaining, priority=2)
 
-        _, _, day_one = _save_new_recommended_playlist(self.user, self.FIRST_DAY, ordinary, 10, 3)
+        _, _, day_one = _save_new_recommended_playlist(self.user, self.FIRST_DAY, ordinary, 5, 3)
         self.assertEqual(day_one[3], shared_artist)
         self.assertEqual([track for track in day_one if track != shared_artist], ordinary[:1] + ordinary[2:])
         self.assertEqual(sum(track.artist_id == shared_artist.artist_id for track in day_one), 1)
-        _, _, day_two = _save_new_recommended_playlist(self.user, "2026-11-28", ordinary, 10, 3)
+        _, _, day_two = _save_new_recommended_playlist(self.user, "2026-11-28", ordinary, 5, 3)
         self.assertEqual(day_two[3], remaining)
         self.assertEqual(
             [row.selection_id for row in AlbumDiscoveryPlacement.select().order_by(AlbumDiscoveryPlacement.day)],

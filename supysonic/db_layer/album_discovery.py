@@ -91,4 +91,4 @@ class AlbumDiscoveryPlacement(_Model):
     created_at = DateTimeField(default=now)
 
     class Meta:
-        indexes = ((("user", "day"), True),)
+        indexes = ((("user", "day", "position"), True),)

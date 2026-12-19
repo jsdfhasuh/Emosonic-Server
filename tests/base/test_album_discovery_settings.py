@@ -61,6 +61,18 @@ class AlbumDiscoverySettingsTestCase(unittest.TestCase):
                 load_album_discovery_settings(config), AlbumDiscoverySettings(3, True)
             )
 
+    def test_daily_discovery_bounds_are_independent_of_album_quota(self) -> None:
+        for key, bad in (("dailyDiscoveryPercent", 101), ("dailyDiscoveryLimit", 7)):
+            for value in (bad, -1, 0.1, "2", True, None):
+                with self.subTest(key=key, value=value):
+                    self.write_settings({"aiDiscovery": {key: value}})
+                    with self.assertRaisesRegex(AlbumDiscoverySettingsError, key):
+                        load_album_discovery_settings(self.config)
+        self.write_settings({"aiDiscovery": {"maxAlbumsPerDay": 13, "dailyDiscoveryLimit": 0}})
+        settings = load_album_discovery_settings(self.config)
+        self.assertEqual(settings.daily_discovery_limit, 0)
+        self.assertEqual(settings.max_albums_per_day, 13)
+
     def test_invalid_limits_raise(self) -> None:
         for limit in (-1, 1.0, 1.5, "3", True, False, None, [], {}):
             with self.subTest(limit=limit):

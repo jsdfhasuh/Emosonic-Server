@@ -10,6 +10,7 @@ from .bilibili_discovery.recommendation import (
     BilibiliSignal,
     load_bilibili_ready_recordings,
 )
+from .daily_review import daily_review
 from .db import Album, Artist, Track, TrackArtist, TrackMetadata, User, now
 from .metadata_pricing import MODEL, PROFILE_MODEL
 from .openai_recommendations import (
@@ -42,7 +43,7 @@ DAILY_CONTEXT_MAX_BYTES = 48 * 1024
 DAILY_CACHE_TTL_SECONDS = 48 * 60 * 60
 DAILY_INVALID_RETRY_SECONDS = 6 * 60 * 60
 DAILY_PROMPT_VERSION = 1
-DAILY_SOL_PROMPT_VERSION = 2
+DAILY_SOL_PROMPT_VERSION = 3
 DAILY_VALIDATION_VERSION = 2
 BILIBILI_SOURCE_PROMPT_VERSION = 1
 
@@ -67,7 +68,12 @@ _SOL_GUIDANCE = (
     "Use previous23 as a nonoverlapping baseline for last7, and use the genre-labelled denominator "
     "when comparing genre shares. A scrobble does not prove completion or its playback source. "
     "Compare candidates' credited artists, release, language and reliable semantic tags with this "
-    "history. Balance specific recent interests, lasting preferences, novelty and variety."
+    "history. Review dailyReview, when present, before ranking. Each row covers only retained "
+    "playlist tracks on the day they were listed, after creation. Stars, explicit requests for more "
+    "and dislikes are stronger evidence than coincident plays. Replays and subsequent same-album "
+    "plays are tentative context, not proof of intentional selection or playlist attribution. "
+    "Missing plays never mean skips or dislikes. Do not infer the share of manual or automatic "
+    "playback. Balance specific recent interests, lasting preferences, novelty and variety."
 )
 _BILIBILI_GUIDANCE = (
     " bilibiliSource describes the evidence for a local recording and how many days ago it originated."
@@ -212,6 +218,10 @@ def _daily_context(
         _candidate_payload(track, index, metadata_by_track.get(track.id), recent_ids)
         for index, track in enumerate(candidates, 1)
     ]
+    if sol:
+        review = daily_review(user, day, reference)
+        if review:
+            context["dailyReview"] = review
     context["candidates"] = rows
     if sol:
         context["weightedSemanticPreferences"] = {

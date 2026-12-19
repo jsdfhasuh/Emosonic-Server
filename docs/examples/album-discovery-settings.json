@@ -1,6 +1,8 @@
 {
   "aiDiscovery": {
     "maxAlbumsPerDay": 1,
+    "dailyDiscoveryPercent": 20,
+    "dailyDiscoveryLimit": 6,
     "autoSubmit": false
   }
 }

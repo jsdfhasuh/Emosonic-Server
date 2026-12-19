@@ -1021,7 +1021,7 @@ CREATE TABLE IF NOT EXISTS album_discovery_placement (
     track_id UUID NOT NULL,
     position INTEGER NOT NULL,
     created_at TIMESTAMP NOT NULL,
-    UNIQUE(user_id, day),
+    UNIQUE(user_id, day, position),
     FOREIGN KEY (selection_id) REFERENCES album_discovery_selection(id) ON DELETE CASCADE,
     FOREIGN KEY (user_id) REFERENCES "user"(id) ON DELETE CASCADE
 );

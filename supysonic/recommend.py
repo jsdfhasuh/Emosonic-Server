@@ -17,7 +17,12 @@ from .album_discovery_daily import (
     record_daily_discovery,
     select_daily_discovery,
 )
-from .album_discovery_settings import album_discovery_target_user
+from .album_discovery_settings import (
+    AlbumDiscoverySettings,
+    AlbumDiscoverySettingsError,
+    album_discovery_target_user,
+    load_album_discovery_settings,
+)
 from .bilibili_discovery.recommendation import build_bilibili_daily_pool
 from .config import DefaultConfig
 from .db import Playlist, Track, TrackMetadata, User, User_Play_Activity, db
@@ -898,6 +903,7 @@ def _createRecommendPlaylistForUserUnlocked(
         recommendedTracks,
         numSongs,
         _get_recommend_playlist_rotation_lookback_days(config),
+        config=config,
     )
     if not wasCreated:
         return playlist, False
@@ -937,6 +943,8 @@ def _save_new_recommended_playlist(
     tracks: List[Track],
     requested_count: int,
     lookback_days: int,
+    *,
+    config: Optional[object] = None,
 ) -> Tuple[Optional[Playlist], bool, List[Track]]:
     sqlite = isinstance(db.obj, SqliteDatabase)
     with db.atomic(*(("IMMEDIATE",) if sqlite else ())):
@@ -951,13 +959,25 @@ def _save_new_recommended_playlist(
             return existing, False, tracks
 
         day = _parse_recommendation_date(recommendation_day)
-        selections = get_ready_discovery_selections(user, day) if day is not None else []
+        selections = []
+        if day is not None:
+            try:
+                settings = load_album_discovery_settings(config) if config is not None else AlbumDiscoverySettings()
+            except AlbumDiscoverySettingsError:
+                logger.warning("Daily album discovery skipped because its settings are invalid")
+            else:
+                if settings.daily_discovery_percent and settings.daily_discovery_limit:
+                    selections = get_ready_discovery_selections(
+                        user, day,
+                    )
         discovery = select_daily_discovery(
             user,
             selections,
             tracks,
             requested_count,
             _get_recent_recommended_track_ids(user, recommendation_day, lookback_days),
+            percent=settings.daily_discovery_percent,
+            limit=settings.daily_discovery_limit,
         ) if selections else None
         if discovery is not None:
             tracks = discovery.tracks

@@ -21,6 +21,8 @@ class AlbumDiscoverySettings:
     max_albums_per_day: int = 1
     auto_submit: bool = False
     storefront: str = "cn"
+    daily_discovery_percent: int = 20
+    daily_discovery_limit: int = 6
 
 
 @dataclass(frozen=True)
@@ -155,6 +157,12 @@ def load_album_discovery_settings(
         raise AlbumDiscoverySettingsError(
             "aiDiscovery.maxAlbumsPerDay must be a nonnegative integer."
         )
+    percent = discovery.get("dailyDiscoveryPercent", defaults.daily_discovery_percent)
+    limit = discovery.get("dailyDiscoveryLimit", defaults.daily_discovery_limit)
+    if type(percent) is not int or not 0 <= percent <= 100:
+        raise AlbumDiscoverySettingsError("aiDiscovery.dailyDiscoveryPercent must be 0–100.")
+    if type(limit) is not int or not 0 <= limit <= 6:
+        raise AlbumDiscoverySettingsError("aiDiscovery.dailyDiscoveryLimit must be 0–6.")
     auto_submit = discovery.get("autoSubmit", defaults.auto_submit)
     if not isinstance(auto_submit, bool):
         raise AlbumDiscoverySettingsError("aiDiscovery.autoSubmit must be a boolean.")
@@ -163,5 +171,5 @@ def load_album_discovery_settings(
         raise AlbumDiscoverySettingsError("aiDiscovery.storefront must be cn or tr.")
     if storefront == "tr":
         # Turkish discovery is a preview. Even stale CN submission flags cannot reserve a slot.
-        return AlbumDiscoverySettings(0, False, storefront)
-    return AlbumDiscoverySettings(max_albums, auto_submit, storefront)
+        return AlbumDiscoverySettings(0, False, storefront, percent, limit)
+    return AlbumDiscoverySettings(max_albums, auto_submit, storefront, percent, limit)
