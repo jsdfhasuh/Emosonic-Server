@@ -8491,16 +8491,15 @@ def _handoff_start_matches_frozen_request(
 def _send_handoff_start_ack(
     request_id,
     handoff,
-    duplicate=False,
-    ):
-    status = handoff.get("status") or "preparing"
+):
+    # Replays acknowledge the original start, even if the target has since committed.
     payload = {
         "handoffId": handoff.get("handoffId"),
         "prepareId": handoff.get("prepareId"),
         "controlVersion": handoff.get(
             "baseControlVersion"
         ),
-        "status": status,
+        "status": "preparing",
     }
     _send_ack(request_id, payload)
 
@@ -8595,7 +8594,7 @@ def _broadcast_handoff_cancel(
     if handoff.get("errorMessage"):
         payload["errorMessage"] = handoff["errorMessage"]
     message = _build_message(
-        "command",
+        "event",
         "playback.handoff.cancel",
         payload,
     )
@@ -8635,7 +8634,7 @@ def _send_handoff_cancel_to_target(
         payload["errorMessage"] = handoff["errorMessage"]
     _emit_message(
         _build_message(
-            "command",
+            "event",
             "playback.handoff.cancel",
             payload,
         ),
@@ -9119,7 +9118,6 @@ def _handle_handoff_start(
         _send_handoff_start_ack(
             request_id,
             existing_handoff,
-            duplicate=True,
         )
         return existing_handoff
 
@@ -9157,7 +9155,6 @@ def _handle_handoff_start(
         _send_handoff_start_ack(
             request_id,
             active_handoff,
-            duplicate=True,
         )
         return active_handoff
 
@@ -9215,13 +9212,11 @@ def _handle_handoff_start(
         raise PlaybackAuthorityOfflineError(
             "Playback context authority device is unavailable"
         )
+    source_fact = getDevicePlaybackState(playback_context_id, source_client_id)
     try:
         validateBroadcastSourceState(
             context,
-            getDevicePlaybackState(
-                playback_context_id,
-                source_client_id,
-            ),
+            source_fact,
             now_ms=_server_time_ms(),
             has_unsettled_controls=bool(
                 listPendingPlaybackControlTransactions(
@@ -9231,7 +9226,11 @@ def _handle_handoff_start(
             ),
         )
     except EffectiveAtEligibilityError as exc:
+        if exc.reason == "queue_required":
+            raise PlaybackContextQueueRequiredError(dict(context)) from exc
         raise context_conflict(str(exc)) from exc
+    if source_fact.get("_connectionNonce") != source_generation["connectionNonce"]:
+        raise context_conflict("Handoff source playback belongs to an earlier connection")
 
     requested_target_device_session_id = payload.get("targetDeviceSessionId")
     if (
@@ -9292,6 +9291,8 @@ def _handle_handoff_start(
                 ),
             )
         except EffectiveAtEligibilityError as exc:
+            if exc.reason == "capability_required":
+                raise CapabilityRequiredError(str(exc)) from exc
             raise context_conflict(str(exc)) from exc
     elif not (
         _client_supports(target_client, CAPABILITY_EFFECTIVE_AT)

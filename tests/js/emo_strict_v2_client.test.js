@@ -694,7 +694,7 @@ test('Context subscribe and unsubscribe crossover is serialized with unsubscribe
   assert.equal(client.subscriptions.has('ctx-1'), false);
 });
 
-test('unsubscribe failures and terminal Context events always clear local subscription state', async () => {
+test('closed clears subscriptions while player validates late release before removal', async () => {
   const { client, socket } = readyClient();
   client.rememberSubscription('ctx-unsubscribe');
   const pending = client.unsubscribe('ctx-unsubscribe');
@@ -725,7 +725,38 @@ test('unsubscribe failures and terminal Context events always clear local subscr
     connectionNonce: 'nonce-1',
     connectionEpoch: 1,
   });
-  assert.equal(client.subscriptions.has('ctx-released'), false);
+  assert.equal(client.subscriptions.has('ctx-released'), true);
+});
+
+test('restore opt-in requires a paired 2.10.0 ACK, player role and actual negotiated capabilities', () => {
+  const registration = { clientId: 'web-player-1', deviceSessionId: 'web-player-device:1',
+    roles: ['player'], handoffRestoreVersion: 1, capabilities: HANDOFF_CAPABILITIES };
+  const client = new StrictV2Client({ registration });
+  const ack = { action: 'system.ack', connectionNonce: 'nonce-1', connectionEpoch: 1,
+    payload: { action: 'device.register', clientId: registration.clientId,
+      deviceSessionId: registration.deviceSessionId, negotiatedCapabilities: HANDOFF_CAPABILITIES,
+      handoffRestoreVersion: 1, strictV2: { protocolVersion: '2.10.0', serverBuildCommit: BUILD_COMMIT,
+        connectionNonce: 'nonce-1', connectionEpoch: 1 } } };
+  client._acceptRegistration(ack);
+  assert.equal(client.handoffRestoreVersion, 1);
+  for (const change of [
+    (payload) => { payload.handoffRestoreVersion = true; },
+    (payload) => { delete payload.handoffRestoreVersion; },
+    (payload) => { payload.strictV2.protocolVersion = '2.9.0'; },
+    (payload) => { payload.negotiatedCapabilities.playbackPrepare = false; },
+    (payload) => { payload.negotiatedCapabilities.effectiveAtPlayback = false; },
+  ]) {
+    const invalid = structuredClone(ack);
+    change(invalid.payload);
+    assert.throws(() => client._acceptRegistration(invalid), /restore negotiation/);
+  }
+  assert.throws(() => client._acceptRegistration(ack, { ...registration, roles: ['controller'] }), /restore negotiation/);
+  assert.throws(() => client._acceptRegistration(ack, { ...registration, handoffRestoreVersion: undefined }), /restore negotiation/);
+  const fallback = structuredClone(ack);
+  delete fallback.payload.handoffRestoreVersion;
+  fallback.payload.strictV2.protocolVersion = '2.9.0';
+  client._acceptRegistration(fallback);
+  assert.equal(client.handoffRestoreVersion, null);
 });
 
 test('registration metadata uses 2.9 and treats schemaHash as optional observation', () => {
@@ -826,6 +857,33 @@ test('registration requires the fixed remote volume capability field', () => {
     () => baseClient._acceptRegistration(message),
     /elevated unrequested capability/,
   );
+});
+
+test('legacy registration retries bad_request once without the extension and validates the actual retry', async () => {
+  const socket = new FakeSocket();
+  const client = new StrictV2Client({ ioFactory: () => socket,
+    fetchFn: async () => ({ ok: true, json: async () => ({ userName: 'alice', oneTimePassword: 'browser-otp:test' }) }),
+    registration: { clientId: 'web-player-1', deviceSessionId: 'web-player-device:1',
+      roles: ['player'], capabilities: HANDOFF_CAPABILITIES, handoffRestoreVersion: 1 } });
+  client.connect();
+  await waitFor(() => socket.sent.length === 1, 'auth request');
+  client._onMessage({ action: 'system.ack', requestId: socket.sent[0].requestId,
+    payload: { action: 'auth.login', authenticated: true, userName: 'alice' } });
+  await waitFor(() => socket.sent.length === 2, 'first registration');
+  assert.equal(socket.sent[1].payload.handoffRestoreVersion, 1);
+  client._onMessage({ action: 'system.error', requestId: socket.sent[1].requestId,
+    payload: { action: 'device.register', code: 'bad_request' } });
+  await waitFor(() => socket.sent.length === 3, 'fallback registration');
+  assert.equal(Object.hasOwn(socket.sent[2].payload, 'handoffRestoreVersion'), false);
+  assert.equal(client.registration.handoffRestoreVersion, 1);
+  client._onMessage({ action: 'system.ack', requestId: socket.sent[2].requestId,
+    payload: { action: 'device.register', clientId: 'web-player-1', deviceSessionId: 'web-player-device:1',
+      negotiatedCapabilities: HANDOFF_CAPABILITIES, handoffRestoreVersion: 1,
+      strictV2: { protocolVersion: '2.10.0', serverBuildCommit: BUILD_COMMIT, connectionNonce: 'nonce-1', connectionEpoch: 1 } },
+    connectionNonce: 'nonce-1', connectionEpoch: 1 });
+  await waitFor(() => client.state === 'protocol_error', 'rejected unsolicited extension');
+  assert.equal(client.handoffRestoreVersion, null);
+  assert.equal(socket.sent.length, 3);
 });
 
 async function verifyBootstrapReconnect(reconnect) {

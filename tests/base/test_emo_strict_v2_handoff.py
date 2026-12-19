@@ -169,6 +169,7 @@ class StrictV2HandoffTestCase(EmoWebSocketTestCase):
         target_client_id: str = "target-1",
         target_device_session_id: str = None,
         base_control_version: int = 1,
+        playback_context_id: str = "context-handoff-1",
     ) -> List[Dict[str, object]]:
         if target_device_session_id is None:
             target_device_session_id = "device:%s" % target_client_id
@@ -179,7 +180,7 @@ class StrictV2HandoffTestCase(EmoWebSocketTestCase):
                 "action": "playback.handoff.start",
                 "requestId": request_id,
                 "payload": {
-                    "playbackContextId": "context-handoff-1",
+                    "playbackContextId": playback_context_id,
                     "targetClientId": target_client_id,
                     "targetDeviceSessionId": target_device_session_id,
                     "baseControlVersion": base_control_version,
@@ -901,6 +902,97 @@ class StrictV2HandoffTestCase(EmoWebSocketTestCase):
         )
         self.get_ack(accepted, "handoff-clock-accepted")
 
+    def test_idle_source_returns_queue_required_with_source_cursors(self):
+        source, _, controller = self.connect_handoff_devices()
+        idle = "context-handoff-target-idle"
+        messages = self.start_handoff(
+            controller, target_client_id="source-1", playback_context_id=idle,
+        )
+        payload = self.get_error(messages, "handoff-start-1")["payload"]
+        self.assertEqual(payload["code"], "queue_required")
+        self.assertEqual(payload["playbackContextId"], idle)
+        for key in ("currentControlVersion", "currentQueueRevision", "currentVersion", "currentEpoch"):
+            self.assertEqual(payload[key], 1)
+        self.assertFalse(any(m["action"] == "playback.prepare" for m in self.get_messages(source)))
+
+    def test_idle_target_with_pending_queue_replacement_cannot_be_retired(self):
+        _, target, controller = self.connect_handoff_devices()
+        idle = "context-handoff-target-idle"
+        controller.emit("message", {
+            "type": "command", "action": "queue.playItem", "requestId": "pending-selection",
+            "payload": {"playbackContextId": idle, "queueIndex": 0, "queueSongIds": ["new-song"],
+                        "baseQueueRevision": 1, "baseControlVersion": 1},
+        }, namespace="/emo")
+        self.get_ack(self.get_messages(controller), "pending-selection")
+        self.assertEqual(getPlaybackContextState(idle)["state"], "idle")
+        error = self.get_error(self.start_handoff(controller), "handoff-start-1")
+        self.assertEqual(error["payload"]["code"], "conflict")
+        self.assertEqual(emo_ws.getPlaybackControlTransaction(idle, 1, 2)["status"], "pending")
+        self.assertFalse(any(m["action"] == "playback.prepare" for m in self.get_messages(target)))
+        self.assertFalse(getActivePlaybackHandoffs("context-handoff-1"))
+
+    def test_reconnected_source_must_report_its_own_playback_before_start(self):
+        source, target, controller = self.connect_handoff_devices()
+        replacement = self.connect_device(
+            "alice", "Alic3", "source-1", "device:source-1", ["player"],
+            capabilities={"effectiveAtPlayback": True},
+        )
+        self.assertFalse(source.is_connected(namespace="/emo"))
+        self.clients.remove(source)
+        error = self.get_error(self.start_handoff(controller), "handoff-start-1")
+        self.assertEqual(error["payload"]["code"], "conflict")
+        self.assertIn("earlier connection", error["payload"]["message"])
+        self.assertFalse(any(m["action"] == "playback.prepare" for m in self.get_messages(target)))
+        self.report_strict_playback_context(
+            replacement, "fresh-source", "context-handoff-1", "device:source-1",
+            state="playing", position_ms=1600, client_seq=1,
+        )
+        self.get_ack(self.start_handoff(controller, "fresh-start"), "fresh-start")
+
+    def test_target_missing_pause_or_seek_reports_capability_required(self):
+        _, _, controller = self.connect_handoff_devices()
+        for missing in ("canPause", "canSeek"):
+            with self.subTest(missing=missing):
+                target_id = "without-" + missing
+                target = self.connect_device(
+                    "alice", "Alic3", target_id, "device:" + target_id, ["player"],
+                    capabilities={"effectiveAtPlayback": True, "playbackPrepare": True, missing: False},
+                )
+                messages = self.start_handoff(controller, missing, target_client_id=target_id)
+                error = self.get_error(messages, missing)
+                self.assertEqual(error["payload"]["code"], "capability_required")
+                self.assertFalse(any(m["action"] == "playback.prepare" for m in self.get_messages(target)))
+
+    def test_restorable_player_with_a_paused_queue_can_receive_handoff(self):
+        _, _, controller = self.connect_handoff_devices()
+        target = self.connect_authenticated_client("alice", "Alic3", "login-desktop")
+        registration = self.register_device(target, "register-desktop", {
+            "clientId": "desktop", "deviceSessionId": "device:desktop",
+            "roles": ["player", "controller"], "handoffRestoreVersion": 1,
+            "capabilities": {"playbackContextV2": True, "effectiveAtPlayback": True,
+                             "playbackPrepare": True},
+        })
+        ack = self.get_ack(registration, "register-desktop")["payload"]
+        self.assertEqual(ack["strictV2"]["protocolVersion"], "2.10.0")
+        self.assertEqual(ack["handoffRestoreVersion"], 1)
+        for i in range(3):
+            target.emit("message", {
+                "type": "system", "action": "system.ping", "requestId": f"desktop-ping-{i}",
+                "payload": {},
+            }, namespace="/emo")
+        self.ensure_playback_context(
+            target, "desktop-queue", "context-desktop", "device:desktop",
+            queue_song_ids=["first", "second"], current_index=1, state="paused", position_ms=3100,
+        )
+        start = self.start_handoff(controller, target_client_id="desktop")
+        handoff_id = self.get_ack(start, "handoff-start-1")["payload"]["handoffId"]
+        snapshot = getPlaybackHandoff(handoff_id)["snapshot"]
+        self.assertEqual(snapshot["targetStandbyPlaybackContextId"], "context-desktop")
+        self.assertEqual(snapshot["targetRestoreControlVersion"], 1)
+        self.assertEqual(getPlaybackContextState("context-desktop")["lifecycle"], "active")
+        prepare = next(m for m in self.get_messages(target) if m["action"] == "playback.prepare")
+        self.assertEqual(prepare["payload"]["deviceSessionId"], "device:desktop")
+
     def test_start_rejects_target_context_that_is_no_longer_idle(self):
         source, target, controller = self.connect_handoff_devices()
         target.emit(
@@ -1425,6 +1517,9 @@ class StrictV2HandoffTestCase(EmoWebSocketTestCase):
             return self.get_messages(target)
 
         first_messages = send_ready("handoff-ready-first")
+        retry = self.start_handoff(controller, "retry-after-commit")
+        self.assertEqual(self.get_ack(retry, "retry-after-commit")["payload"], start_ack["payload"])
+        self.assertEqual(self.get_messages(target), [])
         self.assertEqual(
             sum(
                 message["action"] == "player.play"
@@ -1606,6 +1701,7 @@ class StrictV2HandoffTestCase(EmoWebSocketTestCase):
             [message["action"] for message in ready_messages],
             ["playback.handoff.cancel", "playback.handoff.status"],
         )
+        self.assertEqual(ready_messages[0]["type"], "event")
         self.assertEqual(ready_messages[0]["payload"]["reason"], "commit_failed")
         self.assertEqual(ready_messages[0]["payload"]["controlVersion"], 1)
         self.assertEqual(ready_messages[1]["payload"]["status"], "failed")
@@ -1914,6 +2010,7 @@ class StrictV2HandoffTestCase(EmoWebSocketTestCase):
         )
 
         self.assertEqual(cancel_ack["payload"], {"action": "playback.handoff.cancel"})
+        self.assertEqual(cancel_push["type"], "event")
         self.assertEqual(status_push["payload"]["status"], "cancelled")
         self.assertEqual(
             cancel_push["payload"],

@@ -328,6 +328,8 @@
       this.connectionNonce = null;
       this.connectionEpoch = null;
       this.negotiatedCapabilities = null;
+      this.handoffRestoreVersion = null;
+      this.userName = null;
       this.clientSeq = 0;
       this.settled.clear();
       this.protocolFailed = false;
@@ -341,13 +343,18 @@
           p: credential.oneTimePassword,
         }, { allowBeforeReady: true });
         if (generation !== this.bootstrapGeneration) return;
+        this.userName = credential.userName;
         this._notifyState('authenticated');
         this._notifyState('registering');
-        await this.request(
-          'device.register',
-          this.registration,
-          { allowBeforeReady: true },
-        );
+        try {
+          await this.request('device.register', this.registration, { allowBeforeReady: true });
+        } catch (error) {
+          if (generation !== this.bootstrapGeneration) return;
+          if (this.registration.handoffRestoreVersion !== 1 || error.code !== 'bad_request') throw error;
+          const legacy = { ...this.registration };
+          delete legacy.handoffRestoreVersion;
+          await this.request('device.register', legacy, { allowBeforeReady: true });
+        }
         if (generation !== this.bootstrapGeneration) return;
         this._notifyState('registered', {
           metadata: this.metadata,
@@ -402,6 +409,7 @@
       this._stopHeartbeat();
       this.connectionNonce = null;
       this.connectionEpoch = null;
+      this.handoffRestoreVersion = null;
       this.clientSeq = 0;
       this.clockSamples = [];
       this.serverClockSample = null;
@@ -441,7 +449,7 @@
       return credential;
     }
 
-    _acceptRegistration(message) {
+    _acceptRegistration(message, requested = this.registration) {
       const payload = message && message.payload;
       if (!payload || payload.action !== 'device.register') {
         throw new StrictProtocolError('Registration ACK action is invalid');
@@ -452,17 +460,17 @@
       if (payload.deviceSessionId !== this.registration.deviceSessionId) {
         throw new StrictProtocolError('Registration ACK deviceSessionId does not match');
       }
-      const requestedCapabilities = this.registration.capabilities || {};
-      this.negotiatedCapabilities = requireClosedCapabilities(
+      const requestedCapabilities = requested.capabilities || {};
+      const negotiatedCapabilities = requireClosedCapabilities(
         payload.negotiatedCapabilities,
         'negotiatedCapabilities',
       );
-      Object.keys(this.negotiatedCapabilities).forEach((capability) => {
-        if (this.negotiatedCapabilities[capability] && requestedCapabilities[capability] !== true) {
+      Object.keys(negotiatedCapabilities).forEach((capability) => {
+        if (negotiatedCapabilities[capability] && requestedCapabilities[capability] !== true) {
           throw new StrictProtocolError(`Server elevated unrequested capability: ${capability}`);
         }
       });
-      if (!this.negotiatedCapabilities.playbackContextV2) {
+      if (!negotiatedCapabilities.playbackContextV2) {
         throw new StrictProtocolError('Registration did not negotiate PlaybackContext strict-v2');
       }
       const metadata = payload.strictV2;
@@ -512,6 +520,14 @@
       ) {
         throw new StrictProtocolError('Registration provenance does not match metadata');
       }
+      const restore = Object.prototype.hasOwnProperty.call(payload, 'handoffRestoreVersion');
+      if (restore !== (version === '2.10.0') || (restore && (
+        payload.handoffRestoreVersion !== 1 || requested.handoffRestoreVersion !== 1
+        || !Array.isArray(requested.roles) || !requested.roles.includes('player')
+        || !negotiatedCapabilities.playbackPrepare || !negotiatedCapabilities.effectiveAtPlayback
+      ))) throw new StrictProtocolError('Invalid Handoff restore negotiation');
+      this.negotiatedCapabilities = negotiatedCapabilities;
+      this.handoffRestoreVersion = restore ? 1 : null;
       this.metadata = cloneJson(metadata);
       this.connectionNonce = metadata.connectionNonce;
       this.connectionEpoch = metadata.connectionEpoch;
@@ -689,11 +705,11 @@
 
       const settlementAction = this._validateSettlementAction(message, pending.action);
 
+      if (pending.action === 'device.register' && message.action === 'system.ack') {
+        this._acceptRegistration(message, pending.payload);
+      }
       clearTimeout(pending.timer);
       this.pending.delete(message.requestId);
-      if (pending.action === 'device.register' && message.action === 'system.ack') {
-        this._acceptRegistration(message);
-      }
       this._rememberSettlement(message.requestId, {
         action: settlementAction,
         signature: stableStringify(message),
@@ -884,15 +900,16 @@
       if (Number.isInteger(context.positionMs)) next.positionMs = context.positionMs;
       if (typeof context.trackId === 'string') next.trackId = context.trackId;
       if (typeof context.authorityClientId === 'string') next.authorityClientId = context.authorityClientId;
+      if (typeof context.authorityDeviceSessionId === 'string') next.authorityDeviceSessionId = context.authorityDeviceSessionId;
+      if (Number.isFinite(context.playbackRate)) next.playbackRate = context.playbackRate;
       if (Number.isInteger(context.serverUpdatedAtMs)) next.serverUpdatedAtMs = context.serverUpdatedAtMs;
       this.contextCursors.set(context.playbackContextId, next);
       return true;
     }
 
     _ingestSubscriptionLifecycle(message) {
-      if (!['playback.context.closed', 'playback.handoff.release'].includes(message.action)) {
-        return;
-      }
+      // Only the player knows which source it is still rendering when release arrives.
+      if (message.action !== 'playback.context.closed') return;
       const playbackContextId = message.payload && message.payload.playbackContextId;
       if (typeof playbackContextId === 'string') {
         this.forgetSubscription(playbackContextId);

@@ -833,7 +833,7 @@ _OUTPUT_ACTION_TYPES = {
     "playback.prepare": "command",
     "playback.handoff.release": "command",
     "playback.handoff.status": "state",
-    "playback.handoff.cancel": "command",
+    "playback.handoff.cancel": "event",
     "broadcast.start": "event",
     "broadcast.play": "event",
     "broadcast.pause": "event",

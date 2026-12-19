@@ -6299,7 +6299,8 @@ def _require_handoff_target_context(
         raise PlaybackHandoffTargetConflictError(
             "Handoff target already has a non-idle Context"
         )
-    if not idle and _pending_context_controls(record.playback_context_id, record.epoch).exists():
+    # Queue replacement can already be pending while the canonical queue is still idle.
+    if _pending_context_controls(record.playback_context_id, record.epoch).exists():
         raise PlaybackHandoffTargetConflictError("Handoff target has a pending control")
     active_prepare = EmoPlaybackPrepareTransaction.get_or_none(
         (EmoPlaybackPrepareTransaction.playback_context_id == record.playback_context_id)
