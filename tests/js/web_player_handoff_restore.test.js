@@ -84,23 +84,243 @@ for (const state of ['playing', 'paused', 'stopped']) {
   });
 }
 
-test('a confirmed forward release restores A exactly once even if the release is replayed', async (t) => {
-  const { page, options } = await initial(t);
+const transfer = { playbackContextId: 'B', newAuthorityClientId: 'phone',
+  newAuthorityDeviceSessionId: 'phone-session', handoffId: 'to-phone', controlVersion: 7 };
+const phone = { ...context('B', ['B0', 'B1'], 1, 'playing'),
+  authorityClientId: 'phone', authorityDeviceSessionId: 'phone-session', controlVersion: 7, epoch: 3, version: 7 };
+
+for (const first of ['completed', 'release']) {
+  test('forwarded B stops once without reviving playing A, first signal ' + first, async (t) => {
+    const { page, options } = await initial(t, 'playing');
+    await take(page, options, 'B');
+    const plays = page.audio.playCalls;
+    const pauses = page.audio.pauseCalls;
+    const completed = () => page.push('playback.handoff.status',
+      { ...transfer, sourceClientId: 'web-player-target', status: 'completed' });
+    const release = () => page.push('playback.handoff.release', { ...transfer, instruction: 'pause' });
+    options.canonical = phone;
+    if (first === 'completed') completed();
+    else {
+      page.push('playback.context.status', { playbackContext: phone });
+      release();
+    }
+    await page.flush();
+    assert.equal(page.audio.paused, true);
+    assert.equal(page.snapshot().contextId, null);
+    assert.equal(record(page), null);
+    completed();
+    release();
+    page.push('playback.context.closed', { playbackContextId: 'B' });
+    await page.flush();
+    assert.equal(page.client.subscriptions.has('B'), false);
+    assert.equal(page.audio.playCalls, plays);
+    assert.equal(page.audio.pauseCalls, pauses + 1);
+    assert.equal(page.requests('playback.context.ensure').length, 0);
+    assert.equal(page.audio.dataset.trackId, 'a1');
+    assert.equal(page.audio.currentTime, 3.1);
+    assert.equal(page.audio.playbackRate, 1.25);
+    assert.equal(page.snapshot().playbackState, 'paused');
+  });
+}
+
+test('ordinary source preserves its paused media and progress across transfer, reconnect and cold start', async (t) => {
+  const { page, options } = await initial(t, 'playing');
+  const plays = page.audio.playCalls;
+  const pauses = page.audio.pauseCalls;
+  const src = page.audio.currentSrc;
+  const sent = page.requests('playback.update').length;
+  const forwarded = { ...transfer, playbackContextId: 'A', instruction: 'pause' };
+  options.canonical = { ...phone, playbackContextId: 'A' };
+  page.push('playback.handoff.release', forwarded);
+  page.push('playback.handoff.status', { ...forwarded, sourceClientId: 'web-player-target', status: 'completed' });
+  await page.flush();
+  page.client.disconnect();
+  page.client.connect();
+  page.client.options.onReady();
+  await page.flush();
+  assert.equal(page.snapshot().contextId, null);
+  assert.equal(page.snapshot().playbackState, 'paused');
+  assert.equal(page.audio.currentSrc, src);
+  assert.equal(page.audio.currentTime, 3.1);
+  assert.equal(page.audio.playbackRate, 1.25);
+  assert.equal(page.audio.pauseCalls, pauses + 1);
+  assert.equal(page.audio.playCalls, plays);
+  assert.equal(page.requests('playback.update').length, sent);
+  assert.equal(page.requests('playback.context.ensure').length, 0);
+  assert.equal(page.requests('queue.context.sync').length, 0);
+  assert.doesNotMatch(JSON.stringify([...page.store]), /http|streamUrl|credential/);
+  page.close();
+  const next = await createPage({ r20: true, store: page.store, gesture: false, canonical: options.canonical });
+  t.after(() => next.close());
+  next.client.options.onReady();
+  await next.flush();
+  assert.equal(next.audio.paused, true);
+  assert.equal(next.audio.dataset.trackId, 'a1');
+  assert.equal(next.audio.currentTime, 3.1);
+  assert.equal(next.audio.playbackRate, 1.25);
+  assert.equal(next.requests('playback.context.ensure').length, 0);
+  assert.equal(next.requests('playback.update').length, 0);
+  assert.equal(next.requests('queue.context.sync').length, 0);
+});
+
+test('forwarded B keeps the first queue paused until an explicit play starts a new local task', async (t) => {
+  const { page, options } = await initial(t, 'playing');
   await take(page, options, 'B');
+  options.canonical = phone;
+  page.push('playback.handoff.release', { ...transfer, instruction: 'pause' });
+  await page.flush();
+  page.close();
+  const next = await createPage({ r20: true, store: page.store, gesture: false, canonical: null });
+  t.after(() => next.close());
+  next.client.options.onReady();
+  await next.flush();
+  assert.equal(next.snapshot().playbackState, 'paused');
+  assert.equal(next.audio.playCalls, 0);
+  assert.equal(next.audio.dataset.trackId, 'a1');
+  assert.equal(next.audio.currentTime, 3.1);
+  assert.equal(next.requests('playback.context.ensure').length, 0);
+  next.document.getElementById('strict-play').dispatch('click');
+  await next.flush();
+  assert.equal(next.audio.playCalls, 1);
+  assert.equal(next.snapshot().contextId, 'restored-context');
+  assert.deepEqual(next.requests('playback.context.ensure').map((item) => item.payload), [{
+    deviceSessionId: 'web-player-device:target', queueSongIds: ['a0', 'a1', 'a2'],
+    currentIndex: 1, positionMs: 3100, state: 'playing',
+  }]);
+  assert.equal(next.requests('queue.context.sync').length, 0);
+  assert.equal(next.requests('playback.update').every((item) => item.payload.playbackContextId === 'restored-context'), true);
+});
+
+test('a new incoming task on a released source returns to the paused local queue without reclaiming it', async (t) => {
+  const { page, options } = await initial(t, 'playing');
+  options.canonical = { ...phone, playbackContextId: 'A' };
+  page.push('playback.handoff.release', { ...transfer, playbackContextId: 'A', instruction: 'pause' });
+  await page.flush();
+  await take(page, options, 'C');
   options.canonical = null;
-  const release = { playbackContextId: 'B', instruction: 'pause', newAuthorityClientId: 'phone',
-    newAuthorityDeviceSessionId: 'phone-session', handoffId: 'to-phone', controlVersion: 7 };
-  page.push('playback.context.status', { playbackContext: { ...context('B', ['B0', 'B1'], 1, 'playing'),
-    authorityClientId: 'phone', authorityDeviceSessionId: 'phone-session', controlVersion: 7, epoch: 3, version: 7 } });
-  page.push('playback.handoff.release', release);
+  page.push('playback.context.closed', { playbackContextId: 'C' });
   await page.flush();
-  page.push('playback.handoff.release', release);
-  await page.flush();
-  assert.equal(page.client.subscriptions.has('B'), false);
-  assert.equal(page.requests('playback.context.ensure').length, 1);
+  assert.equal(page.snapshot().contextId, null);
+  assert.equal(page.audio.paused, true);
   assert.equal(page.audio.dataset.trackId, 'a1');
+  assert.equal(page.audio.currentTime, 3.1);
+  assert.equal(page.requests('playback.context.ensure').length, 0);
   assert.equal(record(page), null);
 });
+
+test('a newer local binding takes precedence over the paused queue after reconnect', async (t) => {
+  const { page, options } = await initial(t, 'playing');
+  page.push('playback.handoff.release', { ...transfer, playbackContextId: 'A', instruction: 'pause' });
+  await page.flush();
+  page.client.disconnect();
+  options.canonical = context('chosen', ['chosen-track'], 0, 'paused');
+  page.client.connect();
+  page.client.options.onReady();
+  await page.flush();
+  assert.equal(page.snapshot().contextId, 'chosen');
+  assert.equal(page.audio.dataset.trackId, 'chosen-track');
+  assert.equal(page.requests('playback.context.ensure').length, 0);
+});
+
+test('changing accounts cannot reattach a released local queue', async (t) => {
+  const { page, options } = await initial(t, 'playing');
+  page.push('playback.handoff.release', { ...transfer, playbackContextId: 'A', instruction: 'pause' });
+  await page.flush();
+  page.client.disconnect();
+  options.userName = 'another-listener';
+  options.canonical = null;
+  page.client.connect();
+  page.client.options.onReady();
+  await page.flush();
+  assert.equal(page.audio.dataset.trackId, undefined);
+  assert.deepEqual(page.requests('playback.context.ensure').at(-1).payload.queueSongIds, []);
+});
+
+test('a stale control version, another source and a nonterminal status cannot release the source', async (t) => {
+  const { page, options } = await initial(t, 'playing');
+  await take(page, options, 'B');
+  const status = { ...transfer, sourceClientId: 'web-player-target', status: 'completed' };
+  for (const changes of [{ controlVersion: 6 }, { sourceClientId: 'elsewhere' }, { status: 'committing' },
+    { newAuthorityClientId: 'web-player-target' }, { handoffId: '' }]) {
+    page.push('playback.handoff.status', { ...status, ...changes });
+  }
+  await page.flush();
+  assert.equal(page.audio.paused, false);
+  assert.equal(page.snapshot().contextId, 'B');
+  assert.equal(record(page).borrowed, 'B');
+});
+
+test('bindings.changed verifies the specific local device and never pauses on a notification alone', async (t) => {
+  const { page, options } = await initial(t, 'playing');
+  await take(page, options, 'B');
+  const change = { authorityClientId: 'web-player-target', authorityDeviceSessionId: 'web-player-device:target' };
+  const before = page.requests('playback.context.status').length;
+  page.push('playback.context.bindings.changed', { ...change, authorityDeviceSessionId: 'unrelated' });
+  assert.equal(page.requests('playback.context.status').length, before);
+  page.push('playback.context.bindings.changed', change);
+  await page.flush();
+  assert.equal(page.requests('playback.context.status').length, before + 1);
+  assert.equal(page.audio.paused, false);
+  assert.equal(record(page).borrowed, 'B');
+  options.canonical = phone;
+  page.push('playback.context.bindings.changed', change);
+  assert.equal(page.audio.paused, false);
+  await page.flush();
+  assert.equal(page.audio.paused, true);
+  assert.equal(page.snapshot().contextId, null);
+  assert.equal(record(page), null);
+  assert.equal(page.requests('playback.context.ensure').length, 0);
+});
+
+for (const outcome of ['forwarded', 'not_found', 'forbidden', 'context_closed', 'local']) {
+  test('missing binding on reconnect checks the borrowed task before any restoration: ' + outcome, async (t) => {
+    const { page, options } = await initial(t, 'playing');
+    await take(page, options, 'B');
+    const plays = page.audio.playCalls;
+    const pauses = page.audio.pauseCalls;
+    page.client.disconnect();
+    options.bindings = [];
+    if (outcome === 'forwarded') options.canonical = phone;
+    else if (outcome !== 'local') { options.canonical = null; options.statusError = outcome; }
+    page.client.connect();
+    page.client.options.onReady();
+    await page.flush();
+    assert.equal(page.requests('playback.context.status').at(-1).payload.playbackContextId, 'B');
+    assert.equal(page.requests('playback.context.ensure').length, outcome === 'context_closed' ? 1 : 0);
+    if (outcome === 'forwarded') {
+      assert.equal(page.snapshot().contextId, null);
+      assert.equal(page.audio.paused, true);
+      assert.equal(page.audio.pauseCalls, pauses + 1);
+      assert.equal(record(page), null);
+    } else if (outcome === 'context_closed') {
+      assert.equal(page.audio.dataset.trackId, 'a1');
+      assert.equal(record(page), null);
+    } else {
+      assert.equal(record(page).borrowed, 'B');
+      assert.equal(page.snapshot().contextId, 'B');
+      assert.equal(page.audio.pauseCalls, pauses);
+    }
+    assert.equal(page.audio.playCalls, plays + (outcome === 'context_closed' ? 1 : 0));
+  });
+}
+
+for (const [description, bindings] of [['empty', []], ['stale', [{
+  clientId: 'web-player-target', deviceSessionId: 'web-player-device:target', playbackContextId: 'B',
+}]]]) {
+  test('cold restart does not take back forwarded B when the HTTP list is ' + description, async (t) => {
+    const { page, options } = await initial(t, 'playing');
+    await take(page, options, 'B');
+    page.close();
+    const next = await createPage({ r20: true, store: page.store, gesture: false, bindings, canonical: phone });
+    t.after(() => next.close());
+    next.client.options.onReady();
+    await next.flush();
+    assert.equal(next.requests('playback.context.ensure').length, 0);
+    assert.equal(next.audio.playCalls, 0);
+    assert.equal(next.snapshot().contextId, null);
+    assert.equal(record(next), null);
+  });
+}
 
 test('failed EOF close leaves the borrowed task intact and allows a versioned manual retry', async (t) => {
   const { page, options } = await initial(t);

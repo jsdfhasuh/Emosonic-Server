@@ -49,7 +49,8 @@ async function createPage(options = {}) {
     readyState: options.readyState ?? 4, currentTime: 0, duration: options.duration ?? 120,
     playbackRate: 1, volume: .7, paused: true, ended: false, playCalls: 0,
     load() { this.ended = false; if (!this.src) this.currentTime = 0; },
-    pause() { this.paused = true; this.dispatch('pause'); },
+    pauseCalls: 0,
+    pause() { this.pauseCalls += 1; this.paused = true; this.dispatch('pause'); },
     async play() {
       this.playCalls += 1;
       if (options.playWait) await options.playWait.promise;
@@ -127,10 +128,10 @@ async function createPage(options = {}) {
       if (options.r20) {
         this.userName = options.userName || 'listener';
         this.handoffRestoreVersion = 1;
-        this.fetchContextBindings = async () => options.canonical ? [{
-          clientId: this.registration.clientId, deviceSessionId: this.registration.deviceSessionId,
+        this.fetchContextBindings = async () => options.bindings ?? (options.canonical ? [{
+          clientId: options.canonical.authorityClientId, deviceSessionId: options.canonical.authorityDeviceSessionId,
           playbackContextId: options.canonical.playbackContextId,
-        }] : [];
+        }] : []);
         this._notifyState('registered', { metadata: { protocolVersion: '2.10.0' },
           negotiatedCapabilities: this.registration.capabilities });
       }
@@ -162,7 +163,8 @@ async function createPage(options = {}) {
               const sourceClientId = this.registration.clientId;
               if (action === 'playback.context.status') {
                 if (options.canonical?.playbackContextId !== payload.playbackContextId) {
-                  respond('system.error', { action, code: 'context_closed' });
+                  respond('system.error', { action, code: options.statusError ?? 'context_closed',
+                    playbackContextId: payload.playbackContextId });
                 } else respond(action, { playbackContext: options.canonical, deviceStates: [{
                   clientId: sourceClientId, deviceSessionId: this.registration.deviceSessionId,
                   playbackRate: options.canonical.playbackRate || 1,
