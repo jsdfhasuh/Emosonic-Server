@@ -72,11 +72,14 @@ class HandoffRecovery:
                 os.close(directory)
         self.record = record
 
-    async def capture(self, prepare):
+    async def capture(self, prepare: dict) -> None:
         player = self.player
         context = player.context
-        if self.record:
-            raise PlaybackError('another Handoff owns the recovery record')
+        if self.record and (not self.borrowed(context)
+                            or self.record['localSession'] != self.wire.device_session_id
+                            or self.record['borrowed'] == prepare['playbackContextId']
+                            or any(key in self.record for key in ('rollback', 'ending', 'restoring'))):
+            raise PlaybackError('speaker Handoff recovery is not settled')
         original = {'queueSongIds': [], 'state': 'idle', 'positionMs': 0, 'playbackRate': 1.0}
         if context:
             actual = player.executed
@@ -99,10 +102,31 @@ class HandoffRecovery:
                                 state='paused' if sample['paused'] else 'playing')
             if player._music_cursor(player.context) != player._music_cursor(context) or not self.wire.ready:
                 raise PlaybackError('speaker queue changed while saving the playhead')
+        if self.record:
+            # Only the immediately preceding task is needed until the server chooses the owner.
+            self.save(dict(self.record, borrowed=prepare['playbackContextId'], rollback=original))
+            logger.info('handoff_replacement_saved state=%s queue=%d positionMs=%d',
+                        original['state'], len(original['queueSongIds']), original['positionMs'])
+            return
         self.save({'scope': self.scope, 'localSession': self.wire.device_session_id,
                    'borrowed': prepare['playbackContextId'], 'original': original})
         logger.info('handoff_original_saved state=%s queue=%d positionMs=%d',
                     original['state'], len(original['queueSongIds']), original['positionMs'])
+
+    def settle_replacement(self, context: dict) -> None:
+        """Keep the first snapshot and the confirmed owner, never a stack of queues."""
+        if not self.record or 'rollback' not in self.record:
+            return
+        settled = dict(self.record, borrowed=context['playbackContextId'])
+        del settled['rollback']
+        try:
+            self.save(settled)
+        except OSError:
+            # The on-disk transaction still resolves against the canonical binding on restart.
+            self.record = settled
+            logger.warning('handoff_replacement_checkpoint_cleanup_failed')
+        self.applied_run = None
+        logger.info('handoff_replacement_settled')
 
     async def bind(self):
         """Under the player lock, recover an ended borrow or return the current ordinary binding."""
@@ -122,6 +146,17 @@ class HandoffRecovery:
             self.save(dict(self.record, restoring=True))
         context = await player._ensure_context(None if bindings else original)
         if self.borrowed(context):
+            self.settle_replacement(context)
+            return context, False
+        previous = self.record.get('rollback')
+        if previous and previous['playbackContextId'] == context['playbackContextId']:
+            if (player._music_cursor(context) == player._music_cursor(previous)
+                    and context.get('queueSongIds') == previous['queueSongIds']
+                    and context.get('currentIndex') == previous.get('currentIndex')):
+                await self.restore(context, rollback=True)
+                return context, True
+            # A newer selection on the same borrowed task supersedes the measured playhead.
+            self.settle_replacement(context)
             return context, False
         same_original = player._music_cursor(context) == player._music_cursor(original)
         matches_queue = (context.get('queueSongIds') == original['queueSongIds']
@@ -141,9 +176,9 @@ class HandoffRecovery:
         await self.restore(context)
         return context, True
 
-    async def restore(self, canonical):
+    async def restore(self, canonical: dict, *, rollback: bool = False) -> None:
         player = self.player
-        original = self.record['original']
+        original = self.record['rollback' if rollback else 'original']
         if (not player._is_ours(canonical) or canonical.get('queueSongIds') != original['queueSongIds']
                 or canonical['playbackContextId'] == original.get('playbackContextId')
                 and player._music_cursor(canonical) != player._music_cursor(original)):
@@ -166,6 +201,10 @@ class HandoffRecovery:
         player.applied = canonical['controlVersion']
         player.last_sample = player.last_sample_time = None
         await player._report('passive', state=state)
+        if rollback:
+            self.settle_replacement(canonical)
+            logger.info('handoff_replacement_rolled_back state=%s positionMs=%d', state, original['positionMs'])
+            return
         self.save(None)
         self.applied_run = None
         logger.info('handoff_original_restored state=%s queue=%d positionMs=%d',

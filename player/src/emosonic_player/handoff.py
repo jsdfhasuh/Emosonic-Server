@@ -65,7 +65,8 @@ class Handoff:
 
         self._timer = asyncio.create_task(after_delay())
 
-    async def _discard(self, target, *, restore=True, server_terminal=False):
+    async def _discard(self, target: Target, *, restore: bool = True, server_terminal: bool = False,
+                       cancel_commit: bool = False) -> None:
         if self.target is not target:
             return
         self._clear_timer()
@@ -75,7 +76,7 @@ class Handoff:
             try:
                 await self._adopt(target, await self._status(target.prepare['playbackContextId']))
                 if self.target is not target:
-                    return True
+                    return
                 await self._cancel_failed_commit(target.prepare)
                 confirmed_cancel = True
             except Exception:
@@ -85,30 +86,40 @@ class Handoff:
                 except Exception:
                     pass  # Keep the checkpoint until a binding can be read.
                 if self.target is not target:
-                    return True
+                    return
         uncertain = target.phase == 'confirming' and not confirmed_cancel
         target.phase = 'cancelled'
         async with self.player.lock:
             if self.target is target:
                 self._terminal.append(target.prepare['handoffId'])
-                self.target = None
                 if target.touched_engine:
                     await self.player._safe_stop()
                     self.player.run_id = None
-                if (restore and self.recovery.record and self.player._accept_contexts
-                        and self.wire.ready and self.wire.generation == target.generation):
-                    try:
-                        if uncertain:
-                            self.player._standby_generation = self.wire.generation
-                            self.player.error = 'handoff_restore_pending'
-                        elif (self.player.context and self.player.context.get('playbackContextId') ==
-                              self.recovery.record['original'].get('playbackContextId')):
-                            await self.recovery.restore(self.player.context)
-                        else:
-                            await self.recovery.bind()
-                    except Exception:
-                        self.player._standby_generation = self.wire.generation
-                        self.player.error = 'handoff_restore_pending'
+                try:
+                    # Stop provisional audio before any network wait. The old task is fenced until cancellation.
+                    if cancel_commit:
+                        await self._cancel_failed_commit(target.prepare)
+                finally:
+                    self.target = None
+                    if (restore and target.touched_engine and self.recovery.record and self.player._accept_contexts
+                            and self.wire.ready and self.wire.generation == target.generation):
+                        await self._restore_discarded(uncertain)
+
+    async def _restore_discarded(self, uncertain: bool) -> None:
+        if not uncertain:
+            try:
+                if (self.player.context and self.player.context.get('playbackContextId') ==
+                        self.recovery.record['original'].get('playbackContextId')):
+                    await self.recovery.restore(self.player.context)
+                else:
+                    context, restored = await self.recovery.bind()
+                    if not restored:
+                        await self.player._resume_ordinary(context)
+                return
+            except Exception:
+                pass  # The progress loop retries against the current server binding.
+        self.player._standby_generation = self.wire.generation
+        self.player.error = 'handoff_restore_pending'
 
     async def reset(self):
         self._clear_timer()
@@ -192,10 +203,11 @@ class Handoff:
             return
         queue, index = p.get('queueSongIds'), p.get('currentIndex')
         context = player.context or {}
-        if (self.busy or self.recovery.record or player.follow.active or player.broadcast.occupied
+        if (self.busy or player.follow.active or player.broadcast.occupied
                 or player.announcement or player._announcement_request
                 or context and not player._is_ours(context)
-                or not self.recovery.enabled and (player.run_id or context and context.get('state') != 'idle')
+                or not self.recovery.enabled and (self.recovery.record or player.run_id
+                                                   or context and context.get('state') != 'idle')
                 or p.get('sourceClientId') != p.get('authorityClientId') or not p.get('authorityDeviceSessionId')
                 or not isinstance(queue, list) or type(index) is not int or not 0 <= index < len(queue)
                 or p.get('trackId', queue[index]) != queue[index]):
@@ -221,8 +233,11 @@ class Handoff:
             await self._ready(p, True)
         except Exception:
             if self._current(t) and t.phase != 'cancelled':
-                await self._discard(t)
-                await self._ready(p, False)
+                # Release the server's standby write fence before reporting restored playback.
+                try:
+                    await self._ready(p, False)
+                finally:
+                    await self._discard(t)
 
     async def _commit(self, commit):
         t = self.target
@@ -283,10 +298,7 @@ class Handoff:
                 await self._adopt(t, context)
         except Exception:
             if self._current(t) and t.phase != 'cancelled':
-                was_confirming = t.phase == 'confirming'
-                adopted = await self._discard(t)
-                if not adopted and not was_confirming:
-                    await self._cancel_failed_commit(p)
+                await self._discard(t, cancel_commit=t.phase != 'confirming')
 
     async def _cancel_failed_commit(self, p):
         return await self.wire.request('playback.handoff.cancel', {
@@ -314,6 +326,7 @@ class Handoff:
                     or context['controlVersion'] < t.proof['appliedControlVersion']):
                 return
             player = self.player
+            self.recovery.settle_replacement(context)
             if t.standby_id and t.standby_id != context['playbackContextId']:
                 # The commit retires our standby even when its closed event arrives later.
                 player._closed_contexts.add(t.standby_id)

@@ -52,12 +52,13 @@ class RestoreWire(FakeWire):
         if action != 'playback.handoff.complete':
             return await super().send_confirmed(action, payload, confirmation_action, predicate, **kwargs)
         self.emitted.append((action, copy.deepcopy(payload)))
-        self.canonical = dict(context(), playbackContextId='borrowed', epoch=5, version=11, controlVersion=6,
-                              lifecycle='active', queueRevision=3, queueSongIds=['borrow-one', 'borrow-two'],
+        self.canonical = dict(context(), playbackContextId=payload['playbackContextId'], epoch=5, version=11,
+                              controlVersion=6, lifecycle='active', queueRevision=3,
+                              queueSongIds=list(self.player.handoff.target.prepare['queueSongIds']),
                               currentIndex=payload['queueIndex'], trackId=payload['trackId'], state='playing',
                               positionMs=payload['positionMs'], playbackRate=payload['playbackRate'])
         message = {'action': confirmation_action, 'type': 'state', 'payload': {
-            'handoffId': 'transfer', 'status': 'completed', 'newAuthorityClientId': self.client_id,
+            'handoffId': payload['handoffId'], 'status': 'completed', 'newAuthorityClientId': self.client_id,
             'newAuthorityDeviceSessionId': self.device_session_id}}
         assert predicate(message)
         return message
@@ -106,10 +107,10 @@ class HandoffRestoreTests(unittest.IsolatedAsyncioTestCase):
     async def dispatch(self, action, fields):
         await self.player.on_event({'action': action, 'type': 'command', 'payload': fields})
 
-    async def prepare(self, index=0):
-        queue = ['borrow-one', 'borrow-two']
+    async def prepare(self, index=0, *, task='borrowed', handoff='transfer'):
+        queue = ['borrow-one', 'borrow-two'] if task == 'borrowed' else [task + '-one', task + '-two']
         await self.dispatch('playback.prepare', {
-            'playbackContextId': 'borrowed', 'prepareId': 'prepare', 'handoffId': 'transfer',
+            'playbackContextId': task, 'prepareId': 'prepare-' + handoff, 'handoffId': handoff,
             'sourceClientId': 'desktop', 'authorityClientId': 'desktop', 'authorityDeviceSessionId': 'pc',
             'deviceSessionId': self.wire.device_session_id, 'queueSongIds': queue, 'currentIndex': index,
             'trackId': queue[index], 'positionMs': 1500, 'positionSampledAtServerMs': self.wire.server_time_ms(),
@@ -118,10 +119,10 @@ class HandoffRestoreTests(unittest.IsolatedAsyncioTestCase):
         replies = [p for action, p in self.wire.emitted if action == 'playback.ready']
         return replies[-1]['ready']
 
-    async def commit(self):
+    async def commit(self, *, task='borrowed', handoff='transfer'):
         now = self.wire.server_time_ms()
         await self.dispatch('player.play', {
-            'playbackContextId': 'borrowed', 'handoffId': 'transfer', 'sourceClientId': 'desktop',
+            'playbackContextId': task, 'handoffId': handoff, 'sourceClientId': 'desktop',
             'controlVersion': 6, 'effectiveAtServerMs': now, 'serverTimeMs': now - 300,
             'positionMs': 1600, 'playbackRate': 1.0})
 
@@ -133,9 +134,9 @@ class HandoffRestoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.engine.sample['paused'])
         self.assertEqual(self.engine.loads[-1][0], FakeMedia().stream_url(['borrow-one', 'borrow-two'][index]))
 
-    async def close_borrowed(self):
+    async def close_borrowed(self, task='borrowed'):
         self.wire.canonical = None
-        await self.wire.deliver('playback.context.closed', {'playbackContextId': 'borrowed'})
+        await self.wire.deliver('playback.context.closed', {'playbackContextId': task})
 
     def assert_original(self, state, position):
         for actual in (self.player.executed, self.wire.canonical):
@@ -160,6 +161,123 @@ class HandoffRestoreTests(unittest.IsolatedAsyncioTestCase):
         await self.wire.deliver('playback.context.closed', {'playbackContextId': 'borrowed'})
         self.assertEqual(self.engine.run, restored_run)
         self.assert_original('paused', 0)
+
+    async def test_successive_transfers_preserve_only_the_first_queue_through_restart_and_final_eof(self):
+        await self.set_original('paused', 3100)
+        await self.transfer()
+        first = copy.deepcopy(self.player.handoff.recovery.record['original'])
+        await self.engine.pause()
+        await self.engine.seek(4321)
+        for previous, task in [('borrowed', 'phone'), ('phone', 'laptop')]:
+            self.assertTrue(await self.prepare(1, task=task, handoff=task))
+            await self.commit(task=task, handoff=task)
+            active_run = self.player.run_id
+            await self.wire.deliver('playback.context.closed', {'playbackContextId': previous})
+            self.assertEqual(self.player.run_id, active_run)
+            self.assertFalse(self.engine.sample['paused'])
+            self.assertEqual(self.player.executed['trackId'], task + '-two')
+            record = self.player.handoff.recovery.record
+            self.assertEqual(record['original'], first)
+            self.assertEqual(record['borrowed'], task)
+            self.assertNotIn('rollback', record)
+        await self.restart_player()
+        self.assertEqual(self.player.context['playbackContextId'], 'laptop')
+        await self.player.start()
+        await self.engine.play()
+        await self.engine.events.put(PlaybackEvent('eof', self.player.run_id, 1))
+        async with asyncio.timeout(2):
+            while self.player.handoff.recovery.record:
+                await asyncio.sleep(0)
+        self.assert_original('paused', 3100)
+        self.assertEqual([p['playbackContextId'] for action, p in self.wire.requests
+                          if action == 'playback.context.close'], ['laptop'])
+
+    async def test_replacement_cancel_restores_measured_borrowed_playhead_then_close_restores_original(self):
+        await self.transfer(index=1)
+        await self.engine.seek(4321)
+        await self.engine.set_speed(1.25)
+        self.assertTrue(await self.prepare(task='phone', handoff='second'))
+        await self.wire.deliver('playback.handoff.cancel', {'handoffId': 'second', 'playbackContextId': 'phone'})
+        self.assertEqual(self.player.executed['trackId'], 'borrow-two')
+        self.assertEqual(self.engine.sample['position_ms'], 4321)
+        self.assertEqual(self.engine.sample['speed'], 1.25)
+        self.assertFalse(self.engine.sample['paused'])
+        await self.close_borrowed()
+        self.assert_original('paused', 0)
+
+    async def test_restart_during_replacement_recovers_paused_borrow_then_can_replace_again(self):
+        await self.transfer()
+        await self.engine.pause()
+        await self.engine.seek(4567)
+        self.assertTrue(await self.prepare(task='phone', handoff='second'))
+        await self.restart_player()
+        self.assertEqual(self.player.executed['playbackContextId'], 'borrowed')
+        self.assertEqual(self.engine.sample['position_ms'], 4567)
+        self.assertTrue(self.engine.sample['paused'])
+        self.assertTrue(await self.prepare(task='phone', handoff='retry'))
+        await self.commit(task='phone', handoff='retry')
+        await self.close_borrowed('phone')
+        self.assert_original('paused', 0)
+
+    async def test_restart_after_server_commit_before_local_adoption_keeps_winner(self):
+        await self.transfer()
+        self.assertTrue(await self.prepare(task='phone', handoff='second'))
+        with patch.object(self.player.handoff, '_adopt'):
+            await self.commit(task='phone', handoff='second')
+        await self.restart_player()
+        self.assertEqual(self.player.executed['trackId'], 'phone-one')
+        self.assertNotIn('rollback', self.player.handoff.recovery.record)
+        await self.close_borrowed('phone')
+        self.assert_original('paused', 0)
+
+    async def test_failed_replacement_checkpoint_cannot_interrupt_current_audio(self):
+        await self.transfer()
+        run = self.player.run_id
+        with patch.object(self.player.handoff.recovery, 'save', side_effect=OSError('disk full')):
+            self.assertFalse(await self.prepare(task='phone', handoff='second'))
+        self.assertEqual(self.engine.run, run)
+        self.assertFalse(self.engine.sample['paused'])
+        await self.close_borrowed()
+        self.assert_original('paused', 0)
+
+    async def test_failed_playback_proof_stops_incoming_audio_before_cancel_and_resumes_previous_task(self):
+        await self.transfer()
+        await self.engine.seek(2876)
+        self.assertTrue(await self.prepare(task='phone', handoff='second'))
+        self.engine.sample['buffering'] = True
+        request = self.wire.request
+        runs_at_cancel = []
+
+        async def check_cancel(action, fields, **kwargs):
+            if action == 'playback.handoff.cancel':
+                runs_at_cancel.append(self.engine.run)
+                self.engine.sample['buffering'] = False
+            return await request(action, fields, **kwargs)
+
+        with patch.object(self.wire, 'request', side_effect=check_cancel):
+            await self.commit(task='phone', handoff='second')
+        self.assertEqual(runs_at_cancel, [None])
+        self.assertEqual(self.player.executed['trackId'], 'borrow-one')
+        self.assertFalse(self.engine.sample['paused'])
+        self.assertEqual(self.engine.sample['position_ms'], 2876)
+        await self.close_borrowed()
+        self.assert_original('paused', 0)
+
+    async def test_replacement_after_restart_with_originally_idle_speaker_returns_to_idle(self):
+        idle = dict(self.wire.canonical, state='idle', queueSongIds=[], positionMs=0, playbackRate=1.0)
+        del idle['trackId'], idle['currentIndex']
+        self.wire.canonical = idle
+        await self.restart_player()
+        await self.transfer()
+        self.wire.canonical.update(state='paused', positionMs=0)
+        await self.restart_player()
+        await self.engine.set_speed(1.0)
+        self.assertTrue(await self.prepare(task='phone', handoff='second'))
+        await self.commit(task='phone', handoff='second')
+        await self.close_borrowed('phone')
+        self.assertEqual(self.player.executed['state'], 'idle')
+        self.assertEqual(self.player.executed['queueSongIds'], [])
+        self.assertIsNone(self.player.handoff.recovery.record)
 
     async def test_closed_restores_original_playing_at_measured_position(self):
         await self.set_original('playing', 4321)

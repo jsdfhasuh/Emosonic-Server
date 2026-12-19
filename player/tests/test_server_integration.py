@@ -94,8 +94,12 @@ class FakeEngine:
         self.paused = True
         self.volume = 25
         self.speed = 1.0
+        self.fail_next_load = False
 
     async def load(self, url, run_id, position_ms=0):
+        if self.fail_next_load:
+            self.fail_next_load = False
+            raise RuntimeError('synthetic media load failure')
         self.run = run_id
         self.loads.append((url, run_id))
         self.position, self.paused = position_ms, True
@@ -187,7 +191,7 @@ class ServerIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 await self.hub.pump()
                 await asyncio.sleep(.01)
 
-    async def handoff_with_original_queue(self, *, natural_end):
+    async def handoff_with_original_queue(self, *, natural_end, replace_paused=False, fail_preload=False):
         self.app.config['WEBAPP']['emo_strict_v2_handoff_enabled'] = True
         original_queue = [f'speaker-track-{number}' for number in range(10)]
         async with AsyncExitStack() as stack:
@@ -214,22 +218,68 @@ class ServerIntegrationTests(unittest.IsolatedAsyncioTestCase):
             await speaker.reconcile()
             original_id = speaker.context['playbackContextId']
             await speaker.engine.seek(3100)
-            await desktop.reconcile()
-            await desktop.cli('play', {'song': 'desktop-song'})
-            await self.until(lambda: (desktop.executed or {}).get('state') == 'playing' and not desktop.engine.paused)
-            borrowed_id = desktop.context['playbackContextId']
-            await desktop.cli('handoff', {'target': speaker.wire.client_id})
-            await self.until(lambda: (speaker.executed or {}).get('playbackContextId') == borrowed_id and
-                             not speaker.engine.paused and desktop.engine.paused and desktop.run_id is None, timeout=6)
-            self.assertEqual(speaker.engine.loads[-1][0], speaker.media.stream_url('desktop-song'))
 
             async def status(context_id):
                 result = await self.wire.request('playback.context.status', {'playbackContextId': context_id},
                                                  type='state', reply_actions={'playback.context.status'})
                 return result['payload']
 
-            transferred = (await status(borrowed_id))['playbackContext']
-            self.assertEqual(transferred['authorityClientId'], speaker.wire.client_id)
+            async def play(source, song):
+                await source.reconcile()
+                await source.cli('play', {'song': song})
+                await self.until(lambda: (source.executed or {}).get('state') == 'playing' and not source.engine.paused)
+
+            async def handoff(source):
+                context_id = source.context['playbackContextId']
+                terminal = source.wire.expect_event('playback.handoff.status', lambda m: (
+                    m['payload']['playbackContextId'] == context_id and
+                    m['payload']['status'] in ('completed', 'failed', 'cancelled', 'timedOut')), timeout=6)
+                await source.cli('handoff', {'target': speaker.wire.client_id})
+                return (await terminal)['payload']
+
+            async def transfer(source, song):
+                context_id = source.context['playbackContextId']
+                result = await handoff(source)
+                self.assertEqual(result['status'], 'completed', result)
+                await self.until(lambda: (speaker.executed or {}).get('playbackContextId') == context_id and
+                                 not speaker.engine.paused and source.engine.paused and source.run_id is None, timeout=6)
+                self.assertEqual(speaker.engine.loads[-1][0], speaker.media.stream_url(song))
+                transferred = (await status(context_id))['playbackContext']
+                self.assertEqual(transferred['authorityClientId'], speaker.wire.client_id)
+                return transferred
+
+            await play(desktop, 'desktop-song')
+            transferred = await transfer(desktop, 'desktop-song')
+            if replace_paused:
+                await self.wire.request('player.pause', {
+                    'playbackContextId': transferred['playbackContextId'],
+                    'baseControlVersion': transferred['controlVersion']})
+                await self.until(lambda: speaker.engine.paused and speaker.executed['state'] == 'paused' and
+                                 speaker.applied == transferred['controlVersion'] + 1)
+                phone = await connect('phone-r19')
+                await play(phone, 'phone-song')
+                if fail_preload:
+                    previous_run = speaker.run_id
+                    previous_position = speaker.engine.position
+                    speaker.engine.fail_next_load = True
+                    failure = await handoff(phone)
+                    self.assertEqual((failure['status'], failure['errorCode']), ('failed', 'prepare_failed'))
+                    await self.until(lambda: speaker.run_id and speaker.run_id != previous_run and
+                                     speaker.engine.paused and speaker.error is None)
+                    self.assertFalse(phone.engine.paused)
+                    self.assertEqual(speaker.engine.loads[-1][0], speaker.media.stream_url('desktop-song'))
+                    self.assertEqual(speaker.engine.position, previous_position)
+                    await self.wire.request('player.seek', {
+                        'playbackContextId': transferred['playbackContextId'],
+                        'baseControlVersion': transferred['controlVersion'] + 1, 'positionMs': 4800})
+                    await self.until(lambda: speaker.engine.position == 4800 and speaker.engine.paused and
+                                     speaker.applied == transferred['controlVersion'] + 2)
+                transferred = await transfer(phone, 'phone-song')
+                self.assertEqual(transferred['queueSongIds'], ['phone-song'])
+                bindings = await self.player.cli('contexts', {
+                    'client_id': speaker.wire.client_id, 'session_id': speaker.wire.device_session_id})
+                self.assertEqual([item['playbackContextId'] for item in bindings], [transferred['playbackContextId']])
+            borrowed_id = transferred['playbackContextId']
             if natural_end:
                 await speaker.engine.events.put(PlaybackEvent('eof', speaker.run_id, 1))
             else:
@@ -256,6 +306,12 @@ class ServerIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_r19_desktop_handoff_then_native_final_eof_restores_occupied_speaker(self):
         await self.handoff_with_original_queue(natural_end=True)
+
+    async def test_phone_replaces_paused_desktop_handoff_then_close_restores_original_speaker_queue(self):
+        await self.handoff_with_original_queue(natural_end=False, replace_paused=True)
+
+    async def test_failed_phone_preload_keeps_desktop_controllable_then_retry_and_eof_restore_original(self):
+        await self.handoff_with_original_queue(natural_end=True, replace_paused=True, fail_preload=True)
 
     async def test_new_identity_cli_and_app_share_canonical_queue(self):
         self.assertTrue(self.wire.ready)
