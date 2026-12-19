@@ -8,6 +8,7 @@ import uuid
 
 from .errors import PlaybackError
 from .handoff_restore import HandoffRecovery
+from .protocol import ProtocolError
 
 
 @dataclass
@@ -27,6 +28,7 @@ class Source:
     handoff_id: str
     version: int
     generation: int
+    run: str | None
     new_pair: tuple | None = None
 
 
@@ -130,6 +132,7 @@ class Handoff:
 
     async def start(self, target_client_id):
         context = self.player.context
+        run, generation = self.player.run_id, self.wire.generation
         if (not self._supports() or not context or not self.player._is_ours(context)
                 or not target_client_id or target_client_id == self.wire.client_id):
             raise PlaybackError('handoff source or target unavailable')
@@ -143,9 +146,10 @@ class Handoff:
             'targetDeviceSessionId': matches[0],
             'baseControlVersion': context['controlVersion']})
         result = reply['payload']
-        if self.source is None and result['handoffId'] not in self._terminal:
+        if (self.source is None and result['handoffId'] not in self._terminal
+                and generation == self.wire.generation and run == self.player.run_id):
             self.source = Source(context['playbackContextId'], result['handoffId'],
-                                 context['controlVersion'], self.wire.generation)
+                                 context['controlVersion'], generation, run)
         return result
 
     async def cancel(self):
@@ -162,6 +166,12 @@ class Handoff:
     async def on_event(self, message):
         action = message['action']
         p = message.get('payload', {})
+        if (action == 'playback.context.bindings.changed' and self.source
+                and self.player._is_ours(p) and self.recovery.borrowed(self.player.context)):
+            # A binding hint carries no Context or Handoff ID. Resolve the
+            # outstanding source transaction before touching the engine.
+            await self._recover_release(self.source)
+            return True
         if action in ('playback.context.status', 'queue.context.sync'):
             context = p.get('playbackContext', p)
             target = self.target
@@ -170,12 +180,22 @@ class Handoff:
                     await self._adopt(target, context)
                 return True
             source = self.source
+            if (source and not source.new_pair and context.get('playbackContextId') == source.context_id
+                    and self.recovery.borrowed(self.player.context) and not self.player._is_ours(context)):
+                await self._recover_release(source, context)
+                return True
             if (source and source.new_pair and context.get('playbackContextId') == source.context_id
                     and (context.get('authorityClientId'), context.get('authorityDeviceSessionId')) == source.new_pair):
                 return True  # release follows the transferred-context snapshot
             return False
         if action == 'playback.context.closed' and self.target:
             return p.get('playbackContextId') == self.target.standby_id
+        if (action == 'playback.context.closed' and self.source
+                and p.get('playbackContextId') == self.source.context_id):
+            self._clear_timer()
+            self._terminal.append(self.source.handoff_id)
+            self.source = None
+            return False  # Let the ordinary close path restore the original task.
         if action == 'playback.prepare':
             if self._supports() and message.get('type') == 'command':
                 await self._prepare(p)
@@ -354,7 +374,8 @@ class Handoff:
         if (not source and action == 'playback.handoff.status' and p.get('sourceClientId') == self.wire.client_id
                 and context.get('playbackContextId') == context_id and self.player._is_ours(context)
                 and p.get('status') in ('preparing', 'ready', 'committing', 'completed')):
-            source = self.source = Source(context_id, handoff_id, context['controlVersion'], self.wire.generation)
+            source = self.source = Source(context_id, handoff_id, context['controlVersion'],
+                                          self.wire.generation, self.player.run_id)
         if (not source or (handoff_id, context_id) != (source.handoff_id, source.context_id)
                 or source.generation != self.wire.generation):
             return
@@ -372,15 +393,30 @@ class Handoff:
         elif action == 'playback.handoff.release' and p.get('instruction') == 'pause' and source.new_pair == pair:
             await self._release(source)
 
-    async def _recover_release(self, source):
-        # Completed is durable. If the one-shot release was lost, confirm the new owner first.
+    async def _recover_release(self, source: Source, context: dict | None = None) -> None:
+        # The canonical transfer can outlive either completion notification.
         try:
-            context = await self._status(source.context_id)
-            if (context.get('authorityClientId'), context.get('authorityDeviceSessionId')) == source.new_pair:
-                await self._release(source)
-        except Exception:
-            if self.source is source and self.wire.ready:
-                self._timeout(1, self._recover_release, source)
+            if context is None:
+                context = await self._status(source.context_id)
+            pair = (context.get('authorityClientId'), context.get('authorityDeviceSessionId'))
+            previous = self.player.context or {}
+            if (context.get('playbackContextId') != source.context_id or not all(pair)
+                    or pair[0] == self.wire.client_id or source.new_pair and pair != source.new_pair
+                    or context.get('controlVersion', 0) < source.version + 1
+                    or context.get('epoch') != previous.get('epoch', 0) + 1):
+                return
+            source.new_pair = pair
+            await self._release(source)
+        except ProtocolError as error:
+            if self.source is not source or not self.wire.ready or source.generation != self.wire.generation:
+                return
+            if str(error) == 'context_closed':
+                self._clear_timer()
+                self._terminal.append(source.handoff_id)
+                self.source = None
+                await self.player._context_closed(source.context_id, source.generation)
+                return
+            self._timeout(1, self._recover_release, source)
 
     async def _release(self, source):
         async with self.player.lock:
@@ -389,9 +425,23 @@ class Handoff:
             self._clear_timer()
             self._terminal.append(source.handoff_id)
             self.source = None
+            context = self.player.context or {}
+            if (self.player.run_id != source.run or context.get('playbackContextId') != source.context_id
+                    or context.get('controlVersion') != source.version or not self.player._is_ours(context)):
+                return
             self.player.run_id = None
             self.player.executed = self.player.context = None
             await self.player._safe_stop()
-        # The transferred context remains active on the target. Become an idle target for a return handoff.
+            if self.recovery.borrowed(context):
+                # The transferred task is still playing elsewhere. Preserve the
+                # original selection without autoplay, even after a restart.
+                self.player._standby_generation = source.generation
+                try:
+                    self.recovery.begin_restore(forwarded=True)
+                except OSError:
+                    self.player.error = 'handoff_restore_pending'
+                    return
+                await self.player._restore_standby()
+                return
         if self.wire.ready and self.wire.generation == source.generation:
             await self.player.reconcile()

@@ -9,6 +9,7 @@ import tempfile
 
 from .config import recovery_scope
 from .errors import PlaybackError
+from .protocol import ProtocolError
 
 
 logger = logging.getLogger(__name__)
@@ -128,6 +129,29 @@ class HandoffRecovery:
         self.applied_run = None
         logger.info('handoff_replacement_settled')
 
+    def begin_restore(self, *, forwarded: bool) -> None:
+        """Persist the decision before ensure, including across a lost response."""
+        original = self.record['original']
+        if forwarded and original['state'] == 'playing':
+            original = dict(original, state='paused')
+        self.save(dict(self.record, original=original, restoring=True))
+
+    async def _forwarded(self) -> bool:
+        """An empty local binding list alone cannot establish that the task ended."""
+        context_id = self.record['borrowed']
+        if context_id in self.player._closed_contexts:
+            return False
+        try:
+            context = await self.player.handoff._status(context_id)
+        except ProtocolError as error:
+            if str(error) == 'context_closed':
+                return False
+            raise
+        if (context.get('playbackContextId') != context_id or not context.get('authorityClientId')
+                or not context.get('authorityDeviceSessionId') or self.player._is_ours(context)):
+            raise PlaybackError('Handoff recovery binding changed during lookup')
+        return True
+
     async def bind(self):
         """Under the player lock, recover an ended borrow or return the current ordinary binding."""
         player = self.player
@@ -135,7 +159,7 @@ class HandoffRecovery:
             return await player._ensure_context(), False
         if self.record['localSession'] != self.wire.device_session_id:
             raise PlaybackError('Handoff recovery device session changed')
-        original = self.record['original']
+        generation = self.wire.generation
         listed = await self.wire.request('playback.context.list', {
             'authorityClientId': self.wire.client_id, 'authorityDeviceSessionId': self.wire.device_session_id,
         }, type='state', reply_actions={'playback.context.list'})
@@ -143,7 +167,11 @@ class HandoffRecovery:
         if len(bindings) > 1:
             raise PlaybackError('ambiguous Handoff recovery binding')
         if not bindings and not self.record.get('restoring'):
-            self.save(dict(self.record, restoring=True))
+            forwarded = await self._forwarded()
+            if generation != self.wire.generation or not self.wire.ready or not player._accept_contexts:
+                raise PlaybackError('Handoff recovery connection changed')
+            self.begin_restore(forwarded=forwarded)
+        original = self.record['original']
         context = await player._ensure_context(None if bindings else original)
         if self.borrowed(context):
             self.settle_replacement(context)

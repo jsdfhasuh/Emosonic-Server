@@ -23,8 +23,14 @@ class RestoreWire(FakeWire):
     username = 'listener'
     handoff_restore = True
     negotiated = {'effectiveAtPlayback': True, 'playbackPrepare': True}
+    remote = None
 
     async def request(self, action, payload, **kwargs):
+        if action == 'device.list':
+            return {'payload': {'devices': [{'clientId': 'phone', 'deviceSessionId': 'phone-session'}]}}
+        if action == 'playback.handoff.start':
+            self.requests.append((action, copy.deepcopy(payload)))
+            return {'payload': {'handoffId': 'onward', 'status': 'preparing'}}
         if action not in ('playback.context.list', 'playback.context.ensure', 'playback.context.status',
                           'playback.context.close'):
             return await super().request(action, payload, **kwargs)
@@ -39,6 +45,9 @@ class RestoreWire(FakeWire):
                                       queueSongIds=list(queue), currentIndex=index, positionMs=payload['positionMs'],
                                       state=payload['state'], trackId=queue[index] if queue else None)
             return {'payload': copy.deepcopy(self.canonical)}
+        if (action == 'playback.context.status' and self.remote
+                and self.remote['playbackContextId'] == payload['playbackContextId']):
+            return {'payload': {'playbackContext': copy.deepcopy(self.remote), 'deviceStates': []}}
         if not self.canonical or self.canonical['playbackContextId'] != payload['playbackContextId']:
             raise ProtocolError('context_closed')
         if action == 'playback.context.status':
@@ -138,6 +147,23 @@ class HandoffRestoreTests(unittest.IsolatedAsyncioTestCase):
         self.wire.canonical = None
         await self.wire.deliver('playback.context.closed', {'playbackContextId': task})
 
+    async def start_onward(self) -> dict:
+        reply = await self.player.cli('handoff', {'target': 'phone'})
+        self.assertEqual(self.wire.requests[-1], ('playback.handoff.start', {
+            'playbackContextId': 'borrowed', 'baseControlVersion': 6,
+            'targetClientId': 'phone', 'targetDeviceSessionId': 'phone-session'}))
+        base = {'handoffId': reply['handoffId'], 'playbackContextId': 'borrowed',
+                'sourceClientId': 'client', 'controlVersion': 6}
+        await self.wire.deliver('playback.handoff.status', dict(base, status='preparing'))
+        return base
+
+    def transfer_to_phone(self, base: dict) -> dict:
+        self.wire.remote = dict(self.wire.canonical, authorityClientId='phone',
+                                authorityDeviceSessionId='phone-session', epoch=6, controlVersion=7)
+        self.wire.canonical = None
+        return dict(base, controlVersion=7, newAuthorityClientId='phone',
+                    newAuthorityDeviceSessionId='phone-session')
+
     def assert_original(self, state, position):
         for actual in (self.player.executed, self.wire.canonical):
             self.assertEqual(actual['queueSongIds'], self.original_queue)
@@ -161,6 +187,158 @@ class HandoffRestoreTests(unittest.IsolatedAsyncioTestCase):
         await self.wire.deliver('playback.context.closed', {'playbackContextId': 'borrowed'})
         self.assertEqual(self.engine.run, restored_run)
         self.assert_original('paused', 0)
+
+    async def test_onward_release_stops_borrowed_and_preserves_original_silently(self):
+        await self.set_original('playing', 3141)
+        await self.transfer(index=1)
+        borrowed_run = self.player.run_id
+        base = await self.start_onward()
+        self.assertEqual(self.player.run_id, borrowed_run)
+        self.assertFalse(self.engine.sample['paused'])
+        moved = self.transfer_to_phone(base)
+        with patch.object(self.engine, 'play', wraps=self.engine.play) as play:
+            await self.wire.deliver('playback.handoff.status', dict(moved, status='completed'))
+            await self.wire.deliver('playback.context.status', {'playbackContext': self.wire.remote})
+            await self.dispatch('playback.handoff.release', dict(moved, instruction='pause'))
+            self.assert_original('paused', 3141)
+            self.assertIsNone(self.player.handoff.recovery.record)
+            restored_run = self.player.run_id
+            await self.dispatch('playback.handoff.release', dict(moved, instruction='pause'))
+            await self.wire.deliver('playback.context.closed', {'playbackContextId': 'borrowed'})
+            self.assertEqual(self.player.run_id, restored_run)
+            play.assert_not_awaited()
+        self.assertEqual(self.wire.remote['state'], 'playing')
+        self.assertFalse(any(action == 'playback.context.close' for action, _ in self.wire.requests))
+
+    async def test_missing_release_uses_confirmed_owner_and_keeps_paused_original(self):
+        await self.set_original('paused', 3170)
+        await self.transfer()
+        moved = self.transfer_to_phone(await self.start_onward())
+        await self.wire.deliver('playback.handoff.status', dict(moved, status='completed'))
+        await self.player.handoff._recover_release(self.player.handoff.source)
+        self.assert_original('paused', 3170)
+
+    async def test_binding_hint_rechecks_owner_when_both_completion_messages_were_lost(self):
+        await self.set_original('playing', 3141)
+        await self.transfer()
+        base = await self.start_onward()
+        hint = {'authorityClientId': 'client', 'authorityDeviceSessionId': 'session'}
+        original_run = self.player.run_id
+        await self.wire.deliver('playback.context.bindings.changed', hint)
+        self.assertEqual(self.player.run_id, original_run)
+        self.transfer_to_phone(base)
+        await self.wire.deliver('playback.context.bindings.changed', dict(hint, authorityDeviceSessionId='other'))
+        self.assertEqual(self.player.run_id, original_run)
+        self.assertFalse(self.engine.sample['paused'])
+        await self.wire.deliver('playback.context.bindings.changed', hint)
+        self.assert_original('paused', 3141)
+
+    async def test_foreign_snapshot_without_new_epoch_is_not_a_completed_transfer(self):
+        await self.set_original('playing', 3141)
+        await self.transfer()
+        base = await self.start_onward()
+        original_run = self.player.run_id
+        self.transfer_to_phone(base)
+        await self.wire.deliver('playback.context.status', {'playbackContext': dict(self.wire.remote, epoch=5)})
+        self.assertEqual(self.player.run_id, original_run)
+        self.assertFalse(self.engine.sample['paused'])
+        await self.wire.deliver('playback.context.status', {'playbackContext': self.wire.remote})
+        self.assert_original('paused', 3141)
+
+    async def test_restart_without_onward_receipts_checks_borrowed_owner_before_ensure(self):
+        await self.set_original('playing', 3141)
+        await self.transfer()
+        self.transfer_to_phone(await self.start_onward())
+        self.wire.requests.clear()
+        await self.restart_player()
+        self.assertEqual([action for action, _ in self.wire.requests[:3]],
+                         ['playback.context.list', 'playback.context.status', 'playback.context.ensure'])
+        self.assertEqual(self.wire.requests[2][1]['state'], 'paused')
+        self.assert_original('paused', 3141)
+
+    async def test_release_then_lost_restore_ack_stays_silent_after_restart(self):
+        await self.set_original('playing', 3141)
+        await self.transfer()
+        moved = self.transfer_to_phone(await self.start_onward())
+        await self.wire.deliver('playback.handoff.status', dict(moved, status='completed'))
+        request = self.wire.request
+
+        async def lose_ack(action, fields, **kwargs):
+            response = await request(action, fields, **kwargs)
+            if action == 'playback.context.ensure':
+                raise ProtocolError('request_timeout')
+            return response
+
+        with patch.object(self.wire, 'request', side_effect=lose_ack):
+            await self.dispatch('playback.handoff.release', dict(moved, instruction='pause'))
+        self.assertIsNone(self.engine.run)
+        self.assertEqual(self.wire.canonical['state'], 'paused')
+        self.wire.remote = None
+        await self.restart_player()
+        self.assert_original('paused', 3141)
+
+    async def test_late_release_cannot_stop_a_newer_run(self):
+        await self.transfer()
+        moved = self.transfer_to_phone(await self.start_onward())
+        await self.wire.deliver('playback.handoff.status', dict(moved, status='completed'))
+        await self.player._load(self.player.context, paused=False)
+        newer_run = self.player.run_id
+        await self.dispatch('playback.handoff.release', dict(moved, instruction='pause'))
+        self.assertEqual(self.player.run_id, newer_run)
+        self.assertFalse(self.engine.sample['paused'])
+
+    async def test_unknown_transfer_result_cannot_autoplay_or_discard_original(self):
+        await self.set_original('playing', 3141)
+        await self.transfer()
+        self.transfer_to_phone(await self.start_onward())
+        with patch.object(self.player.handoff, '_status', side_effect=ProtocolError('request_timeout')):
+            with self.assertRaisesRegex(ProtocolError, 'request_timeout'):
+                await self.player.reconcile()
+        self.assertIsNone(self.engine.run)
+        self.assertIsNone(self.wire.canonical)
+        self.assertNotIn('restoring', self.player.handoff.recovery.record)
+        await self.restart_player()
+        self.assert_original('paused', 3141)
+
+    async def test_failed_onward_keeps_borrowed_audio_and_close_resumes_original(self):
+        await self.set_original('playing', 3141)
+        await self.transfer()
+        borrowed_run = self.player.run_id
+        base = await self.start_onward()
+        await self.wire.deliver('playback.handoff.status', dict(base, status='failed'))
+        self.assertEqual(self.player.run_id, borrowed_run)
+        self.assertFalse(self.engine.sample['paused'])
+        await self.close_borrowed()
+        self.assert_original('playing', 3141)
+
+    async def test_confirmed_close_without_onward_result_releases_source_fence(self):
+        await self.set_original('playing', 3141)
+        await self.transfer()
+        await self.start_onward()
+        self.wire.canonical = None
+        await self.wire.deliver('playback.context.bindings.changed', {
+            'authorityClientId': 'client', 'authorityDeviceSessionId': 'session'})
+        self.assertIsNone(self.player.handoff.source)
+        self.assert_original('playing', 3141)
+
+    async def test_offline_close_resumes_original_playing_after_confirmed_context_closed(self):
+        await self.set_original('playing', 3141)
+        await self.transfer()
+        self.wire.canonical = None
+        await self.restart_player()
+        self.assert_original('playing', 3141)
+
+    async def test_final_eof_resumes_original_playing_after_confirmed_close(self):
+        await self.set_original('playing', 3141)
+        await self.transfer(index=1)
+        await self.player.start()
+        await self.engine.events.put(PlaybackEvent('eof', self.player.run_id, 1))
+        async with asyncio.timeout(2):
+            while self.player.handoff.recovery.record:
+                await asyncio.sleep(0)
+        self.assert_original('playing', 3141)
+        self.assertEqual([p['playbackContextId'] for action, p in self.wire.requests
+                          if action == 'playback.context.close'], ['borrowed'])
 
     async def test_successive_transfers_preserve_only_the_first_queue_through_restart_and_final_eof(self):
         await self.set_original('paused', 3100)

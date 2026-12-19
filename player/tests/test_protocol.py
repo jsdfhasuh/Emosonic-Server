@@ -187,6 +187,19 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
             await self.client.request('device.list', {})
         self.assertFalse(self.client._pending)
 
+    async def test_closed_status_returns_only_the_authoritative_error_code(self):
+        self.socket.suppress = True
+        request = asyncio.create_task(self.client.request(
+            'playback.context.status', {'playbackContextId': 'borrowed'}, type='state',
+            reply_actions={'playback.context.status'}))
+        await asyncio.sleep(0)
+        error = self.event('system.error', code='context_closed', message='private server text')
+        error['payload']['action'] = 'playback.context.status'
+        error['requestId'] = self.socket.messages[-1]['requestId']
+        await self.socket.handlers['message'](error)
+        with self.assertRaisesRegex(ProtocolError, '^context_closed$'):
+            await request
+
     async def test_disconnect_fails_pending_and_waiters(self):
         self.socket.suppress = True
         request = asyncio.create_task(self.client.request('device.list', {}))

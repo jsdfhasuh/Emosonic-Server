@@ -15,7 +15,9 @@ from emosonic_player.stream import MediaClient
 
 
 @unittest.skipUnless(os.environ.get('EMOSONIC_QUEUE_FIXTURE'), 'requires disposable advanced-profile server and mpv')
-class LiveHandoffTests(unittest.IsolatedAsyncioTestCase):
+class _LiveHandoffFixture(unittest.IsolatedAsyncioTestCase):
+    additional_players = ()
+
     async def asyncSetUp(self):
         self.fixture = json.loads(Path(os.environ['EMOSONIC_QUEUE_FIXTURE']).read_text())
         self.edges = []
@@ -25,7 +27,7 @@ class LiveHandoffTests(unittest.IsolatedAsyncioTestCase):
         self.song = self.fixture['songs'][0]
         credentials = (f"http://127.0.0.1:{self.fixture['port']}", self.fixture['username'], self.fixture['password'])
         self.players = []
-        for role in ('first', 'second'):
+        for role in ('first', 'second', *self.additional_players):
             runtime = tempfile.TemporaryDirectory()
             self.addCleanup(runtime.cleanup)
             engine = MpvPlayer('null', runtime.name, allow_null_output_for_tests=True)
@@ -34,9 +36,10 @@ class LiveHandoffTests(unittest.IsolatedAsyncioTestCase):
             media = MediaClient(*credentials)
             self.addAsyncCleanup(media.close)
             name = role + '-' + uuid.uuid4().hex[:10]
-            wire = ProtocolClient(*credentials, name, name + '-session', role)
+            restoring = role == 'second' and bool(self.additional_players)
+            wire = ProtocolClient(*credentials, name, name + '-session', role, offer_handoff_restore=restoring)
             self.addAsyncCleanup(wire.close)
-            player = Player(wire, engine, media)
+            player = Player(wire, engine, media, runtime.name if restoring else None)
 
             async def receive(message, local=player):
                 action, payload = message['action'], message['payload']
@@ -56,7 +59,7 @@ class LiveHandoffTests(unittest.IsolatedAsyncioTestCase):
             await player.reconcile()
             self.players.append(player)
         self.addCleanup(self.hold_commit.set)
-        self.source, self.target = self.players
+        self.source, self.target = self.players[:2]
         await self.source.cli('play', {'song': self.song})
         await self.until(lambda: self.source.run_id and (self.source.executed or {}).get('state') == 'playing')
         self.context_id = self.source.context['playbackContextId']
@@ -95,6 +98,8 @@ class LiveHandoffTests(unittest.IsolatedAsyncioTestCase):
         print(f"Handoff confirmed, epoch={context['epoch']} version={context['controlVersion']} "
               f"queueRevision={context['queueRevision']} mpvPositionMs={round(sample['position_ms'])}", flush=True)
 
+
+class LiveHandoffTests(_LiveHandoffFixture):
     async def test_real_mpv_round_trip(self):
         await self.check_transfer(self.source, self.target)
         await self.check_transfer(self.target, self.source)
@@ -118,3 +123,29 @@ class LiveHandoffTests(unittest.IsolatedAsyncioTestCase):
         reply = await self.target.wire.request('playback.context.status', {'playbackContextId': self.context_id},
                                                type='state', reply_actions={'playback.context.status'})
         self.assertEqual(reply['payload']['playbackContext']['authorityClientId'], self.source.wire.client_id)
+
+
+class LiveOnwardHandoffTests(_LiveHandoffFixture):
+    additional_players = ('third',)
+
+    async def test_real_mpv_onward_transfer_silences_the_original_queue(self):
+        speaker, phone = self.target, self.players[2]
+        self.assertTrue(speaker.wire.handoff_restore)
+        original = self.fixture['songs'][1]
+        await speaker.cli('play', {'song': original})
+        await self.until(lambda: speaker.run_id and (speaker.executed or {}).get('state') == 'playing')
+        await self.check_transfer(self.source, speaker)
+        saved = speaker.handoff.recovery.record['original']
+        self.assertEqual(saved['state'], 'playing')
+        result = await speaker.cli('handoff', {'target': phone.wire.client_id})
+        await self.until(lambda: (phone.wire.client_id, result['handoffId'], 'completed') in self.edges)
+        await self.until(lambda: phone.run_id and (phone.executed or {}).get('playbackContextId') == self.context_id
+                         and not speaker.handoff.recovery.record and speaker.run_id)
+        self.assertEqual(speaker.executed['queueSongIds'], [original])
+        self.assertEqual(speaker.executed['state'], 'paused')
+        self.assertEqual(phone.executed['queueSongIds'], [self.song])
+        self.assertFalse((await phone.engine.snapshot())['paused'])
+        self.assertIsNone((await self.source.engine.snapshot())['run_id'])
+        actual = await speaker.engine.snapshot()
+        self.assertTrue(actual['paused'])
+        self.assertAlmostEqual(actual['position_ms'], saved['positionMs'], delta=150)

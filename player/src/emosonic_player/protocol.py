@@ -314,7 +314,7 @@ class ProtocolClient:
                     future.set_exception(RateLimitedError(message["payload"].get("retryAfterMs")))
                     return
                 # Do not trust free-form server error text (may echo URL/token).
-                known = {"unauthorized", "bad_request", "not_found", "conflict",
+                known = {"unauthorized", "bad_request", "not_found", "conflict", "context_closed",
                          "forbidden", "authority_offline",
                          "restore_in_progress", "internal_error", "core_not_ready",
                          "strict_v2_core_not_ready", "capability_required", "clock_not_ready",
