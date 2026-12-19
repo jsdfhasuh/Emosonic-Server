@@ -5,6 +5,7 @@ peewee
 Pillow >=9.1.0
 requests >=1.0.0
 mediafile
+opencc-python-reimplemented==0.1.7
 pymysql
 beautifulsoup4
 lxml

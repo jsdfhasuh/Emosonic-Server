@@ -14,6 +14,7 @@ from ..album_discovery_credits import (
 from ..album_discovery_settings import AlbumDiscoverySettingsError, load_album_discovery_settings
 from ..db import Album, Artist, Folder, Meta, Track, TrackArtist, connection_scope
 from ..openai_recommendations import OpenAIRecommendationError, recommendation_lease, validate_recommendation_settings
+from . import artist_search
 from .artist_credits import allows_localization, artist_aliases, plan_folder, verified_aliases, write_plan
 
 logger = logging.getLogger(__name__)
@@ -28,6 +29,15 @@ def queue_album(album_id: UUID, *, discover: bool = False) -> None:
     if discover and Meta.update(value=value).where(Meta.key == key).execute():
         return
     Meta.insert(key=key, value=value).on_conflict_ignore().execute()
+
+
+def defer_search(album_id: UUID, deadline: float) -> None:
+    """Retain unsent jobs through the worker's compare-and-delete step."""
+    key = _PREFIX + album_id.hex[:28]
+    value = f"{int(deadline * 10**9)}:{album_id.hex}:1"
+    Meta.update(value=value).where(
+        Meta.key == key, Meta.value.endswith(":" + album_id.hex + ":1"), Meta.value < value,
+    ).execute()
 
 
 def queue_artist(artist: Artist) -> None:
@@ -72,6 +82,9 @@ def _discover(config, album_ids: set) -> int:
     except AlbumDiscoverySettingsError:
         return 0
     for album_id in list(album_ids):
+        if artist_search.enabled(config) and not artist_search.was_imported(album_id):
+            album_ids.remove(album_id)
+            continue
         folders = Folder.select().where(Folder.id.in_(
             Track.select(Track.folder).where(Track.album == album_id)))
         try:
@@ -101,6 +114,8 @@ def _discover(config, album_ids: set) -> int:
     for key, source in artists.items():
         sample = next(iter(samples[source].values()))
         examples[key] = {"album": sample.album.name[:128], "track": sample.title[:128]}
+        if artist_search.enabled(config):
+            examples[key]["album_id"] = sample.album_id
     proposed = propose_names(config, artists, examples)
     changed = 0
     for key, name in proposed.items():

@@ -120,7 +120,10 @@ def build_web_payload(track_input: Mapping[str, object], config: Mapping[str, ob
             "Do not claim to hear audio. Leave all energy, valence and danceability numbers null: this lookup does not measure audio. "
             "Use zh for Mandarin/Chinese and yue for Cantonese; unknown language is null. "
             "Use short Simplified Chinese mood/scene/tags and summary; unsupported arrays are empty. "
-            "Tags describe style/themes, not title, artist, album, year, or language alone. "
+            "Look up the musical style and genre of this specific recording. Return concise Simplified Chinese "
+            "style tags in metadata.tags. Cite the actual track-level genre/style source in supported_fields "
+            "and sourced_fields (tags, style or genre). Do not infer genre from artist, album, input genre, "
+            "language or title alone. Skip unsupported styles and keep sourced tags separate from inferred moods. "
             "Do not reproduce lyrics or full pages. Paraphrase evidence briefly. "
             "Return separate identity, language and overall metadata self-ratings, not claimed probabilities. "
             "If evidence conflicts or is insufficient, abstain. Never increase confidence merely to pass a threshold. "
@@ -185,8 +188,8 @@ def _public_url(value: object) -> Optional[str]:
     return None
 
 
-def parse_web_response(response: Mapping[str, object], max_tool_calls: int = 3) -> dict:
-    """Return a candidate plus bounded evidence; abstention is not fake success."""
+def _read_web_output(response: Mapping[str, object], max_tool_calls: int) -> tuple:
+    """Read completed search output without trusting URLs in generated JSON."""
     if (response.get("status") != "completed" or response.get("model") != MODEL
             or response.get("error") is not None):
         raise LlmInvalidResponseError("Web metadata response was incomplete or unexpected.")
@@ -246,6 +249,23 @@ def parse_web_response(response: Mapping[str, object], max_tool_calls: int = 3) 
         result = json.loads(text)
     except (TypeError, ValueError):
         raise LlmInvalidResponseError("Invalid web metadata JSON.") from None
+    if not isinstance(result, dict):
+        raise LlmInvalidResponseError("Web search output must be a JSON object.")
+    return result, sources, actions
+
+
+def parse_web_output(response: Mapping[str, object], max_tool_calls: int = 3) -> tuple:
+    """Return the unvalidated task object, retrieved public URLs and completed actions."""
+    result, sources, actions = _read_web_output(response, max_tool_calls)
+    if not sources:
+        raise LlmInvalidResponseError("No verified web search sources were returned.")
+    return result, sources, actions
+
+
+def parse_web_response(response: Mapping[str, object], max_tool_calls: int = 3) -> dict:
+    """Return a candidate plus bounded evidence; abstention is not fake success."""
+    # A completed lookup with no results remains an inconclusive metadata observation.
+    result, sources, actions = _read_web_output(response, max_tool_calls)
     _validate_schema(result, WEB_SCHEMA)
     for source in result["sources"]:
         if not _public_url(source["url"]) or source["url"] not in sources:

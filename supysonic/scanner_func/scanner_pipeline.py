@@ -77,6 +77,7 @@ def processScanFile(scanner: Scanner, path_or_direntry: Union[str, os.DirEntry])
     track, tag, track_data = loadTrackForScan(scanner, path, mtime)
     if tag is None:
         return
+    is_new = track is None
 
     # Normalize metadata before persistence, then update artist relations last.
     nfo_data, artists, album_id, album_context = resolveAlbumContext(scanner, path, tag)
@@ -97,9 +98,20 @@ def processScanFile(scanner: Scanner, path_or_direntry: Union[str, os.DirEntry])
 
     replaceTrackArtists(scanner, track_artists, track)
     if isinstance(track, Track):
+        from ..nfo import artist_search
         from ..nfo.artist_jobs import queue_album
 
-        queue_album(track.album_id, discover=True)
+        config = getattr(scanner, "scan_config", None)
+        metadata = getattr(config, "TRACK_METADATA_LLM", {})
+        if is_new and metadata.get("web_search_enabled") is True:
+            if artist_search.enabled(config):
+                artist_search.register_import(track)
+            if (metadata.get("import_style_search_enabled", True) is True
+                    and getattr(config, "DAEMON", {}).get("track_metadata_enrichment") is True):
+                from ..track_metadata_background import queue_import_style
+
+                queue_import_style(track)
+        queue_album(track.album_id, discover=is_new or not artist_search.enabled(config))
     album_section = nfo_data.get("album", {})
     tag_artists = track_data.pop("_tag_artists", [])
     track_artist_source = _getTrackArtistSource(nfo_data, track_data, track_artists, artists)

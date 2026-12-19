@@ -412,6 +412,9 @@ reasoning_effort = low
 ; Automatic lookup for low-quality or unknown-language metadata; no manual API.
 ; The daemon is still disabled above until track_metadata_enrichment is enabled.
 ;web_search_enabled = on
+; Opt out separately for new album credits or new track styles.
+;artist_web_search_enabled = on
+;import_style_search_enabled = on
 ;web_max_tool_calls = 3
 ;web_max_output_tokens = 4096
 

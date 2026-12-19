@@ -10,7 +10,7 @@ from supysonic.llm_client import (
 )
 from supysonic.track_metadata_web import (
     WebMetadataIdentityError, WebMetadataProvider, WebMetadataResultRejected,
-    build_web_payload, parse_web_response, post_web_response,
+    build_web_payload, parse_web_output, parse_web_response, post_web_response,
 )
 
 
@@ -97,6 +97,38 @@ class TrackMetadataWebTestCase(unittest.TestCase):
                 with self.assertRaises(LlmConfigError) as raised:
                     build_web_payload(dict(TRACK, artist=""), dict(CONFIG, **update))
                 self.assertNotIsInstance(raised.exception, WebMetadataIdentityError)
+
+    def test_web_output_separates_task_json_from_retrieved_urls(self) -> None:
+        data = {"alias": "Artist", "url": "https://music.example.com/invented"}
+        value = response(data)
+        value["output"][1]["action"]["sources"].append({"url": "http://insecure.example.com"})
+        parsed, urls, actions = parse_web_output(value, max_tool_calls=1)
+        self.assertEqual(parsed, data)
+        self.assertEqual(urls, {URL})
+        self.assertEqual(actions, [{"type": "search", "status": "completed"}])
+        with self.assertRaises(LlmInvalidResponseError):
+            parse_web_response(value)
+
+    def test_web_output_requires_search_sources_and_an_object(self) -> None:
+        for bad in ("missing_search", "incomplete", "no_sources", "non_object", "over_budget"):
+            value = response([] if bad == "non_object" else {"url": URL})
+            search = value["output"][1]
+            if bad == "missing_search":
+                search["action"]["type"] = "open_page"
+            elif bad == "incomplete":
+                search["status"] = "in_progress"
+            elif bad == "no_sources":
+                search["action"]["sources"] = []
+            elif bad == "over_budget":
+                value["output"].insert(2, copy.deepcopy(search))
+            with self.subTest(bad=bad), self.assertRaises(LlmInvalidResponseError):
+                parse_web_output(value, max_tool_calls=1)
+
+    def test_unsourced_abstention_remains_inconclusive_for_track_metadata(self) -> None:
+        value = response(dict(result(), identity_status="not_found", sources=[]))
+        value["output"][1]["action"]["sources"] = []
+        parsed = parse_web_response(value)
+        self.assertEqual(parsed["raw"]["web_lookup"]["status"], "inconclusive")
 
     def test_parser_preserves_evidence_not_hidden_reasoning_or_audio_numbers(self):
         parsed = parse_web_response(response())

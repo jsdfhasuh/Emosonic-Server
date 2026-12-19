@@ -297,6 +297,101 @@ class TrackMetadataBackgroundTestCase(unittest.TestCase):
         provider.budget.reserve.assert_not_called()
         post.assert_not_called()
 
+    def test_import_style_survives_reopen_and_preserves_high_quality_fields(self):
+        legacy = self.create_track()
+        self.apply(legacy, 0.95)
+        track = self.create_track()
+        track.created = datetime(1999, 1, 1)  # A file timestamp is not an import time.
+        track.save()
+        background.queue_import_style(track)
+        background.queue_import_style(track)
+        provider = FakeProvider()
+        provider.text_result = metadata_result(0.95)
+        background.runAutomaticMetadataPass(1, provider)
+        previous = self.metadata(track)
+        self.assertEqual(len(provider.text_calls), 1)
+        self.assertEqual(provider.web_calls, [])
+        db.release_database()
+        db.init_database(self.config.BASE["database_uri"])
+        provider.web_result.update(tags=["Trip Hop"], language="en", energy=None,
+                                   valence=None, danceability=None, summary="Replace me")
+        evidence = provider.web_result["raw"]["web_lookup"]
+        evidence["sourced_fields"] = ["style"]
+        evidence["sources"][0]["supported_fields"] = ["title", "artist", "style"]
+        summary = background.runAutomaticMetadataPass(3, provider)
+        self.assertEqual(summary["web_enriched"], 1)
+        self.assertEqual([item["title"] for item in provider.web_calls], [track.title])
+        current = self.metadata(track)
+        for name in ("language", "mood_json", "summary", "confidence", "energy", "valence", "danceability"):
+            self.assertEqual(getattr(previous, name), getattr(current, name))
+        self.assertEqual(current.get_tags(), previous.get_tags() + ["Trip Hop"])
+        self.assertEqual(json.loads(current.raw_json)["web_lookup"]["status"], "completed")
+        self.assertEqual(background.runAutomaticMetadataPass(3, provider)["selected"], 0)
+
+    def test_import_style_prioritized_without_expanding_historical_coverage(self):
+        old = self.create_track()
+        current = self.create_track()
+        current.created = datetime(1999, 1, 1)
+        current.save()
+        background.queue_import_style(current)
+        provider = FakeProvider()
+        provider.text_result = metadata_result(0.95)
+        provider.web_result.update(tags=["Made-up genre"], confidence=1.0)
+        summary = background.runAutomaticMetadataPass(2, provider)
+        self.assertEqual(summary["web_enriched"], 1)
+        self.assertEqual(provider.text_calls[0]["title"], current.title)
+        self.assertEqual(provider.web_calls[0]["title"], current.title)
+        self.assertNotIn("Made-up genre", self.metadata(current).get_tags())
+        background.runAutomaticMetadataPass(2, provider)
+        self.assertEqual(provider.text_calls[1]["title"], old.title)
+        self.assertEqual(len(provider.web_calls), 1)
+
+    def test_import_style_requires_both_switches(self):
+        self.assertTrue(self.budgeted_provider().import_style_enabled)
+        self.assertFalse(self.budgeted_provider(web_search_enabled=False).import_style_enabled)
+        self.assertFalse(self.budgeted_provider(import_style_search_enabled=False).import_style_enabled)
+        track = self.create_track()
+        background.queue_import_style(track)
+        provider = FakeProvider()
+        provider.import_style_enabled = False
+        provider.text_result = metadata_result(0.9)
+        background.runAutomaticMetadataPass(2, provider)
+        self.assertEqual(len(provider.text_calls), 1)
+        self.assertEqual(provider.web_calls, [])
+
+    def test_import_web_budget_denial_preserves_marker_and_allows_ordinary_text(self):
+        track = self.create_track()
+        background.queue_import_style(track)
+        provider = FakeProvider()
+        provider.text_result = metadata_result(0.9)
+        provider.before_web_error = BudgetExceeded("day_limit", datetime.now(timezone.utc) + timedelta(hours=1))
+        summary = background.runAutomaticMetadataPass(2, provider)
+        self.assertTrue(summary["budget_paused"])
+        self.assertNotIn("web_lookup", json.loads(self.metadata(track).raw_json))
+        self.assertIsNone(db.Meta.get_or_none(db.Meta.key == background.PAUSE_KEY))
+        self.assertEqual(db.TrackMetadataEnrichmentTask.get().reason, background.IMPORT_STYLE_REASON)
+        self.create_track()
+        self.assertEqual(background.runAutomaticMetadataPass(2, provider)["enriched"], 1)
+        self.assertEqual(len(provider.text_calls), 2)
+        provider.before_web_error = None
+        db.Meta.update(value="0").where(db.Meta.key == background.WEB_PAUSE_KEY).execute()
+        db.TrackMetadataEnrichmentTask.update(next_retry_at=db.now() - timedelta(seconds=1)).execute()
+        self.assertEqual(background.runAutomaticMetadataPass(2, provider)["web_enriched"], 1)
+        self.assertEqual(provider.web_calls[0]["title"], track.title)
+
+    def test_import_style_survives_stale_claim_but_never_repeats_paid_call(self):
+        track = self.create_track()
+        background.queue_import_style(track)
+        scanner_track_enrich.applyTrackMetadataEnrichment(track, metadata_result(0.94))
+        tasks = db.TrackMetadataEnrichmentTask
+        tasks.update(status="running", locked_at=db.now() - timedelta(hours=2)).execute()
+        provider = FakeProvider()
+        self.assertEqual(background.runAutomaticMetadataPass(2, provider)["web_enriched"], 1)
+        tasks.update(status="running", reason=background.IMPORT_STYLE_REASON,
+                     locked_at=db.now() - timedelta(hours=2)).execute()
+        self.assertEqual(background.runAutomaticMetadataPass(2, provider)["selected"], 0)
+        self.assertEqual(len(provider.web_calls), 1)
+
     def test_high_quality_current_metadata_is_skipped(self):
         track = self.create_track()
         self.apply(track, 0.9)

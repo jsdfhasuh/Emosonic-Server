@@ -37,6 +37,8 @@ budget_safety_buffer_usd = 3
 daily_budget_usd = 2
 budget_timezone = Asia/Shanghai
 web_search_enabled = on
+artist_web_search_enabled = on
+import_style_search_enabled = on
 web_max_tool_calls = 3
 web_max_output_tokens = 4096
 ```
@@ -54,11 +56,37 @@ the deployment's normal service process. No client control or manual-song API is
 needed. A sample configuration or passing unit test is not evidence that the live
 daemon has been enabled or that real playback has been validated.
 
+## Searches on new imports
+
+With web search enabled, the two import switches above default to on. Each can
+be disabled independently. Neither switch starts a catalog scan. The scanner
+identifies new records at insertion time because a file may carry an old
+modification date. Existing tracks retain the ordinary metadata quality checks.
+
+* The first track in a new album marks it for artist search. The scanner and
+  ready-release handler share that marker and reuse the same result. Luna looks
+  up the lead artist with a public album and track title. Each batch contains
+  up to three artists. A completed search and a retrieved URL are required.
+  Sol can resolve ambiguities only among those cited names. Both paths require
+  an independent Apple artist ID match in the Chinese catalog. OpenCC converts
+  traditional names to simplified form for comparison. Homonyms, missing
+  evidence, conflicting assignments and locked metadata are skipped.
+  Verified aliases are exported through the existing album.nfo writer.
+* Each new track gets one additional opportunity to check its style even when
+  the initial text result already looks good. A completed attempt is marked
+  before network I/O. Sourced style tags can supplement recommendation metadata.
+  Existing language, audio measurements and high-quality descriptions are kept.
+  File tags and playback history remain untouched.
+* Both lookups use the shared spending limits. If the next web reservation
+  cannot fit, pending imports wait for a budget reset. Smaller text requests
+  still go through their own reservation checks. A failed paid web request
+  keeps its attempt marker.
+
 ## Spending limits
 
 - Text and web metadata calls share one database-backed ledger across daemon
-  processes, metadata CLI calls, and restarts. Recommendation-chat calls and
-  other applications using the same API key are outside this ledger.
+  processes, budgeted recommendation jobs, metadata CLI calls and restarts.
+  Other applications using the same API key may be outside this ledger.
 - The monthly allowance is USD 60 with a USD 3 buffer: new requests must fit the
   effective USD 57 monthly admission limit and the USD 2 daily pacing limit.
 - Periods follow the Asia/Shanghai calendar. Daily allowance resets at midnight;

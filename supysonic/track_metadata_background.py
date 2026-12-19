@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 from typing import Mapping, Optional
 
 import requests
-from peewee import JOIN
+from peewee import Case, JOIN
 
 from .db import Meta, Track, TrackMetadata, TrackMetadataEnrichmentTask, now
 from .llm_client import LlmConfigError, LlmTimeoutError, LlmUpstreamError
@@ -31,6 +31,14 @@ from .track_metadata_web import (
 logger = logging.getLogger(__name__)
 PAUSE_KEY = "metadata_paid_pause"
 WEB_REASON = "automatic_web_lookup"
+WEB_PAUSE_KEY = "metadata_web_budget_pause"
+IMPORT_STYLE_REASON = "import_style"
+
+
+def queue_import_style(track: Track) -> None:
+    """Mark a newly indexed recording without inferring import time from its file."""
+    task = TrackMetadataEnrichmentTask
+    task.insert(track=track, status=task.STATUS_PENDING, reason=IMPORT_STYLE_REASON).on_conflict_ignore().execute()
 
 
 class MetadataProviderPaused(Exception):
@@ -90,6 +98,7 @@ class BudgetedMetadataProvider:
         if not self.api_key:
             raise LlmConfigError("Metadata API key is required.")
         self.web_enabled = self.config.get("web_search_enabled", False) is True
+        self.import_style_enabled = self.web_enabled and self.config.get("import_style_search_enabled", True) is True
         self.budget = MetadataBudget(self.config)
         self.text_provider = LLMMetadataProvider(self.config, self._text_request)
 
@@ -158,17 +167,18 @@ def _read_raw(metadata: TrackMetadata) -> dict:
     return raw if isinstance(raw, dict) else {}
 
 
-def _needs_web(metadata: TrackMetadata, track: Track) -> bool:
+def _needs_web(metadata: TrackMetadata, track: Track, import_style: bool = False) -> bool:
     return bool(metadata is not None
                 and metadata.track_last_modification == track.last_modification
                 and is_llm_track_metadata(metadata)
-                and (not is_high_quality_track_metadata(metadata) or not metadata.language)
+                and (import_style or not is_high_quality_track_metadata(metadata) or not metadata.language)
                 and "web_lookup" not in _read_raw(metadata))
 
 
-def _candidate_query(web: bool):
+def _candidate_query(web: bool, include_imports: bool = True):
     task, metadata = TrackMetadataEnrichmentTask, TrackMetadata
-    query = (Track.select(Track)
+    imported = Case(None, ((task.reason == IMPORT_STYLE_REASON, 1),), 0)
+    query = (Track.select(Track, imported.alias("style_pending"))
              .join(metadata, JOIN.LEFT_OUTER, on=(metadata.track == Track.id))
              .switch(Track).join(task, JOIN.LEFT_OUTER, on=(task.track == Track.id)))
     due = (task.id.is_null() | ((task.status != task.STATUS_RUNNING)
@@ -180,14 +190,17 @@ def _candidate_query(web: bool):
                         & (metadata.tags_json.is_null() | (metadata.tags_json == "[]"))
                         & metadata.energy.is_null() & metadata.valence.is_null()
                         & metadata.danceability.is_null())
+        needs_web = (metadata.confidence.is_null() | (metadata.confidence < 0.5)
+                     | metadata.language.is_null() | (metadata.language == "") | no_semantics)
+        if include_imports:
+            needs_web |= task.reason == IMPORT_STYLE_REASON
         eligible = ((metadata.track_last_modification == Track.last_modification)
                     & ((metadata.provider == "llm") | (metadata.source == "llm"))
-                    & (metadata.confidence.is_null() | (metadata.confidence < 0.5)
-                       | metadata.language.is_null() | (metadata.language == "") | no_semantics)
+                    & needs_web
                     & (metadata.raw_json.is_null() | ~metadata.raw_json.contains('"web_lookup"')))
     else:
         eligible = metadata.id.is_null() | (metadata.track_last_modification != Track.last_modification)
-    return query.where(due, eligible).order_by(Track.created.desc(), Track.id)
+    return query.where(due, eligible).order_by(imported.desc(), Track.created.desc(), Track.id)
 
 
 def _metadata_dict(metadata: TrackMetadata) -> dict:
@@ -199,7 +212,7 @@ def _metadata_dict(metadata: TrackMetadata) -> dict:
     return result
 
 
-def merge_web_result(metadata: TrackMetadata, candidate: dict) -> dict:
+def merge_web_result(metadata: TrackMetadata, candidate: dict, *, import_style: bool = False) -> dict:
     """Keep useful existing metadata unless an evidence-backed candidate improves it."""
     base = _metadata_dict(metadata)
     quality_probe = TrackMetadata(
@@ -218,6 +231,23 @@ def merge_web_result(metadata: TrackMetadata, candidate: dict) -> dict:
             if result.get(field) is None or result.get(field) == [] or result.get(field) == "":
                 result[field] = base[field]
     evidence = dict(candidate.get("raw", {}).get("web_lookup", {}))
+    if import_style:
+        # A style check cannot replace a good local description or audio measurements.
+        if is_high_quality_track_metadata(metadata):
+            result = dict(base)
+            improved = False
+        for key in ("language", "energy", "valence", "danceability"):
+            if base[key] is not None:
+                result[key] = base[key]
+        fields = {"style", "genre", "tags"}.intersection(evidence.get("sourced_fields", []))
+        sourced = (evidence.get("identity_verified") is True and any(
+            fields.intersection(source.get("supported_fields", []))
+            for source in evidence.get("sources", [])
+        ))
+        result["tags"] = base["tags"]
+        if sourced and candidate.get("tags"):
+            result["tags"] = list(dict.fromkeys([*base["tags"], *candidate["tags"]]))[:8]
+            improved = True
     if not result.get("language") and candidate.get("language"):
         result["language"] = candidate["language"]
     raw = _read_raw(metadata)
@@ -278,13 +308,13 @@ def _skip_web_identity(metadata: TrackMetadata, error: WebMetadataIdentityError)
         raise BudgetUnavailable("Metadata changed before its identity skip.")
 
 
-def _pause_until(deadline: datetime) -> None:
+def _pause_until(deadline: datetime, key: str = PAUSE_KEY) -> None:
     value = str(int(deadline.timestamp()))
     for _ in range(8):
-        row, created = Meta.get_or_create(key=PAUSE_KEY, defaults={"value": value})
+        row, created = Meta.get_or_create(key=key, defaults={"value": value})
         if created or int(row.value) >= int(value):
             return
-        if Meta.update(value=value).where(Meta.key == PAUSE_KEY, Meta.value == row.value).execute():
+        if Meta.update(value=value).where(Meta.key == key, Meta.value == row.value).execute():
             return
     raise BudgetUnavailable("Could not persist metadata pause.")
 
@@ -298,16 +328,31 @@ def runAutomaticMetadataPass(limit: int, provider: BudgetedMetadataProvider,
     except MetadataProviderPaused as error:
         summary["budget_paused" if error.reason == "metadata_budget_paused" else "provider_paused"] = True
         return summary
-    _recoverStaleTrackMetadataTasks(now(), stale_lock_seconds)
-    text_limit = max(1, limit - 1) if provider.web_enabled else limit
+    # Generic stale-claim recovery replaces the reason. Preserve pending imports
+    # until a paid web attempt has its own durable marker.
+    current_time = now()
+    if stale_lock_seconds > 0:
+        tasks = TrackMetadataEnrichmentTask
+        tasks.update(status=tasks.STATUS_RETRY, locked_at=None, next_retry_at=current_time,
+                     updated_at=current_time).where(
+            tasks.reason == IMPORT_STYLE_REASON, tasks.status == tasks.STATUS_RUNNING,
+            tasks.locked_at < current_time - timedelta(seconds=stale_lock_seconds),
+        ).execute()
+    _recoverStaleTrackMetadataTasks(current_time, stale_lock_seconds)
+    web_pause = Meta.get_or_none(Meta.key == WEB_PAUSE_KEY)
+    web_enabled = provider.web_enabled and (not web_pause or int(web_pause.value) <= datetime.now().timestamp())
+    include_imports = getattr(provider, "import_style_enabled", provider.web_enabled)
+    text_limit = max(1, limit - 1) if web_enabled else limit
     for web, batch_limit in ((False, text_limit), (True, limit)):
-        if web and not provider.web_enabled:
+        if web and not web_enabled:
             continue
         remaining = min(batch_limit, max(0, limit - summary["selected"]))
         if not remaining:
             continue
-        for track in list(_candidate_query(web).limit(remaining)):
-            reason = WEB_REASON if web else "automatic_metadata"
+        for track in list(_candidate_query(web, include_imports).limit(remaining)):
+            imported = bool(track.style_pending)
+            import_style = imported and include_imports
+            reason = IMPORT_STYLE_REASON if imported else (WEB_REASON if web else "automatic_metadata")
             task = _claimTrackMetadataEnrichmentTask(track, reason, respect_schedule=True)
             if task is None:
                 summary["skipped"] += 1
@@ -316,7 +361,7 @@ def runAutomaticMetadataPass(limit: int, provider: BudgetedMetadataProvider,
             track = Track.get_by_id(track.id)
             metadata = TrackMetadata.get_or_none(TrackMetadata.track == track)
             current = metadata is not None and metadata.track_last_modification == track.last_modification
-            if (web and not _needs_web(metadata, track)) or (not web and current):
+            if (web and not _needs_web(metadata, track, import_style)) or (not web and current):
                 recordTrackEnrichmentAttempt(track, provider, "completed", reason=reason)
                 summary["skipped"] += 1
                 continue
@@ -326,7 +371,7 @@ def runAutomaticMetadataPass(limit: int, provider: BudgetedMetadataProvider,
                 track_input = buildTrackMetadataInput(track, include_path_hints=False)
                 if web:
                     result = provider.enrich_web(track_input, lambda: _mark_web_attempt(metadata))
-                    result = merge_web_result(metadata, result)
+                    result = merge_web_result(metadata, result, import_style=import_style)
                 else:
                     result = provider.enrich(track_input)
                 if Track.get_by_id(track.id).last_modification != original_mtime:
@@ -335,12 +380,12 @@ def runAutomaticMetadataPass(limit: int, provider: BudgetedMetadataProvider,
                     continue
                 applied = applyTrackMetadataEnrichment(track, result)
                 createLowConfidenceTrackMetadataReviewTask(track, applied)
-                recordTrackEnrichmentAttempt(track, provider, "completed", reason=reason)
+                recordTrackEnrichmentAttempt(track, provider, "completed", reason=WEB_REASON if web else reason)
                 summary["enriched"] += 1
                 summary["web_enriched"] += int(web)
                 summary["tracks"].append({"id": str(track.id), "stage": "web" if web else "text"})
             except MetadataProviderPaused as error:
-                recordTrackEnrichmentAttempt(track, provider, "retry", reason=error.reason,
+                recordTrackEnrichmentAttempt(track, provider, "retry", reason=reason if imported else error.reason,
                                              next_retry_at=error.deadline)
                 summary["budget_paused" if error.reason == "metadata_budget_paused" else "provider_paused"] = True
                 return summary
@@ -363,9 +408,14 @@ def runAutomaticMetadataPass(limit: int, provider: BudgetedMetadataProvider,
                     _finish_web_error(metadata, error)
                 reset = getattr(error, "reset_at", None)
                 deadline = reset if reset is not None else datetime.now().astimezone() + timedelta(hours=24)
-                _pause_until(deadline)
-                recordTrackEnrichmentAttempt(track, provider, "retry", reason="metadata_budget_paused",
-                                             next_retry_at=datetime.fromtimestamp(deadline.timestamp()))
+                # The conservative web reservation can exceed the remaining budget
+                # while smaller, independently budgeted text requests still fit.
+                web_only = web and isinstance(error, BudgetExceeded) and error.reason in ("day_limit", "month_limit")
+                _pause_until(deadline, WEB_PAUSE_KEY if web_only else PAUSE_KEY)
+                recordTrackEnrichmentAttempt(
+                    track, provider, "retry", reason=reason if imported else "metadata_budget_paused",
+                    next_retry_at=datetime.fromtimestamp(deadline.timestamp()),
+                )
                 summary["budget_paused"] = True
                 logger.warning(format_log_event("track_metadata_enrichment", "metadata_budget_paused",
                                                 error_type=type(error).__name__))
@@ -374,7 +424,7 @@ def runAutomaticMetadataPass(limit: int, provider: BudgetedMetadataProvider,
                 if web:
                     _finish_web_error(metadata, error)
                 recordTrackEnrichmentAttempt(
-                    track, provider, "retry", reason="invalid_response",
+                    track, provider, "retry", reason=reason if imported and not web else "invalid_response",
                     error=type(error).__name__, next_retry_at=now() + timedelta(days=1),
                 )
                 summary["failed"] += 1
@@ -397,6 +447,8 @@ def runAutomaticMetadataPass(limit: int, provider: BudgetedMetadataProvider,
                     failures = None
                     reason = "provider_error"
                     summary["provider_paused"] = True
+                if imported and (not web or "web_lookup" not in _read_raw(metadata)):
+                    reason = IMPORT_STYLE_REASON
                 recordTrackEnrichmentAttempt(track, provider, "retry", reason=reason,
                                              error=type(error).__name__,
                                              next_retry_at=datetime.fromtimestamp(deadline.timestamp()))
