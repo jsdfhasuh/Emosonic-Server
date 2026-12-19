@@ -124,9 +124,12 @@ class WebStrictV2FrontendTestCase(FrontendTestBase):
             "await waitForHandoff(prepared, Math.ceil(remaining), 'seeked')",
             "loadRequiredCurrent(snapshot.positionMs || 0)",
             "await failHandoffPrepare(prepared, 'media_load_failed')",
-            "clearPendingPrepare(errorCode)",
+            "clearPendingPrepare(errorCode, true)",
+            "if (!saveHandoff(prepared))",
+            "if (message.payload.instruction === 'pause') handleSourceRelease(message.payload)",
             "if (!currentHandoff(prepared)) return",
-            "await closeContext()",
+            "await closeContext(true)",
+            "closeContext().catch((error) => showError('结束接管失败",
             "runQueueMutation(resetDevice)",
             "state.playbackState = 'paused'",
             "broadcast.",
@@ -180,15 +183,15 @@ class WebStrictV2FrontendTestCase(FrontendTestBase):
             response.data,
         )
         ready = response.data[response.data.index("onReady() {") :]
-        self.assertLess(
-            ready.index("restoreFollowLease()"),
-            ready.index(".then(restoreContext)"),
-        )
-        self.assertLess(
-            ready.index(".catch((error) =>"),
-            ready.index(".then(restoreContext)"),
-        )
-        self.assertIn("return null;", ready[: ready.index(".then(restoreContext)")])
+        follow = ready.index("restoreFollowLease()")
+        failure = ready.index(".catch((error) =>")
+        handoff = ready.index("if (state.handoffRecord) return recoverHandoff()")
+        context = ready.index("await restoreContext()")
+        self.assertLess(follow, failure)
+        self.assertLess(failure, handoff)
+        self.assertIn("return null;", ready[failure:handoff])
+        self.assertLess(handoff, context)
+        self.assertLess(context, ready.index("await ensureContext()"))
         self.assertIn(
             "document.getElementById('strict-follow-stop').disabled = !ready || !state.followingContextId",
             response.data,

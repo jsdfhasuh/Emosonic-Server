@@ -444,6 +444,9 @@
       log(`等待 ${playbackContextId} 的 appliedControlVersion 加载完成`, 'warning');
       return;
     }
+    // A queue sync may arrive before the matching device state. Keep the last
+    // confirmed version for command results, but do not send stale passive reports.
+    if (!terminal && lastApplied < state.client.cursor(playbackContextId)?.controlVersion) return;
     const committed = terminal?.executionStatus === 'committed';
     const appliedControlVersion = committed
       ? terminal.commandControlVersion

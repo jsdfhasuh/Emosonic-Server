@@ -10,10 +10,12 @@ async function source(t) {
   const page = await createPage({ contextId, gesture: false });
   t.after(() => page.close());
   const feedback = [];
+  const passive = [];
   const request = page.client.request.bind(page.client);
   page.client.request = async (action, payload, options) => {
     if (action === 'playback.update') {
       if (payload.origin === 'remoteCommand') feedback.push({ ...payload });
+      else passive.push({ ...payload });
       return { payload: { appliedControlVersion: payload.appliedControlVersion } };
     }
     return request(action, payload, options);
@@ -34,8 +36,26 @@ async function source(t) {
     page.push(action, { playbackContextId: contextId, controlVersion,
       serverTimeMs: page.now(), effectiveAtServerMs: page.now() + 250, ...fields });
   }
-  return { ...page, feedback, command };
+  return { ...page, feedback, passive, command };
 }
+
+test('queue sync waits for actual device confirmation before sending passive updates', async (t) => {
+  const page = await source(t);
+  const next = { ...page.client.cursor(contextId), playbackContextId: contextId,
+    version: 2, controlVersion: 2, queueRevision: 2, currentIndex: 1, trackId: 'song-2' };
+  page.passive.length = 0;
+  const sequence = page.client.clientSeq;
+  page.push('queue.context.sync', next);
+  await page.flush();
+  assert.equal(page.audio.dataset.trackId, 'song-2');
+  assert.deepEqual(page.passive, []);
+  assert.equal(page.client.clientSeq, sequence);
+  page.push('playback.context.status', { playbackContext: next,
+    deviceStates: [{ clientId: 'web-player-target', appliedControlVersion: 2 }] });
+  await page.flush();
+  assert.ok(page.passive.length > 0);
+  assert.ok(page.passive.every((update) => update.appliedControlVersion === 2 && update.trackId === 'song-2'));
+});
 
 test('scheduled source actions change media and report the ordered versions only when eligible', async (t) => {
   const page = await source(t);
@@ -74,6 +94,7 @@ test('a source control delayed beyond tolerance reports failure without changing
   page.command('player.seek', 2, { positionMs: 9000 });
   await page.advance(1251);
   assert.equal(page.audio.currentTime, 1);
+  assert.equal(page.feedback[0].appliedControlVersion, 1);
   assert.deepEqual(page.feedback.map((p) => [p.executionStatus, p.errorCode]), [
     ['failed', 'effective_at_missed'],
   ]);
