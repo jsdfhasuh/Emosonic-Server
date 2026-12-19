@@ -14,6 +14,18 @@ from .nfo import NfoHandler
 APPLE_ALIAS_PREFIX = "apple-id:"
 
 
+def split_artist_names(value: str) -> list:
+    """Read comma-delimited NFO credits, retaining a literal comma in a stage name."""
+    names = []
+    for part in value.split(","):
+        name = part.strip()
+        if names and names[-1].casefold() == "tyler" and name.casefold() == "the creator":
+            names[-1] = "Tyler, The Creator"
+        elif name:
+            names.append(name)
+    return names
+
+
 def verified_aliases() -> dict:
     """Export evidence only while the originally verified alias still points to the same ID."""
     target = Artist.alias()
@@ -94,7 +106,7 @@ def update_xml(raw: bytes, aliases: dict, identities=None) -> bytes:
             for node in _elements(parent, {"albumartist", "artist"}):
                 if any(c.nodeType == Node.ELEMENT_NODE for c in node.childNodes):
                     continue
-                original = [name.strip() for name in _text(node).split(",")]
+                original = split_artist_names(_text(node))
                 credited.update(aliases.get(name, name) for name in original)
                 if not any(name in aliases for name in original):
                     continue
@@ -142,7 +154,7 @@ def album_data(tracks: list, aliases=None):
     names = [album.artist.get_artist_name(), *album_names]
     names.extend(t.artist.get_artist_name() for t in tracks)
     names.extend(n for group in guests.values() for n in group)
-    if aliases is not None and (not set(names).intersection(aliases.values()) or any("," in n for n in names)):
+    if aliases is not None and (not set(names).intersection(aliases.values()) or any(split_artist_names(n) != [n] for n in names)):
         return None
     data = {"album": {
         "title": album.name, "year": album.year or "",

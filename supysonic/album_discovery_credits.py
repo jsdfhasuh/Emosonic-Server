@@ -11,6 +11,7 @@ import requests
 
 from .db import Album, AlbumArtist, Artist, Meta, Track, TrackArtist, connection_scope, db
 from .metadata_pricing import MODEL, PROFILE_MODEL
+from .nfo.artist_credits import split_artist_names
 from .openai_recommendations import (
     OpenAIRecommendationError, recommendation_settings, request_recommendation_json,
 )
@@ -25,7 +26,8 @@ def _key(value: str) -> str:
 
 
 def credits(value: str) -> List[str]:
-    return [name.strip() for name in re.split(r",\s+|\s+&\s+|、", value) if name.strip()]
+    return [name for part in re.split(r"\s+&\s+|、", value)
+            for name in split_artist_names(part)]
 
 
 def matches_index(album: Album, label: str) -> bool:

@@ -7,6 +7,7 @@ import os
 from typing import Any, Dict, List, Optional, Tuple, TYPE_CHECKING
 
 from ..db import Album, AlbumArtist, Folder, Track, TrackArtist
+from ..nfo.artist_credits import split_artist_names
 from ..nfo.nfo import NfoHandler
 from .scanner_lookup import findArtist
 from .scanner_persist import match_nfo_track
@@ -19,8 +20,8 @@ if TYPE_CHECKING:
 
 def _splitArtists(value: Optional[str]) -> List[str]:
     values = value if isinstance(value, list) else [value]
-    return [part.strip() for name in values if isinstance(name, str)
-            for part in name.split(",") if part.strip()]
+    return [part for name in values if isinstance(name, str)
+            for part in split_artist_names(name)]
 
 
 def readNfo(nfoPath: str) -> Dict[str, Any]:

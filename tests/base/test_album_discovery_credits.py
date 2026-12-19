@@ -56,6 +56,18 @@ class ArtistCreditsTest(unittest.TestCase):
         self.assertFalse(matches_index(self.album, "Alias & Missing"))
         self.assertFalse(matches_index(self.album, "Unrelated"))
 
+    def test_literal_comma_kept_with_guest_and_nfo_alias(self):
+        from supysonic.scanner_func.scanner_nfo import _splitArtists
+        from supysonic.nfo.artist_credits import update_xml
+
+        expected = ["Tyler, The Creator", "Pharrell Williams"]
+        self.assertEqual(credits("Tyler, The Creator & Pharrell Williams"), expected)
+        self.assertEqual(_splitArtists("Tyler,The Creator,Pharrell Williams"), expected)
+        self.assertEqual(_splitArtists("Tyler,Guest"), ["Tyler", "Guest"])
+        raw = b"<album><artist>Tyler,The Creator,Guest</artist></album>"
+        self.assertIn(b"Tyler, The Creator, Pharrell Williams",
+                      update_xml(raw, {"Guest": "Pharrell Williams", "Tyler": "Other"}))
+
     def test_slash_is_not_a_separator(self):
         self.assertEqual(credits("K/DA, Madison Beer & i-dle"), ["K/DA", "Madison Beer", "i-dle"])
 
