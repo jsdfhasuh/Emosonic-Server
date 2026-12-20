@@ -30,7 +30,7 @@ cache_ttl_seconds = 900
 ; Keep existing model/key/enrichment settings in this section.
 monthly_budget_usd = 60
 budget_safety_buffer_usd = 3
-daily_budget_usd = 2
+daily_budget_usd = 3
 budget_timezone = Asia/Shanghai
 ```
 
@@ -75,11 +75,42 @@ An interrupted request or an unverifiable usage report retains the reservation.
 - The server profile page/API only reads cached AI analysis. Flutter consumes
   unchanged daily song entries; no client build is needed for these features.
 
+## Learning from repeated listening
+
+Sol uses current high-quality tags and moods for songs played on multiple dates
+in the last 30 days. It compares the latest seven days with the preceding 23.
+The profile gets aggregate patterns shared by different artists. The daily
+ranker can also see up to ten example songs. These are metadata observations,
+not audio measurements or evidence of intent.
+
+The ranker may consider up to eight unheard songs from those albums within the
+existing candidate limit. An album neighbor must share a tag or mood. Recent
+recommendations, negative feedback, known title variants and stale metadata
+are excluded. A matching album never guarantees a playlist position.
+
+For longer feedback the server reads up to 42 days of retained playlists,
+existing per-user archives and album discovery placements. Missing archives
+can contribute discovery-only days. Day one is the date listed. The daily
+ranker sees completed days 2–7 and 8–30 separately, using the latest eligible
+listing for each song in each window. The profile uses a weekly cutoff at
+Monday midnight. Counts distinguish prior plays, new stars, later returns and
+other album tracks heard after the listed track. The source of a play remains
+unknown. An absence of plays does not count as a skip.
+
+When regional exploration is enabled, a separate budgeted Luna call can
+suggest up to six artist and title searches based on a subgenre supported by
+two different artists with repeat listening. Only exact hits from the current
+storefront can reach the Sol ranking step. A single standard album can resolve
+competing single and deluxe editions from the same artist. Ambiguous matches
+are skipped. Model output never supplies a release ID or link. Existing
+library exclusions, release verification, allocation and daily limits remain
+in effect. Unavailable optional searches leave the original catalog path intact.
+
 ## Budget and failures
 
 These workloads reserve spending through the existing `mb:*` ledger before
 HTTP and settle before using output. Metadata and recommendations together have
-USD 57 admission capacity within the USD 60 monthly limit, and USD 2 daily pacing
+USD 57 admission capacity within the USD 60 monthly limit, and USD 3 daily pacing
 in Asia/Shanghai. Existing counters are not reset; unknown-outcome reservations
 are retained. Prices are conservative software estimates, not a provider invoice.
 
@@ -89,7 +120,7 @@ provider lease. Album discovery uses a separate lease and draws from the same
 budget. Sol daily ranking has its own 5/10/20/30-minute transient-error backoff.
 An unverifiable charge pauses requests across workloads until reconciled.
 
-Logs use `openai_recommendation_accounted workload=profile|daily|chat` with
+Logs use `openai_recommendation_accounted workload=profile|daily|chat|style|album_discovery` with
 the model and micro-USD cost. Local deterministic tests mock
 OpenAI; a live deployment still requires bounded profile/daily/chat probes and
 separate user listening acceptance.

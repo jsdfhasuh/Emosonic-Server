@@ -22,6 +22,8 @@ _PROMPT = (
     "30-day sample and 90-day context. Playback is not proof of deliberate replay. "
     "Bilibili evidence identifies a work or performance, not necessarily this recording. "
     "A matching style or collaboration alone is weaker evidence than a named work. "
+    "A fine style in evidence links two seed artists and suggests a search direction. "
+    "Check the song against both examples. Catalog availability alone cannot prove its style. "
     "Prefer original albums, a mix of artists, and recordings the listener may return to. "
     "Avoid repeating the same work in a different edition, translations and compilations. "
     "Do not invent candidate numbers. Return only compelling choices in descending order. "
@@ -124,6 +126,7 @@ def build_pool(listens: dict, bili: dict, catalog: dict, *, storefront: str = "t
     by_artist = defaultdict(list)
     by_style = defaultdict(list)
     direct = []
+    fine_styles = []
     matched = set()
     in_library = set()
     for row in catalog[storefront]:
@@ -160,6 +163,10 @@ def build_pool(listens: dict, bili: dict, catalog: dict, *, storefront: str = "t
             by_artist[norm(seed["artist"])].append((row, "listening", [seed["artist"], seed["title"]]))
         elif len(performer_days.get(name, ())) >= 2:
             by_artist[name].append((row, "bilibili_artist", [row["artist"], len(performer_days[name])]))
+        elif row.get("fine_style") and style(row["fine_style"]) not in hidden_styles:
+            sources = row["style_seeds"]
+            evidence = [row["fine_style"], *[s["artist"] for s in sources]]
+            fine_styles.append((row, "style", evidence))
         elif genre in supported and (any(credit in performer_days for credit in credits)
                                      or any((credit, title) in works for credit in credits)
                                      or row.get("editorial") is True):
@@ -187,6 +194,8 @@ def build_pool(listens: dict, bili: dict, catalog: dict, *, storefront: str = "t
                 row["track_count"] < 3, -int(row["year"] or 0))
 
     for item in sorted(direct, key=priority):
+        take(item)
+    for item in sorted(fine_styles, key=priority):
         take(item)
     for genre in supported:
         count = 0

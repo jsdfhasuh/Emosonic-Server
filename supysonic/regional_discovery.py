@@ -21,6 +21,7 @@ from .regional_catalog import collect_catalog, verify_releases
 from .regional_history import collect_bilibili
 from .regional_listening import collect_listening
 from .regional_preview import build_pool, checked_selection, ranking_inputs
+from .style_search import style_queries
 
 logger = logging.getLogger(__name__)
 _KIND = "__regional_preview_tr_v1__"
@@ -73,6 +74,7 @@ def preview_status(config: object, user: User, *, request_preview: bool = False)
 def generate_preview(config: object, user: User, reference: datetime) -> dict:
     listens = collect_listening(user, reference, library_key=album_discovery_library_key(config))
     bili = collect_bilibili(config, reference)
+    listens["style_queries"] = style_queries(config, listens)
     catalog = collect_catalog(listens, bili)
     if not catalog["tr"] and catalog["stats"].get("tr_errors"):
         raise ValueError("Catalog unavailable")

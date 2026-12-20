@@ -12,6 +12,8 @@ from .bilibili_discovery.recommendation import (
 )
 from .daily_review import daily_review
 from .db import Album, Artist, Track, TrackArtist, TrackMetadata, User, now
+from .listening_taste import album_gems, taste_evidence
+from .longitudinal_review import longitudinal_review
 from .metadata_pricing import MODEL, PROFILE_MODEL
 from .openai_recommendations import (
     OpenAIRecommendationError,
@@ -43,7 +45,7 @@ DAILY_CONTEXT_MAX_BYTES = 48 * 1024
 DAILY_CACHE_TTL_SECONDS = 48 * 60 * 60
 DAILY_INVALID_RETRY_SECONDS = 6 * 60 * 60
 DAILY_PROMPT_VERSION = 1
-DAILY_SOL_PROMPT_VERSION = 3
+DAILY_SOL_PROMPT_VERSION = 4
 DAILY_VALIDATION_VERSION = 2
 BILIBILI_SOURCE_PROMPT_VERSION = 1
 
@@ -73,7 +75,16 @@ _SOL_GUIDANCE = (
     "and dislikes are stronger evidence than coincident plays. Replays and subsequent same-album "
     "plays are tentative context, not proof of intentional selection or playlist attribution. "
     "Missing plays never mean skips or dislikes. Do not infer the share of manual or automatic "
-    "playback. Balance specific recent interests, lasting preferences, novelty and variety."
+    "playback. Compare the crossArtistTaste last7 and previous23 windows for the labelled "
+    "subset of songs played on multiple dates. Look for patterns shared by different artists. "
+    "Tags and moods describe music, not the listener. Never claim to have heard the audio. "
+    "Use longitudinalReview to adjust for delayed discovery in fully observed windows "
+    "(day 1 is listing day). Compare like-sized groups by source and priorPlay. Favor "
+    "later returns and new stars over isolated plays. Discovery-only days lack other entries. "
+    "Treat small samples cautiously. No causal attribution or negative signal from silence. "
+    "albumNeighbor describes an unheard song sharing an album and tags or moods with a "
+    "cross-day favorite candidate. Prefer strong matches when useful, without guaranteed slots. "
+    "Balance specific recent interests, lasting preferences, novelty and variety."
 )
 _BILIBILI_GUIDANCE = (
     " bilibiliSource describes the evidence for a local recording and how many days ago it originated."
@@ -170,6 +181,8 @@ def _daily_context(
     *,
     model: str = MODEL,
     source_signals: Optional[Mapping[str, BilibiliSignal]] = None,
+    config: Optional[object] = None,
+    album_signals: Optional[Mapping[str, dict]] = None,
 ) -> Dict[str, object]:
     from .recommendation_openai_profile import (
         build_openai_profile_facts,
@@ -219,6 +232,16 @@ def _daily_context(
         for index, track in enumerate(candidates, 1)
     ]
     if sol:
+        taste = taste_evidence(user, reference)
+        if taste:
+            context["crossArtistTaste"] = taste
+        outcomes = longitudinal_review(user, day, reference, config=config)
+        if outcomes:
+            context["longitudinalReview"] = outcomes
+        if album_signals:
+            for track, row in zip(candidates, rows):
+                if str(track.id) in album_signals:
+                    row["albumNeighbor"] = album_signals[str(track.id)]
         review = daily_review(user, day, reference)
         if review:
             context["dailyReview"] = review
@@ -301,6 +324,27 @@ def _validate_ranking(payload: object, candidate_count: int) -> List[int]:
     return list(ordered_ids)
 
 
+def _add_album_neighbors(
+    user: User, candidates: Sequence[Track], recent_ids: set, capacity: int, protected: set,
+) -> tuple:
+    """Use free slots or the unannotated tail. Keep all Bilibili evidence."""
+    additions, signals = album_gems(user, now(), recent_ids, limit=min(8, capacity // 5))
+    if not additions:
+        return candidates, {}
+    merged = {str(track.id): track for track in candidates}
+    tail = [key for key in merged if key not in protected and key not in signals]
+    for track in additions:
+        key = str(track.id)
+        if key in merged:
+            continue
+        if len(merged) >= capacity:
+            if not tail:
+                break
+            del merged[tail.pop()]
+        merged[key] = track
+    return list(merged.values()), {k: signals[k] for k in merged if k in signals}
+
+
 def select_openai_daily_tracks(
     config: object,
     user: User,
@@ -319,10 +363,17 @@ def select_openai_daily_tracks(
         return []
     recent_ids = {str(track_id) for track_id in recent_track_ids or ()}
     model = daily_request_model(recommendation_settings(config))
+    album_signals = {}
+    if model == PROFILE_MODEL:
+        candidates, album_signals = _add_album_neighbors(
+            user, candidates, recent_ids, max(len(candidates), daily_candidate_limit(num_songs)),
+            set(bilibili_pool.signals) if bilibili_pool else set(),
+        )
     try:
         context = _daily_context(
             user, candidates, num_songs, day, recent_ids, minimum_fresh_tracks, model=model,
             source_signals=bilibili_pool.signals if bilibili_pool is not None else None,
+            config=config, album_signals=album_signals,
         )
     except _DailyContextTooLarge:
         if bilibili_pool is None:

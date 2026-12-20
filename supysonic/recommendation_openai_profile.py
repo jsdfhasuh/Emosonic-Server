@@ -16,6 +16,9 @@ from .db import (
     Artist, RecommendationAgentCache, StarredTrack, Track, User,
     User_Play_Activity, UserRecommendationFeedback, now,
 )
+from .listening_taste import taste_evidence
+from .longitudinal_review import longitudinal_review
+from .metadata_pricing import PROFILE_MODEL
 from .openai_recommendations import (
     OpenAIRecommendationError, profile_request_model, recommendation_lease,
     request_recommendation_json,
@@ -65,6 +68,14 @@ PROFILE_SYSTEM_PROMPT = (
     "counts, artists, or evidence. Support the summary and recentTrend with the "
     "most relevant supplied counts, naming the time window. Treat play counts as "
     "observed listening rather than proof of explicit likes or dislikes. "
+    "When crossArtistTaste is present, compare last7 against the preceding 23 days "
+    "within the labelled subset of songs played across multiple dates. Describe "
+    "recurring musical patterns across artists and changes in the recentTrend. "
+    "Labels are hypotheses. Never claim to hear audio, vocals or arrangements. "
+    "Use weeklyReview if present to refine discoveryDirections. It covers complete "
+    "windows after playlist creation, grouped by source and prior play. Weigh "
+    "repeat listening and new stars more than an isolated play, account for each "
+    "group size and incomplete archive coverage. No causal attribution. "
     "preferredLanguages must use only language codes "
     "present in metadataCovered topLanguages; return [] if none. Do not mistake "
     "artist nationality or title script for song language. Keep discoveryDirections "
@@ -243,6 +254,24 @@ def _save_cache(user: User, marker: str, context_hash: str, model: str,
     )
 
 
+def _analysis_facts(config: object, user: User, model: str) -> dict:
+    facts = build_openai_profile_facts(user)
+    if model != PROFILE_MODEL or not facts["realListening"]["lifetime"]["playCount"]:
+        return facts
+    reference = now()
+    taste = taste_evidence(user, reference)
+    if taste:
+        # The profile contract contains aggregates only, never listening events.
+        facts["crossArtistTaste"] = {k: v for k, v in taste.items() if k != "examples"}
+    monday = reference.date() - timedelta(days=reference.weekday())
+    review = longitudinal_review(user, monday.isoformat(), reference, config=config)
+    if review:
+        facts["weeklyReview"] = {"windows": [
+            {k: v for k, v in window.items() if k != "examples"} for window in review["windows"]
+        ]}
+    return facts
+
+
 def refresh_openai_profile(config: object, user: User) -> str:
     """Run at most one paid analysis per eligible interval; retain valid old data."""
     if not openai_profile_enabled(config):
@@ -262,7 +291,7 @@ def refresh_openai_profile(config: object, user: User) -> str:
         _save_cache(user, PROFILE_ATTEMPT_MARKER, PROFILE_ATTEMPT_HASH, model,
                     {"failures": failures, "status": "running"}, PROFILE_RETRY_SECONDS[0])
         try:
-            facts = build_openai_profile_facts(user)
+            facts = _analysis_facts(config, user, model)
             fingerprint = hashlib.sha256(json.dumps(
                 {"facts": facts, "model": model, "version": PROFILE_MARKER},
                 ensure_ascii=False, sort_keys=True, separators=(",", ":"),

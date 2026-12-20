@@ -126,6 +126,9 @@ def collect_catalog(listens: dict, bili: dict) -> dict:
     for term in missing.values():
         for row in search(term):
             songs.setdefault(row["track_id"], row)
+    if listens.get("style_queries"):
+        from .style_search import match_style_queries
+        stats["fine_style_matches"] = match_style_queries(listens["style_queries"], search, songs)
     tr_names = {(row["artist_id"], row["artist"]) for row in songs.values() if row["artist_id"]}
     ids = {key for key, _ in tr_names}
     tr_names.update((key, name) for key, name in aliases if key in ids)

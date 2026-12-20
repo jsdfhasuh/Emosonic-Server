@@ -271,7 +271,7 @@ def request_recommendation_json(config: object, messages: list, schema: dict, *,
                                 workload: str, max_output_tokens: int = 4096,
                                 reasoning_effort: Optional[str] = None) -> dict:
     """Authorize one generation and settle before parsing or exposing its content."""
-    if workload not in ("profile", "daily", "chat", "album_discovery"):
+    if workload not in ("profile", "daily", "chat", "style", "album_discovery"):
         raise OpenAIRecommendationError("Invalid recommendation workload.", reason="config")
     settings = validate_recommendation_settings(config, workload=workload)
     model = settings["model"]

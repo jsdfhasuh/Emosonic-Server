@@ -119,7 +119,7 @@ def _listening_windows(user: User, reference: datetime) -> Tuple[dict, dict]:
             continue
         days = recent[key]
         tracks[key] = {
-            "title": track.title, "artist": artist, "album": track.album.name,
+            "track_id": str(key), "title": track.title, "artist": artist, "album": track.album.name,
             "genre": track.genre or "", "duration": track.duration,
             "plays": sum(n for day, n in days.items() if day >= first30),
             "days": sum(day >= first30 for day in days),
