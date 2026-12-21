@@ -167,6 +167,7 @@
     broadcastExecution: persistedBroadcastRecovery,
     broadcastPlay: null,
     pendingBroadcast: null,
+    broadcastClockRefresh: null,
     broadcastRestorePending: Boolean(persistedBroadcastRecovery),
     pendingPrepare: null,
     handoffPlayPending: null,
@@ -1774,6 +1775,7 @@
 
   function clearBroadcast() {
     state.broadcastExecution = null;
+    state.broadcastClockRefresh = null;
     state.broadcastRestorePending = false;
     state.activeBroadcastId = null;
     state.broadcastContextId = null;
@@ -1893,6 +1895,10 @@
     if (['broadcast.feedback', 'broadcast.feedback.rejected'].includes(message.action)) return;
     const snapshot = message.payload;
     if (!snapshot.broadcastId) return;
+    if (message.action === 'broadcast.resync' && !state.broadcastClockRefresh) {
+      // One rolling sample window per reconnect. Newer deliveries share the remaining budget.
+      state.broadcastClockRefresh = { broadcastId: snapshot.broadcastId, remaining: 5 };
+    }
     const executesAudio = typeof snapshot.deliveryId === 'string';
     if (executesAudio && state.client.state !== 'ready') {
       // Registration can replay a delivery before clock sampling and subscriptions finish.
@@ -1958,6 +1964,21 @@
 
       const scheduled = Number.isInteger(snapshot.effectiveAtServerMs);
       if (scheduled) {
+        const clock = state.broadcastClockRefresh;
+        if (clock?.broadcastId === snapshot.broadcastId) {
+          while (current() && clock.remaining > 0 && !state.client.isClockSynchronized()) {
+            const budget = snapshot.effectiveAtServerMs + 1000 - state.client.serverNowMs();
+            if (budget <= 0) break;
+            clock.remaining -= 1;
+            try {
+              await state.client.request('system.ping', {}, { timeoutMs: Math.min(500, budget) });
+            } catch (_error) {
+              break; // The usual clock and lateness checks still decide this delivery.
+            }
+          }
+          if (!current()) return;
+          if (state.client.isClockSynchronized()) clock.remaining = 0;
+        }
         while (current() && state.client.serverNowMs() < snapshot.effectiveAtServerMs) {
           await waitForPlayback(delivery, Math.ceil(snapshot.effectiveAtServerMs - state.client.serverNowMs()));
         }
@@ -2349,6 +2370,7 @@
         }
         if (['disconnected', 'offline', 'protocol_error'].includes(connectionState)) {
           state.pendingBroadcast = null;
+          state.broadcastClockRefresh = null;
           if (state.broadcastCursor) for (const cancel of state.broadcastCursor.cleanups) cancel();
           state.broadcastCursor = null;
           state.checkingBinding = null;

@@ -1564,6 +1564,18 @@ class StrictV2BroadcastTestCase(EmoWebSocketTestCase):
             2,
         )
 
+    def _ping_member(self, client: SocketIOTestClient, index: int) -> list:
+        client.emit(
+            "message",
+            {"type": "system", "action": "system.ping",
+             "requestId": f"warmup-{index}", "payload": {}},
+            namespace="/emo",
+        )
+        messages = self.get_messages(client)
+        self.assertEqual(messages[0]["action"], "system.pong")
+        self.assertEqual(messages[0]["requestId"], f"warmup-{index}")
+        return messages
+
     def test_ordinary_reconnect_gets_one_resync_before_context_mutation(self):
         authority, participant, controller = self.connect_broadcast_devices()
         start_ack = self.get_ack(
@@ -1603,15 +1615,20 @@ class StrictV2BroadcastTestCase(EmoWebSocketTestCase):
             },
         )
 
-        register_ack = self.get_ack(
+        self.get_ack(
             register_messages,
             "register-participant-reconnect-1",
         )
-        resync = self._push(register_messages, "broadcast.resync")
-        self.assertLess(
-            register_messages.index(register_ack),
-            register_messages.index(resync),
+        self.assertFalse(any(m["action"].startswith("broadcast.") for m in register_messages))
+        for index in (1, 2):
+            self.assertEqual(len(self._ping_member(reconnected, index)), 1)
+        self.assertEqual(
+            len(emo_ws.getPersistentBroadcastState(start_ack["broadcastId"])["deliveries"]), 1
         )
+        warmed = self._ping_member(reconnected, 3)
+        self.assertEqual([m["action"] for m in warmed], ["system.pong", "broadcast.resync"])
+        resync = warmed[1]
+        self.assertEqual(len(self._ping_member(reconnected, 4)), 1)
         self.assertEqual(resync["payload"]["broadcastRevision"], 1)
         self.assertNotEqual(
             resync["payload"]["deliveryId"],
@@ -1701,6 +1718,38 @@ class StrictV2BroadcastTestCase(EmoWebSocketTestCase):
             current_deliveries[0]["deliveryId"],
             replacement["payload"]["deliveryId"],
         )
+
+    def test_member_warmup_resync_uses_latest_seek_without_duplicate_push(self) -> None:
+        authority, participant, controller = self.connect_broadcast_devices()
+        self.start_strict_broadcast(controller, participants=["participant-1"])
+        initial = self._push(self.get_messages(participant))["payload"]
+        participant.disconnect(namespace="/emo")
+        reconnected = self.connect_authenticated_client("alice", "Alic3", "auth-warmup")
+        self.register_device(
+            reconnected, "register-warmup",
+            {"clientId": "participant-1", "deviceSessionId": "device:participant-1",
+             "roles": ["player"], "capabilities": {CAPABILITY_PLAYBACK_CONTEXT_V2: True,
+                                                   "effectiveAtPlayback": True}},
+        )
+        self.assertEqual(len(self._ping_member(reconnected, 1)), 1)
+        self.update_source_playback(
+            authority, 2, emo_ws._server_time_ms(), origin="localUser",
+            executionStatus="committed", intentId="warmup-seek", epoch=1,
+            observedControlVersion=1, queueIndex=0, positionMs=5500,
+        )
+        self._push(self.get_messages(controller), "broadcast.seek")
+        self.assertFalse(any(
+            m["action"].startswith("broadcast.") for m in self.get_messages(reconnected)
+        ))
+        self.assertEqual(len(self._ping_member(reconnected, 2)), 1)
+        warmed = self._ping_member(reconnected, 3)
+        self.assertEqual([m["action"] for m in warmed], ["system.pong", "broadcast.resync"])
+        resync = warmed[1]["payload"]
+        self.assertEqual(resync["broadcastId"], initial["broadcastId"])
+        self.assertEqual(resync["broadcastRevision"], 2)
+        self.assertGreaterEqual(resync["positionMs"], 5500)
+        self.assertGreaterEqual(resync["effectiveAtServerMs"] - resync["serverTimeMs"], 250)
+        self.assertEqual(len(self._ping_member(reconnected, 4)), 1)
 
     def test_source_disconnect_waits_then_fresh_update_resumes(self):
         authority, participant, controller = self.connect_broadcast_devices()

@@ -2521,6 +2521,8 @@ def createBroadcastRegistrationReplay(
     connection_nonce: str,
     server_time_ms: int,
     allow_nonterminal: bool = True,
+    *,
+    lifecycles: Sequence[str] = ("active", "waitingForSource", "stopped"),
 ) -> Optional[Dict[str, object]]:
     open_connection(reuse=True)
     try:
@@ -2546,7 +2548,7 @@ def createBroadcastRegistrationReplay(
             broadcast = EmoBroadcast.get_or_none(
                 EmoBroadcast.broadcast_id == participant.broadcast_id
             )
-            if broadcast is None:
+            if broadcast is None or broadcast.lifecycle_state not in lifecycles:
                 continue
             if (
                 broadcast.lifecycle_state == "stopped"
@@ -2560,6 +2562,8 @@ def createBroadcastRegistrationReplay(
                 candidate_id = participant.broadcast_id
                 break
         if candidate_id is None:
+            if "stopped" not in lifecycles:
+                return None
             recovery = EmoBroadcastTerminalRecovery.get_or_none(
                 (EmoBroadcastTerminalRecovery.user_name == user_name)
                 & (EmoBroadcastTerminalRecovery.client_id == client_id)
@@ -2676,6 +2680,7 @@ def createBroadcastRegistrationReplay(
                     broadcast is None
                     or participant is None
                     or broadcast.user_name != user_name
+                    or broadcast.lifecycle_state not in lifecycles
                     or (
                         broadcast.lifecycle_state == "stopped"
                         and (

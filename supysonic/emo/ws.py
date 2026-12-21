@@ -2451,7 +2451,31 @@ def _prepare_strict_broadcast_participant_registration(client_info):
         allow_nonterminal=_strict_broadcast_participant_eligible(
             client_info
         ),
+        lifecycles=("waitingForSource", "stopped"),
     )
+
+
+def _resync_broadcast_after_clock_warmup(client: Dict[str, object], nonce: str) -> None:
+    if not _strict_broadcast_participant_eligible(client):
+        return
+    user = client["userName"]
+    client_id = client["clientId"]
+    device_id = client["deviceSessionId"]
+    with strictPhysicalGenerationLockSet(((user, client_id),)):
+        generation = state.get_current_physical_generation(
+            user, client_id, device_id, expected_sid=request.sid,
+        )
+        if generation is None or generation["connectionNonce"] != nonce:
+            return
+        fence = getBroadcastFenceForPair(user, client_id, device_id)
+        if not fence or fence["role"] != "ordinary" or fence["phase"] == "restorePending":
+            return
+        # Build a fresh projection of the latest revision, never a cached
+        # registration-time delivery whose effective-at may have expired.
+        replay = createBroadcastRegistrationReplay(
+            user, client_id, device_id, nonce, _server_time_ms(), lifecycles=("active",),
+        )
+        _emit_strict_broadcast_participant_registration(replay)
 
 
 def _is_critical_broadcast_registration_replay(replay):
@@ -4014,6 +4038,9 @@ def _build_r18_broadcast_deliveries(
             persisted["userName"],
             client_id,
         ) or {}
+        # Keep the frozen membership and ledger, but do not mark an unready
+        # connection as having received this revision. Its resync replaces it.
+        nonce = clock.get("connectionNonce") if isClockGateReady(clock) else None
         deliveries.append(
             {
                 "deliveryId": delivery_id,
@@ -4027,7 +4054,7 @@ def _build_r18_broadcast_deliveries(
                     effective_at_server_ms + 8000
                 ),
                 "payload": payload,
-                "connectionNonce": clock.get("connectionNonce"),
+                "connectionNonce": nonce,
                 "createdAtMs": server_time_ms,
             }
         )
@@ -4396,6 +4423,15 @@ def _emit_r18_broadcast_projection(mutation: Dict[str, object]) -> None:
             or sid is None
         ):
             continue
+        if delivery.get("effectiveAtServerMs") is not None:
+            clock = state.get_clock_gate_for_client(user_name, pair[0])
+            if (
+                not isClockGateReady(clock)
+                or clock["sid"] != sid
+                or clock["connectionNonce"] != delivery.get("connectionNonce")
+                or not _strict_broadcast_participant_eligible(client)
+            ):
+                continue
         try:
             _emit_message(
                 _build_message("event", action, delivery["payload"]),
@@ -10099,7 +10135,7 @@ class EmoNamespace(Namespace):
                         request_id,
                     )
                     return
-                state.record_clock_ping(request.sid)
+                clock = state.record_clock_ping(request.sid)
                 _emit_message(
                     _build_message(
                         "system",
@@ -10108,6 +10144,17 @@ class EmoNamespace(Namespace):
                         requestId=request_id,
                     )
                 )
+                if (
+                    isClockGateReady(clock)
+                    and not isClockGateReady(session_info, now_ms=clock["lastClockPingAtMs"])
+                ):
+                    _run_post_commit_push(
+                        "broadcast.resync",
+                        request_id,
+                        lambda: _resync_broadcast_after_clock_warmup(
+                            current_client, clock["connectionNonce"]
+                        ),
+                    )
             finally:
                 strict_v2_safety.finish_request()
             return

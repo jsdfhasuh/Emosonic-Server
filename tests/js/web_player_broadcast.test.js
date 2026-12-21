@@ -180,6 +180,107 @@ test('a replay before the clock is ready waits for registration bootstrap', asyn
   assert.equal(feedback(page)[0].positionMs, 2050);
 });
 
+test('resync replaces a jittery registration sample with real pongs before execution', async (t) => {
+  const { page } = await initial(t);
+  page.client.clockSamples[0].offset += 90;
+  assert.equal(page.client.isClockSynchronized(), false);
+  page.push('broadcast.resync', delivery(page));
+  await page.flush();
+  assert.equal(page.requests('system.ping').length, 6);
+  assert.equal(page.client.isClockSynchronized(), true);
+  assert.equal(page.audio.dataset.trackId, 'a1');
+  assert.equal(feedback(page).length, 0);
+  await page.advance(250);
+  assert.equal(page.audio.dataset.trackId, 'b');
+  assert.equal(feedback(page)[0].executionStatus, 'applied');
+});
+
+test('resync still fails when five fresh pongs cannot stabilize the clock', async (t) => {
+  const { page } = await initial(t);
+  page.client.clockSamples[0].offset += 90;
+  const onMessage = page.client._onMessage.bind(page.client);
+  page.client._onMessage = (message) => {
+    if (message.action === 'system.pong' && page.requests('system.ping').length % 2 === 0) {
+      message.payload.serverTimeMs += 90;
+    }
+    onMessage(message);
+  };
+  page.push('broadcast.resync', delivery(page));
+  await page.flush();
+  await page.advance(250);
+  assert.equal(page.requests('system.ping').length, 8);
+  assert.equal(page.client.isClockSynchronized(), false);
+  assert.equal(page.audio.dataset.trackId, 'a1');
+  assert.equal(feedback(page)[0].errorCode, 'clock_unsynchronized');
+});
+
+test('a terminal delivery supersedes an outstanding clock refresh', async (t) => {
+  const { page } = await initial(t);
+  page.client.clockSamples[0].offset += 90;
+  const pending = deferred();
+  const request = page.client.request.bind(page.client);
+  page.client.request = (action, ...args) => action === 'system.ping' ? pending.promise : request(action, ...args);
+  page.push('broadcast.resync', delivery(page));
+  await page.flush();
+  await stop(page);
+  pending.resolve();
+  await page.advance(250);
+  assert.equal(page.audio.dataset.trackId, 'a1');
+  assert.equal(page.audio.paused, true);
+  assert.deepEqual(feedback(page).map((item) => item.appliedBroadcastRevision), [2]);
+});
+
+test('newer queue delivery takes over a running resync without replaying its old track', async (t) => {
+  const { page } = await initial(t);
+  page.client.clockSamples[0].offset += 90;
+  const pending = deferred();
+  const request = page.client.request.bind(page.client);
+  let delayed = false;
+  page.client.request = (action, ...args) => {
+    if (!delayed && action === 'system.ping') {
+      delayed = true;
+      return pending.promise;
+    }
+    return request(action, ...args);
+  };
+  page.push('broadcast.resync', delivery(page));
+  await page.flush();
+  assert.equal(delayed, true);
+  page.push('broadcast.queue.sync', delivery(page, 2, 'c'));
+  await page.flush();
+  await page.advance(250);
+  pending.resolve();
+  await page.flush();
+  assert.equal(page.audio.dataset.trackId, 'c');
+  assert.deepEqual(feedback(page).map((item) => item.appliedBroadcastRevision), [2]);
+});
+
+test('a different connection cannot finish the old clock refresh', async (t) => {
+  const { page } = await initial(t);
+  page.client.clockSamples[0].offset += 90;
+  const pending = deferred();
+  const request = page.client.request.bind(page.client);
+  let waiting = false;
+  page.client.request = (action, ...args) => {
+    if (action === 'system.ping') {
+      waiting = true;
+      return pending.promise;
+    }
+    return request(action, ...args);
+  };
+  page.push('broadcast.resync', delivery(page));
+  await page.flush();
+  assert.equal(waiting, true);
+  page.client.socket.disconnect();
+  page.client.request = request;
+  page.client.connect();
+  await page.flush();
+  pending.resolve();
+  await page.advance(250);
+  assert.equal(page.audio.dataset.trackId, 'a1');
+  assert.equal(feedback(page).length, 0);
+});
+
 test('a cold reload cannot capture the mirror or ensure a replacement before terminal playback', async (t) => {
   const { page, options } = await initial(t);
   await play(page);
