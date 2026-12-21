@@ -330,6 +330,50 @@ class ServerIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def test_borrowed_broadcast_source_eof_only_restores_original_after_group_stop(self):
         await self.handoff_with_original_queue(natural_end=True, broadcast_source=True)
 
+    async def test_follow_reconnect_restores_measured_cursor_before_reporting(self):
+        self.app.config['WEBAPP']['emo_strict_v2_follow_enabled'] = True
+        async with AsyncExitStack() as stack:
+            async def connect(client_id):
+                wire = ProtocolClient('http://localhost', 'player-test-user', 'local-test-password',
+                                      client_id, client_id + '-instance', client_id,
+                                      socket_factory=self.hub.factory, timeout=2)
+                stack.push_async_callback(wire.close)
+                state_dir = Path(self.temp.name) / client_id
+                state_dir.mkdir()
+                player = Player(wire, FakeEngine(), FakeMedia(), state_dir)
+                wire.on_event, wire.on_disconnect = player.on_event, player.disconnected
+                stack.push_async_callback(player.close)
+                await wire.connect()
+                await player.start()
+                return player
+
+            source = await connect('follow-source')
+            follower = await connect('follow-speaker')
+            for player, songs in ((source, ['source-song']), (follower, ['one', 'original'])):
+                await player.wire.request('playback.context.ensure', {
+                    'deviceSessionId': player.wire.device_session_id, 'queueSongIds': songs,
+                    'currentIndex': len(songs) - 1, 'state': 'paused', 'positionMs': 0},
+                    reply_actions={'playback.context.ensure'})
+                await player.reconcile()
+            await follower.engine.seek(1801)
+            await follower.engine.set_speed(1.25)
+            await follower.cli('follow', {'context': source.context['playbackContextId']})
+            self.assertEqual(follower.follow.track, 'source-song')
+            old_nonce = follower.wire.nonce
+            await follower.wire.close()
+            await follower.disconnected()
+            await follower.wire.connect()
+            self.assertNotEqual(old_nonce, follower.wire.nonce)
+            await follower.reconcile()
+            self.assertFalse(follower.follow.active)
+            self.assertEqual(follower.executed['currentIndex'], 1)
+            self.assertEqual((follower.engine.position, follower.engine.paused, follower.engine.speed),
+                             (1801, True, 1.25))
+            sent = [message['action'] for message in follower.wire._socket.sent]
+            self.assertLess(sent.index('follow.stop'), sent.index('playback.update'))
+            self.assertNotIn('follow.start', sent)
+            self.assertEqual(follower.executed['positionMs'], 1801)
+
     async def test_phone_replaces_paused_desktop_handoff_then_close_restores_original_speaker_queue(self):
         await self.handoff_with_original_queue(natural_end=False, replace_paused=True)
 

@@ -287,6 +287,7 @@ class PlaybackHandoffCompleteResult(tuple):
         retired_context: Optional[Dict[str, object]] = None,
         terminalized: bool = False,
         transferred_follow_leases: Iterable[Dict[str, object]] = (),
+        retired_follow_leases: Iterable[Dict[str, object]] = (),
     ):
         result = super().__new__(
             cls,
@@ -307,6 +308,7 @@ class PlaybackHandoffCompleteResult(tuple):
         )
         result.terminalized = bool(terminalized)
         result.transferred_follow_leases = tuple(transferred_follow_leases)
+        result.retired_follow_leases = tuple(retired_follow_leases)
         return result
 
 
@@ -7127,8 +7129,16 @@ def _completeStrictPlaybackHandoffLocked(
             handoff_record.updated_at = now()
             handoff_record.save()
             handoff_payload = serializePlaybackHandoff(handoff_record)
-            from .follow_store import transferFollowSourceForHandoffInTransaction
+            from .follow_store import (
+                markFollowSourceContextsClosedInTransaction,
+                transferFollowSourceForHandoffInTransaction,
+            )
 
+            retired_follow_leases = ()
+            if retired_context is not None:
+                retired_follow_leases = markFollowSourceContextsClosedInTransaction(
+                    (retired_context["playbackContextId"],), server_received_at_ms,
+                )
             transferred_follow_leases = transferFollowSourceForHandoffInTransaction(
                 handoff_record,
                 server_received_at_ms,
@@ -7141,6 +7151,7 @@ def _completeStrictPlaybackHandoffLocked(
                 authority_pairs,
                 retired_context=retired_context,
                 transferred_follow_leases=transferred_follow_leases,
+                retired_follow_leases=retired_follow_leases,
             )
     finally:
         close_connection()

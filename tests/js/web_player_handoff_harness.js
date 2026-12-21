@@ -97,7 +97,7 @@ async function createPage(options = {}) {
     setTimeout(fn, delay) { const id = ++timerId; timers.set(id, { fn, at: now + delay }); return id; },
     clearTimeout(id) { timers.delete(id); }, setInterval() { return ++timerId; }, clearInterval() {},
     fetch: async (url) => {
-      if (String(url).includes('/lease')) return { ok: true, json: async () => ({ lease: null }) };
+      if (String(url).includes('/lease')) return { ok: true, json: async () => ({ lease: options.followLease || null }) };
       if (String(url).startsWith('/search')) return { ok: true, json: async () => ({ tracks: [] }) };
       if (options.metaWait) await options.metaWait.promise;
       if (options.mediaFailure) return { ok: false, status: 404 };
@@ -161,6 +161,7 @@ async function createPage(options = {}) {
             } else if (options.r20) {
               const { action, payload } = envelope;
               const sourceClientId = this.registration.clientId;
+              if (options.respond?.(envelope, respond)) return;
               if (action === 'playback.context.status') {
                 if (options.canonical?.playbackContextId !== payload.playbackContextId) {
                   respond('system.error', { action, code: options.statusError ?? 'context_closed',
@@ -208,7 +209,8 @@ async function createPage(options = {}) {
   const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)];
   if (scripts.length !== 1) throw new Error('Expected one complete inline player script');
   const script = scripts[0][1].replace('{{ emo_web_bootstrap | tojson }}', JSON.stringify({
-    strictV2Profiles: { handoff: true, broadcast: true }, acceptanceMode: true, followLeaseUrl: '/lease',
+    strictV2Profiles: options.profiles || { handoff: true, broadcast: true },
+    acceptanceMode: true, followLeaseUrl: '/lease',
   }));
   vm.runInContext(script, context, { filename: 'player_strict_v2.html' });
   async function flush() { for (let i = 0; i < 80; i += 1) await Promise.resolve(); }

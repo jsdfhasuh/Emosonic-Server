@@ -91,7 +91,7 @@
           <button class="btn btn-dark" id="strict-follow-start" type="button">开始 Follow</button>
           <button class="btn btn-outline-secondary" id="strict-follow-stop" type="button">停止 Follow</button>
         </div>
-        <small class="strict-muted">开始前必须先在本页执行一次播放手势。</small>
+        <small class="strict-muted">跟播时只能调节本机音量。停止跟播后恢复原播放任务。</small>
       </div>
 
       <div class="strict-card">
@@ -155,12 +155,21 @@
     playbackState: 'stopped',
     trackMeta: {},
     devices: [],
+    devicesKnown: false,
     bindings: [],
     userGestureSeen: false,
     followingContextId: null,
     followLeasePhase: null,
     followLeaseKnown: false,
     followTimer: null,
+    followRecord: null,
+    followDelivery: null,
+    followExpiry: null,
+    followRecoveryTimer: null,
+    followLoadTimer: null,
+    followStarting: false,
+    followStop: null,
+    followPlay: null,
     activeBroadcastId: persistedBroadcastRecovery?.broadcastId || null,
     broadcastContextId: persistedBroadcastRecovery?.playbackContextId || null,
     broadcastCursor: null,
@@ -186,6 +195,7 @@
     appliedControlVersions: new Map(),
     controlLeases: new Map(),
     controlTail: null,
+    localSelection: null,
     queueMutation: Promise.resolve(),
     feedbackMutation: Promise.resolve(),
     volumeMutation: Promise.resolve(),
@@ -196,7 +206,7 @@
     playbackContextV2: true,
     playbackPrepare: true,
     effectiveAtPlayback:
-      optionalProfiles.handoff === true || optionalProfiles.broadcast === true,
+      optionalProfiles.handoff === true || optionalProfiles.broadcast === true || optionalProfiles.follow === true,
     canPlay: true,
     canPause: true,
     canSeek: true,
@@ -233,8 +243,35 @@
     const followEnabled = ready
       && state.followLeaseKnown
       && state.client.capability('supportsFollow');
-    document.getElementById('strict-follow-start').disabled = !followEnabled || Boolean(state.followingContextId);
-    document.getElementById('strict-follow-stop').disabled = !ready || !state.followingContextId;
+    document.getElementById('strict-follow-start').disabled = !followEnabled || followBusy()
+      || handoffBusy() || Boolean(state.activeBroadcastId);
+    document.getElementById('strict-follow-stop').disabled = !ready || !state.followingContextId
+      || state.followStarting || Boolean(state.followStop);
+    for (const id of ['strict-follow-source', 'strict-follow-refresh']) {
+      document.getElementById(id).disabled = followBusy();
+    }
+    for (const button of document.querySelectorAll?.('#strict-search-results button') || []) {
+      button.disabled = followBusy();
+    }
+  }
+  function followBusy() {
+    return state.followStarting || Boolean(state.followingContextId);
+  }
+  function cancelFollowDelivery() {
+    if (state.followDelivery) for (const cancel of state.followDelivery.cleanups) cancel();
+    state.followDelivery = null;
+    clearTimeout(state.followExpiry);
+    state.followExpiry = null;
+  }
+  function clearFollowTimers() {
+    audio.removeEventListener('error', followMediaError);
+    cancelFollowDelivery();
+    clearInterval(state.followTimer);
+    state.followTimer = null;
+    clearTimeout(state.followRecoveryTimer);
+    state.followRecoveryTimer = null;
+    clearTimeout(state.followLoadTimer);
+    state.followLoadTimer = null;
   }
   function clearTransientFollow(reason) {
     const sourcePlaybackContextId = state.followingContextId;
@@ -242,17 +279,19 @@
     if (state.client) state.client.forgetSubscription(sourcePlaybackContextId);
     state.followingContextId = null;
     state.followLeasePhase = null;
-    clearInterval(state.followTimer);
-    state.followTimer = null;
+    clearFollowTimers();
+    state.followRecord = null;
+    localStorage.removeItem(handoffKey('follow'));
     text('strict-follow-state', reason ? `stopped: ${reason}` : 'solo');
-    updateCapabilityUi();
+    updateHandoffUi();
+    renderQueue();
   }
   function suspendTransientFollow(reason) {
     const sourcePlaybackContextId = state.followingContextId;
     if (!sourcePlaybackContextId) return;
     if (state.client) state.client.forgetSubscription(sourcePlaybackContextId);
-    clearInterval(state.followTimer);
-    state.followTimer = null;
+    clearFollowTimers();
+    state.followLeasePhase = 'recovery';
     audio.pause();
     state.playbackState = 'paused';
     text('strict-follow-state', `recovery pending: ${reason || state.followLeasePhase || 'connection lost'}`);
@@ -296,8 +335,8 @@
     else localStorage.removeItem('emosonic.webPlayer.playbackContextId.v2');
   }
   function activeFeedbackContextId() {
-    if (state.broadcastExecution || state.broadcastPlay || handoffBusy()) return null;
-    return state.followingContextId || state.contextId;
+    if (followBusy() || state.broadcastExecution || state.broadcastPlay || handoffBusy()) return null;
+    return state.contextId;
   }
   function alreadyProcessed(action, payload) {
     const signature = api.stableStringify({ action, payload });
@@ -324,7 +363,7 @@
       item.append(document.createTextNode(`${index + 1}. ${label}`));
       const play = document.createElement('button');
       play.className = 'btn btn-sm btn-outline-primary';
-      play.disabled = handoffBusy();
+      play.disabled = handoffBusy() || followBusy();
       play.textContent = '播放';
       play.addEventListener('click', () => {
         state.userGestureSeen = true;
@@ -408,7 +447,7 @@
   }
 
   async function playIndex(index, positionMs, autoplay, syncContext = true, sendUpdate = true) {
-    if (handoffBusy()) return false;
+    if (handoffBusy() || followBusy()) return false;
     if (!state.queue.length) return false;
     const released = state.releasedQueue;
     if (released && !state.contextId && !state.followingContextId && !state.activeBroadcastId) {
@@ -416,22 +455,31 @@
       if (handoffBusy() || state.releasedQueue !== released || state.contextId) return false;
     }
     state.index = Math.max(0, Math.min(index, state.queue.length - 1));
-    loadRequiredCurrent(positionMs);
-    const playbackStarted = autoplay
-      ? await safePlay('需要用户播放手势')
-      : true;
-    if (!autoplay) audio.pause();
-    if (released && released === state.releasedQueue && !state.contextId && autoplay && playbackStarted
-      && !state.followingContextId && !state.broadcastExecution) {
-      await createContext();
-    } else if (syncContext && state.contextId && !state.followingContextId && !state.broadcastExecution) {
-      await syncAuthorityQueue();
+    const selection = syncContext && state.contextId && !state.activeBroadcastId
+      ? localPlaybackSnapshot() : null;
+    if (selection) state.localSelection = selection;
+    let playbackStarted;
+    try {
+      loadRequiredCurrent(positionMs);
+      playbackStarted = !autoplay || await safePlay('需要用户播放手势');
+      if (!autoplay) audio.pause();
+      if (selection && state.localSelection !== selection) return false;
+      if (released && released === state.releasedQueue && !state.contextId && autoplay && playbackStarted
+        && !state.followingContextId && !state.broadcastExecution) {
+        await createContext();
+      } else if (syncContext && state.contextId && !state.followingContextId && !state.broadcastExecution) {
+        await syncAuthorityQueue();
+      }
+    } finally {
+      if (state.localSelection === selection) state.localSelection = null;
     }
     if (sendUpdate) await reportFeedback();
     return playbackStarted;
   }
 
   async function sendFeedback(playbackContextId = null, terminal = null, restoring = false) {
+    if (state.followingContextId || (state.followStarting && !restoring)) return;
+    if (state.localSelection && !terminal && !restoring) return;
     if (terminal?.isCurrent && !terminal.isCurrent()) return;
     if (!restoring && handoffBusy()) return;
     if (typeof playbackContextId !== 'string') {
@@ -554,7 +602,10 @@
       playbackContextId,
       response.payload.controlVersion,
     );
-    if (!resumed && !keepLocalMediaDuringHandshake(response.payload)) await applyContext(response.payload);
+    if (state.followStarting && !await sendFeedback(playbackContextId, null, true)) {
+      throw new Error('等待本机任务确认，请稍后重试');
+    }
+    else if (!resumed && !keepLocalMediaDuringHandshake(response.payload)) await applyContext(response.payload);
   }
 
   async function ensureContext() {
@@ -668,17 +719,17 @@
     }
   }
 
-  async function applyContext(context, follow = false, deviceStates = []) {
-    if (handoffBusy() || state.broadcastExecution || state.pendingBroadcast) return;
+  async function applyContext(context, deviceStates = []) {
+    if (followBusy() || handoffBusy() || state.broadcastExecution || state.pendingBroadcast) return;
     if (!context || typeof context.playbackContextId !== 'string') return;
     const incomingCurrent = state.client.isCurrentContextSnapshot(context);
     const canonicalContext = state.client.cursor(context.playbackContextId);
     if (canonicalContext && Array.isArray(canonicalContext.queueSongIds)) {
       context = { ...context, ...canonicalContext };
     }
-    if (!follow && context.authorityClientId && !localAuthority(context)) return;
+    if (context.authorityClientId && !localAuthority(context)) return;
     if (!Array.isArray(context.queueSongIds)) return;
-    const expectedContextId = follow ? state.followingContextId : state.contextId;
+    const expectedContextId = state.contextId;
     if (context.playbackContextId !== expectedContextId) return;
     const snapshot = Number.isInteger(context.epoch) && Number.isInteger(context.version)
       ? { epoch: context.epoch, version: context.version }
@@ -703,9 +754,20 @@
       )
     ) return;
     if (snapshot) state.contextSnapshots.set(context.playbackContextId, snapshot);
+    // An authority queue echo still has the previous transport state. Keep the
+    // user's local play and wait for the new device version before reporting it.
+    const selection = state.localSelection;
+    if (selection?.playbackContextId === expectedContextId && localAuthority(context)
+      && context.epoch === selection.epoch && context.queueRevision === selection.queueRevision + 1
+      && sameQueue(selection, context) && audio.dataset.trackId === context.trackId && !audio.paused) {
+      const own = deviceStates.find((item) => item.clientId === clientId && item.deviceSessionId === deviceSessionId
+        && item.appliedControlVersion === context.controlVersion && item.trackId === context.trackId);
+      if (own) state.appliedControlVersions.set(expectedContextId, own.appliedControlVersion);
+      return;
+    }
     await ensureMeta(context.queueSongIds);
     if (handoffBusy() || state.broadcastExecution || state.pendingBroadcast) return;
-    if ((follow ? state.followingContextId : state.contextId) !== expectedContextId) return;
+    if (followBusy() || state.contextId !== expectedContextId) return;
     if (snapshot) {
       const latestSnapshot = state.contextSnapshots.get(context.playbackContextId);
       if (
@@ -737,29 +799,14 @@
       }
       return;
     }
-    const authorityFeedback = follow && Array.isArray(deviceStates)
-      ? deviceStates.find((item) => item.clientId === context.authorityClientId)
-      : null;
-    const playback = authorityFeedback || context;
+    const playback = context;
     const feedbackIndex = typeof playback.trackId === 'string'
       ? state.queue.indexOf(playback.trackId)
       : -1;
     const requestedIndex = feedbackIndex >= 0 ? feedbackIndex : (context.currentIndex || 0);
     state.index = Math.max(0, Math.min(requestedIndex, state.queue.length - 1));
     state.playbackState = playback.state || 'stopped';
-    if (follow) {
-      const projected = playback.state === 'playing'
-        ? (playback.positionMs || 0) + Math.max(0, state.client.serverNowMs() - (playback.serverUpdatedAtMs || state.client.serverNowMs()))
-        : (playback.positionMs || 0);
-      const trackChanged = audio.dataset.trackId !== state.queue[state.index];
-      const driftMs = Math.abs(currentPositionMs() - projected);
-      loadRequiredCurrent(projected, false);
-      if (!trackChanged && driftMs > 1500) {
-        try { audio.currentTime = projected / 1000; } catch (error) { /* metadata pending */ }
-      }
-    } else {
-      loadRequiredCurrent(context.positionMs || 0);
-    }
+    loadRequiredCurrent(context.positionMs || 0);
     if (playback.state === 'playing') {
       await safePlay('远程播放需要用户手势');
     } else if (playback.state === 'paused') audio.pause();
@@ -778,7 +825,7 @@
       state.followingContextId
       && !options.some((binding) => binding.playbackContextId === state.followingContextId)
     ) {
-      await stopFollow('source offline');
+      followSourceUnavailable('source offline');
     }
     const select = document.getElementById('strict-follow-source');
     select.innerHTML = '<option value="">选择在线播放源</option>';
@@ -791,6 +838,7 @@
   }
 
   async function restoreFollowLease() {
+    const generation = state.client.bootstrapGeneration;
     const url = new URL(bootstrap.followLeaseUrl, window.location.origin);
     url.searchParams.set('clientId', clientId);
     url.searchParams.set('deviceSessionId', deviceSessionId);
@@ -800,11 +848,15 @@
     });
     if (!response.ok) throw new Error(`Follow 状态恢复失败 (${response.status})`);
     const payload = await response.json();
+    if (state.client.bootstrapGeneration !== generation || state.client.state !== 'ready') return;
     const lease = payload?.lease;
     if (lease === null) {
       state.followLeaseKnown = true;
-      if (state.followingContextId) clearTransientFollow('server lease cleared');
-      else updateCapabilityUi();
+      if (state.followingContextId) {
+        // A lost stop ACK can leave a locally journaled task after the server released it.
+        await stopFollow('server lease cleared', true);
+        return { restored: true };
+      } else updateCapabilityUi();
       return null;
     }
     if (
@@ -816,61 +868,330 @@
       || !FOLLOW_LEASE_PHASES.has(lease.phase)
     ) throw new Error('Follow 状态响应无效');
     state.followLeaseKnown = true;
+    if (state.followRecord?.sourcePlaybackContextId !== lease.sourcePlaybackContextId
+      || state.followRecord?.suspendedPlaybackContextId !== lease.suspendedPlaybackContextId) {
+      state.followRecord = lease; // Never replay a snapshot from another relationship.
+    }
     state.followingContextId = lease.sourcePlaybackContextId;
     state.followLeasePhase = lease.phase;
-    clearInterval(state.followTimer);
-    state.followTimer = null;
+    clearFollowTimers();
     audio.pause();
     state.playbackState = 'paused';
     const label = lease.phase === 'cleanupRequired'
       ? `cleanup required: ${lease.sourcePlaybackContextId}`
       : `recovery pending (${lease.phase}): ${lease.sourcePlaybackContextId}`;
     text('strict-follow-state', label);
-    updateCapabilityUi();
+    updateHandoffUi();
+    renderQueue();
     return lease;
+  }
+
+  function saveFollowRecord(record) {
+    localStorage.setItem(handoffKey('follow'), JSON.stringify(record));
+    state.followRecord = record;
+  }
+
+  function followSourceUnavailable(reason) {
+    if (state.followLeasePhase !== 'active') return;
+    cancelFollowDelivery();
+    clearTimeout(state.followLoadTimer);
+    state.followLoadTimer = null;
+    audio.pause();
+    state.playbackState = 'paused';
+    if (state.followRecoveryTimer) return;
+    text('strict-follow-state', '等待跟播来源恢复');
+    state.followRecoveryTimer = setTimeout(() => {
+      stopFollow(reason).catch((error) => showError(error.message));
+    }, 30000);
+  }
+
+  function followMediaError() {
+    if (state.followLeasePhase === 'active' && audio.error) {
+      stopFollow('media failed').catch((error) => showError(error.message));
+    }
+  }
+
+  function nextFollowDelivery() {
+    cancelFollowDelivery();
+    const delivery = { cleanups: new Set() };
+    state.followDelivery = delivery;
+    const generation = state.client.bootstrapGeneration;
+    delivery.current = () => state.followDelivery === delivery && lock.acquired
+      && state.client.state === 'ready' && state.client.bootstrapGeneration === generation;
+    return delivery;
+  }
+
+  function clearFollowMedia() {
+    audio.pause();
+    audio.removeAttribute('src');
+    delete audio.dataset.trackId;
+    audio.load();
+    state.queue = [];
+    state.index = 0;
+    state.playbackState = 'idle';
+    renderQueue();
+  }
+
+  async function applyFollowStatus(context, devices) {
+    if (state.followLeasePhase !== 'active' || !state.client.isCurrentContextSnapshot(context)) return;
+    if (state.devicesKnown && !state.devices.some((device) => device.clientId === context.authorityClientId
+      && device.deviceSessionId === context.authorityDeviceSessionId && device.roles.includes('player'))) {
+      followSourceUnavailable('source offline');
+      return;
+    }
+    const idle = context.state === 'idle' && context.queueSongIds?.length === 0;
+    const fact = devices?.find((item) => item.clientId === context.authorityClientId
+      && item.deviceSessionId === context.authorityDeviceSessionId
+      && item.appliedControlVersion === context.controlVersion);
+    const now = state.client.serverNowMs();
+    const playing = fact?.state === 'playing';
+    const sampled = Math.min(fact?.serverUpdatedAtMs, fact?.positionSampledAtServerMs);
+    if (!idle && (!fact || !['playing', 'paused', 'stopped'].includes(fact.state)
+      || !fact.trackId || fact.trackId !== context.queueSongIds?.[context.currentIndex]
+      || fact.trackId !== context.trackId || !Number.isSafeInteger(fact.positionMs) || fact.positionMs < 0
+      || !Number.isFinite(fact.playbackRate) || fact.playbackRate < 0.5 || fact.playbackRate > 2
+      || (playing && (!Number.isSafeInteger(fact.serverUpdatedAtMs)
+        || !Number.isSafeInteger(fact.positionSampledAtServerMs) || now - sampled > 2000)))) {
+      followSourceUnavailable('source stale');
+      return;
+    }
+    const previous = state.followDelivery?.fact;
+    if (previous && previous.clientId === fact?.clientId && previous.deviceSessionId === fact.deviceSessionId
+      && previous.appliedControlVersion === fact.appliedControlVersion
+      && previous.serverUpdatedAtMs > fact.serverUpdatedAtMs) return;
+    clearTimeout(state.followRecoveryTimer);
+    state.followRecoveryTimer = null;
+    text('strict-follow-state', `following ${state.followingContextId}`);
+    if (state.followDelivery?.context && api.stableStringify([context, fact])
+      === api.stableStringify([state.followDelivery.context, previous])) return;
+    const delivery = nextFollowDelivery();
+    const { current } = delivery;
+    delivery.fact = fact;
+    delivery.context = context;
+    if (idle) {
+      clearTimeout(state.followLoadTimer);
+      state.followLoadTimer = null;
+      clearFollowMedia();
+      return;
+    }
+    // Fresh samples for the same source must not keep a failed media load alive indefinitely.
+    if (!state.followLoadTimer) {
+      state.followLoadTimer = setTimeout(() => {
+        stopFollow('media timeout').catch((error) => showError(error.message));
+      }, 8000);
+    }
+    if (playing) {
+      state.followExpiry = setTimeout(() => {
+        if (current()) followSourceUnavailable('source stale');
+      }, Math.max(1, 2001 - (now - sampled)));
+    }
+    try {
+      api.validateQueue(context.queueSongIds, context.currentIndex);
+      if (!playing || audio.dataset.trackId !== fact.trackId) audio.pause();
+      await ensureMeta(context.queueSongIds, current);
+      if (!current()) return;
+      state.queue = context.queueSongIds.slice();
+      state.index = context.currentIndex;
+      const elapsed = playing ? Math.max(0, state.client.serverNowMs() - fact.positionSampledAtServerMs) : 0;
+      const position = fact.positionMs + Math.floor(elapsed * fact.playbackRate);
+      const seek = !playing || audio.paused || Math.abs(currentPositionMs() - position) > 1500;
+      loadRequiredCurrent(position, seek, current);
+      if (audio.readyState < 2) await waitForPlayback(delivery, 8000, 'canplay');
+      if (!current()) return;
+      if (audio.seeking) await waitForPlayback(delivery, 8000, 'seeked');
+      if (!current()) return;
+      if (!playbackMediaMatches(context) || audio.error || (seek && Math.abs(currentPositionMs() - position) > 1000)) {
+        throw new Error('跟播曲目加载或定位失败');
+      }
+      audio.playbackRate = fact.playbackRate;
+      if (audio.playbackRate !== fact.playbackRate) throw new Error('无法设置跟播倍速');
+      if (playing && audio.paused) {
+        state.followPlay = delivery;
+        try {
+          await audio.play();
+          if (!current()) {
+            if (state.playbackState !== 'playing') audio.pause();
+            return;
+          }
+        } finally {
+          if (state.followPlay === delivery) state.followPlay = null;
+        }
+      }
+      if (audio.paused === playing) throw new Error('跟播播放状态不符');
+      clearTimeout(state.followLoadTimer);
+      state.followLoadTimer = null;
+      state.playbackState = fact.state;
+    } catch (error) {
+      if (!current()) return;
+      showError(error.message);
+      await stopFollow('media failed');
+    }
+  }
+
+  function refreshFollowSource() {
+    const record = state.followRecord;
+    if (state.followLeasePhase !== 'active') return;
+    state.client.refreshContext(record.sourcePlaybackContextId).catch((error) => {
+      if (state.followRecord !== record || state.followLeasePhase !== 'active') return;
+      if (['not_found', 'context_closed'].includes(error.code)) {
+        stopFollow('source closed').catch((failure) => showError(failure.message));
+      } else followSourceUnavailable('status unavailable');
+    });
   }
 
   async function startFollow() {
     if (!state.client.capability('supportsFollow')) throw new Error('capability_required: supportsFollow');
-    if (!state.userGestureSeen) throw new Error('请先点击本页播放按钮以授权媒体播放');
+    if (followBusy() || handoffBusy() || state.activeBroadcastId || !state.followLeaseKnown) return;
+    if (state.localSelection) throw new Error('正在切换歌曲，请稍后再试');
     const sourcePlaybackContextId = document.getElementById('strict-follow-source').value;
     if (!sourcePlaybackContextId) throw new Error('请选择 Follow 播放源');
-    await state.client.request('follow.start', { sourcePlaybackContextId, deviceSessionId });
-    state.followingContextId = sourcePlaybackContextId;
-    state.followLeasePhase = 'active';
+    state.followStarting = true;
+    updateHandoffUi();
+    renderQueue();
+    const generation = state.client.bootstrapGeneration;
+    const current = () => lock.acquired && state.client.bootstrapGeneration === generation
+      && state.client.state === 'ready';
+    let requested = false;
     try {
-      await state.client.subscribe(sourcePlaybackContextId);
+      await state.queueMutation;
+      await state.feedbackMutation;
+      if (!current()) return;
+      await ensureContext();
+      if (!current()) return;
+      const id = state.contextId;
+      if (!id || id === sourcePlaybackContextId) throw new Error('请先确认本机任务与跟播来源');
+      const response = await state.client.refreshContext(id);
+      if (!current()) return;
+      const context = response.payload.playbackContext;
+      const original = localPlaybackSnapshot();
+      if (handoffBusy() || state.activeBroadcastId || state.controlLeases.size || state.contextId !== id
+        || !localAuthority(context) || context.playbackContextId !== id || !sameQueue(original, context)
+        || !state.client.isCurrentContextSnapshot(context)
+        || state.appliedControlVersions.get(id) !== context.controlVersion
+        || (original.queueSongIds.length && original.state !== 'stopped'
+          && (!playbackMediaMatches(original) || audio.seeking || audio.ended))) {
+        throw new Error('本机播放状态仍在同步，请稍后重试');
+      }
+      const baseline = {
+        action: 'follow.start', status: 'active', sourcePlaybackContextId,
+        suspendedPlaybackContextId: id, suspendedAuthorityClientId: clientId,
+        suspendedAuthorityDeviceSessionId: deviceSessionId, suspendedEpoch: context.epoch,
+        suspendedVersion: context.version, suspendedQueueRevision: context.queueRevision,
+        suspendedControlVersion: context.controlVersion, suspendedAppliedControlVersion: context.controlVersion,
+      };
+      saveFollowRecord({ sourcePlaybackContextId, suspendedPlaybackContextId: id, original, version: context.version });
+      requested = true;
+      const ack = await state.client.request('follow.start', { sourcePlaybackContextId, deviceSessionId });
+      if (!current()) return;
+      state.followingContextId = sourcePlaybackContextId;
+      if (api.stableStringify(ack.payload) !== api.stableStringify(baseline)) {
+        throw new Error('跟播确认与本机原任务不符');
+      }
+      state.followLeasePhase = 'active';
+      audio.addEventListener('error', followMediaError);
+      audio.pause();
+      state.playbackState = 'paused';
+      state.client.rememberSubscription(sourcePlaybackContextId);
+      text('strict-follow-state', `following ${sourcePlaybackContextId}`);
+      state.followTimer = setInterval(refreshFollowSource, 1000);
+      refreshFollowSource();
     } catch (error) {
-      try {
-        await stopFollow('subscribe failed');
-      } catch (stopError) {
-        log(`Follow cleanup failed: ${stopError.message}`, 'error');
+      if (requested && current()) {
+        if (error.code && !state.followingContextId) {
+          state.followRecord = null;
+          localStorage.removeItem(handoffKey('follow'));
+        } else {
+          // An unknown or mismatched ACK must never select the source media.
+          state.followingContextId = sourcePlaybackContextId;
+          await stopFollow('start failed', false, true);
+        }
       }
       throw error;
+    } finally {
+      state.followStarting = false;
+      updateHandoffUi();
+      renderQueue();
     }
-    text('strict-follow-state', `following ${sourcePlaybackContextId}`);
-    updateCapabilityUi();
-    clearInterval(state.followTimer);
-    state.followTimer = setInterval(() => {
-      state.client.refreshContext(sourcePlaybackContextId).catch((error) => showError(error.message));
-    }, 2000);
   }
 
-  async function stopFollow(reason) {
-    const sourcePlaybackContextId = state.followingContextId;
-    if (!sourcePlaybackContextId) return;
+  async function restoreFollowTask(delivery) {
+    const record = state.followRecord;
+    const id = record.suspendedPlaybackContextId;
+    const { current } = delivery;
+    let response;
     try {
-      await state.client.request('follow.stop', { sourcePlaybackContextId });
+      response = await state.client.refreshContext(id);
     } catch (error) {
+      if (!current()) return;
+      if (!['not_found', 'context_closed'].includes(error.code) || error.payload?.playbackContextId !== id) throw error;
+    }
+    if (!current()) return;
+    const context = response?.payload.playbackContext;
+    if (context && (context.playbackContextId !== id || !state.client.isCurrentContextSnapshot(context))) {
+      throw new Error('原播放任务已更新，请重试');
+    }
+    if (response && (!context?.authorityClientId || !context.authorityDeviceSessionId)) {
+      throw new Error('无法确认原播放任务归属');
+    }
+    if (!context || !localAuthority(context)) {
+      clearFollowMedia();
+      state.client.forgetSubscription(id);
+      if (state.contextId === id) setContextId(null);
+      return;
+    }
+    const original = record.original;
+    const unchanged = original?.playbackContextId === id && sameQueue(original, context)
+      && original.epoch === context.epoch && record.version === context.version
+      && original.queueRevision === context.queueRevision && original.controlVersion === context.controlVersion;
+    const device = response.payload.deviceStates?.find((item) => item.clientId === clientId
+      && item.deviceSessionId === deviceSessionId && item.appliedControlVersion === context.controlVersion
+      && item.trackId === context.trackId && Number.isInteger(item.positionMs) && item.state);
+    const playback = unchanged ? original : device || context;
+    const valid = () => localAuthority(state.client.cursor(id)) && state.client.isCurrentContextSnapshot(context)
+      && state.client.cursor(id).controlVersion === context.controlVersion;
+    await restoreLocalPlayback(delivery, current, valid, context, playback, playback.playbackRate ?? 1);
+  }
+
+  function stopFollow(reason, released = false, untouched = false) {
+    if (state.followStop) return state.followStop;
+    if (!state.followingContextId) return Promise.resolve();
+    const pending = finishFollow(reason, released, untouched).finally(() => {
+      if (state.followStop === pending) state.followStop = null;
+      updateCapabilityUi();
+    });
+    state.followStop = pending;
+    updateCapabilityUi();
+    return pending;
+  }
+
+  async function finishFollow(reason, released, untouched) {
+    const sourcePlaybackContextId = state.followingContextId;
+    clearFollowTimers();
+    const delivery = nextFollowDelivery();
+    const { current } = delivery;
+    state.followLeasePhase = 'restoring';
+    try {
+      if (!untouched) {
+        audio.pause();
+        state.playbackState = 'paused';
+        await restoreFollowTask(delivery);
+        if (!current()) return;
+      }
+      if (!released) {
+        state.followLeasePhase = 'stopPending';
+        const ack = await state.client.request('follow.stop', { sourcePlaybackContextId });
+        if (!current()) return;
+        if (ack.payload?.action !== 'follow.stop') throw new Error('无法确认已停止跟播');
+      }
+    } catch (error) {
+      if (!current()) return;
       suspendTransientFollow('stop failed');
       throw error;
     }
-    await state.client.unsubscribe(sourcePlaybackContextId).catch(() => {});
+    if (state.handoffRecord?.borrowed === state.contextId) state.handoffNeedsRecovery = false;
     clearTransientFollow(reason);
-    if (state.contextId) {
-      const response = await state.client.refreshContext(state.contextId).catch(() => null);
-      if (response) await applyContext(response.payload.playbackContext);
-    }
+    if (state.handoffRecord && !state.contextId) await recoverHandoff();
+    else if (!untouched && state.contextId) await reportFeedback();
   }
 
   async function applyControl(message) {
@@ -883,6 +1204,7 @@
       if (activeFeedbackContextId()) await reportFeedback();
       return;
     }
+    if (followBusy()) return;
     const handoffCommit = message.action === 'player.play' && payload.handoffId;
     if (
       !handoffCommit
@@ -1006,13 +1328,13 @@
     let queueSongIds = Array.isArray(payload.initialQueueSongIds)
       ? payload.initialQueueSongIds.slice()
       : state.queue.slice();
-    if (handoffBusy() || !queueSongIds.length) {
+    if (followBusy() || handoffBusy() || !queueSongIds.length) {
       await state.client.request('playback.context.prepared', {
         playbackContextId: payload.playbackContextId,
         deviceSessionId,
         intentId: payload.intentId,
         ready: false,
-        errorCode: handoffBusy() ? 'restore_in_progress' : 'queue_required',
+        errorCode: followBusy() || handoffBusy() ? 'restore_in_progress' : 'queue_required',
       });
       return;
     }
@@ -1025,7 +1347,7 @@
     try {
       api.validateQueue(queueSongIds, currentIndex);
       await ensureMeta(queueSongIds);
-      if (handoffBusy() || payload.playbackContextId !== state.contextId) throw new Error('Context changed');
+      if (followBusy() || handoffBusy() || payload.playbackContextId !== state.contextId) throw new Error('Context changed');
       state.queue = queueSongIds;
       state.index = currentIndex;
       loadRequiredCurrent(positionMs);
@@ -1422,10 +1744,10 @@
     text('strict-clear-queue', state.handoffRecord?.borrowed === state.contextId ? '结束播放任务' : '清空并关闭 Context');
     for (const id of ['strict-play', 'strict-pause', 'strict-next', 'strict-prev',
       'strict-progress', 'strict-clear-queue', 'strict-follow-start', 'strict-reset-device']) {
-      document.getElementById(id).disabled = handoffBusy();
+      document.getElementById(id).disabled = handoffBusy() || followBusy();
     }
-    if (!handoffBusy()) updateCapabilityUi();
-    if (state.handoffNeedsRecovery && !state.handoffRecovery && state.client.state === 'ready') {
+    updateCapabilityUi();
+    if (!followBusy() && state.handoffNeedsRecovery && !state.handoffRecovery && state.client.state === 'ready') {
       document.getElementById('strict-play').disabled = false;
     }
   }
@@ -1573,7 +1895,7 @@
       return;
     }
     if (
-      state.followingContextId
+      followBusy()
       || state.activeBroadcastId
       || (
         state.contextId
@@ -1892,6 +2214,7 @@
   }
 
   async function applyBroadcast(message) {
+    if (state.followingContextId) return;
     if (['broadcast.feedback', 'broadcast.feedback.rejected'].includes(message.action)) return;
     const snapshot = message.payload;
     if (!snapshot.broadcastId) return;
@@ -2053,6 +2376,7 @@
     const action = message.action;
     if (action === 'device.list') {
       state.devices = message.payload.devices;
+      state.devicesKnown = true;
       refreshBindings().catch((error) => showError(error.message));
     } else if (action === 'playback.context.bindings.changed' && localAuthority(message.payload)) {
       checkSourceBinding().catch((error) => showError(error.message));
@@ -2076,7 +2400,7 @@
           return;
         }
       }
-      if (context.playbackContextId === state.followingContextId) applyContext(context, true, message.payload.deviceStates).catch((error) => showError(error.message));
+      if (context.playbackContextId === state.followingContextId) applyFollowStatus(context, message.payload.deviceStates).catch((error) => showError(error.message));
       else if (
         !state.followingContextId
         && !state.activeBroadcastId
@@ -2086,7 +2410,7 @@
           && !audio.paused && playbackMediaMatches(context)
           && state.appliedControlVersions.get(state.contextId) === context.controlVersion)
         && (!message.requestId || !keepLocalMediaDuringHandshake(context))
-      ) applyContext(context, false, message.payload.deviceStates).catch((error) => showError(error.message));
+      ) applyContext(context, message.payload.deviceStates).catch((error) => showError(error.message));
     } else if (
       action === 'queue.context.sync'
       && !state.followingContextId
@@ -2114,7 +2438,6 @@
       state.client.refreshContext(message.payload.playbackContextId)
         .then((response) => applyContext(
           response.payload.playbackContext,
-          false,
           response.payload.deviceStates,
         ))
         .catch((error) => showError(error.message));
@@ -2139,6 +2462,10 @@
       if (state.pendingPrepare?.handoffId === message.payload.handoffId
         && state.pendingPrepare.playbackContextId === message.payload.playbackContextId) clearPendingPrepare(message.payload.reason);
     } else if (action === 'playback.context.closed') {
+      if (state.followingContextId && message.payload.playbackContextId === state.contextId) {
+        stopFollow('original closed').catch((error) => showError(error.message));
+        return;
+      }
       if (state.pendingPrepare?.playbackContextId === message.payload.playbackContextId) clearPendingPrepare('context closed');
       state.client.forgetSubscription(message.payload.playbackContextId);
       if (state.pendingPrepare?.standbyContextId === message.payload.playbackContextId) return;
@@ -2195,6 +2522,7 @@
   }
 
   function runQueueMutation(operation) {
+    if (followBusy()) return Promise.reject(new Error('请先停止跟播'));
     if (handoffBusy()) return Promise.reject(new Error('Handoff in progress'));
     const execute = () => {
       if (handoffBusy()) throw new Error('Handoff in progress');
@@ -2216,6 +2544,7 @@
       const item = document.createElement('li');
       item.append(document.createTextNode(track.label));
       const add = document.createElement('button');
+      add.disabled = followBusy();
       add.className = 'btn btn-sm btn-outline-dark';
       add.textContent = '加入';
       add.addEventListener('click', () => {
@@ -2241,6 +2570,7 @@
       if (event.key === 'Enter') search().catch((error) => showError(error.message));
     });
     document.getElementById('strict-play').addEventListener('click', () => {
+      if (followBusy()) return;
       state.userGestureSeen = true;
       if (state.handoffNeedsRecovery) { recoverHandoff(); return; }
       if (handoffBusy()) return;
@@ -2254,7 +2584,7 @@
       runQueueMutation(() => playIndex(state.index, positionMs, true, false))
         .catch((error) => showError(error.message));
     });
-    document.getElementById('strict-pause').addEventListener('click', () => { if (handoffBusy()) return; audio.pause(); state.playbackState = 'paused'; reportFeedback(); });
+    document.getElementById('strict-pause').addEventListener('click', () => { if (followBusy() || handoffBusy()) return; audio.pause(); state.playbackState = 'paused'; reportFeedback(); });
     document.getElementById('strict-next').addEventListener('click', () => {
       if (handoffBusy()) return;
       state.userGestureSeen = true;
@@ -2273,7 +2603,7 @@
       if (activeFeedbackContextId()) reportFeedback();
     });
     document.getElementById('strict-progress').addEventListener('change', (event) => {
-      if (handoffBusy()) return;
+      if (followBusy() || handoffBusy()) return;
       const target = (Number(event.target.value) / 1000) * durationMs();
       try { audio.currentTime = target / 1000; } catch (error) { /* ignored */ }
       reportFeedback();
@@ -2281,7 +2611,10 @@
     document.getElementById('strict-clear-queue').addEventListener('click', () => {
       runQueueMutation(closeContext).catch((error) => showError(error.message));
     });
-    document.getElementById('strict-follow-start').addEventListener('click', () => startFollow().catch((error) => showError(error.message)));
+    document.getElementById('strict-follow-start').addEventListener('click', () => {
+      state.userGestureSeen = true;
+      startFollow().catch((error) => showError(error.message));
+    });
     document.getElementById('strict-follow-stop').addEventListener('click', () => stopFollow('user').catch((error) => showError(error.message)));
     document.getElementById('strict-follow-refresh').addEventListener('click', () => {
       state.client.request('device.list', {})
@@ -2293,12 +2626,14 @@
     });
     audio.volume = .7;
     audio.addEventListener('play', () => {
+      if (followBusy() || state.followPlay) return;
       if (!handoffBusy() && !state.broadcastExecution && !state.broadcastPlay) {
         state.playbackState = 'playing';
         reportFeedback();
       }
     });
     audio.addEventListener('pause', () => {
+      if (followBusy() || state.followPlay) return;
       if (!handoffBusy() && !state.broadcastExecution && !state.broadcastPlay
         && !audio.ended && audio.paused && audio.dataset.trackId) {
         state.playbackState = 'paused';
@@ -2306,6 +2641,7 @@
       }
     });
     audio.addEventListener('ended', () => {
+      if (followBusy()) return;
       if (!audio.ended || audio.error) return;
       if (state.pendingPrepare) {
         if (!state.pendingPrepare.ownsMedia || !playbackMediaMatches(state.pendingPrepare)) return;
@@ -2369,6 +2705,7 @@
             ? state.client.bootstrapGeneration : null;
         }
         if (['disconnected', 'offline', 'protocol_error'].includes(connectionState)) {
+          state.devicesKnown = false;
           state.pendingBroadcast = null;
           state.broadcastClockRefresh = null;
           if (state.broadcastCursor) for (const cancel of state.broadcastCursor.cleanups) cancel();
@@ -2381,6 +2718,7 @@
           if (state.handoffRecord) state.handoffNeedsRecovery = true;
           state.followLeaseKnown = false;
           suspendTransientFollow('connection lost');
+          state.followStop = null;
           clearPendingPrepare('connection lost');
           state.processedCommands.clear();
           state.handoffPrepareFingerprints.clear();
@@ -2390,6 +2728,10 @@
           }
         }
         if (connectionState === 'registered' && detail) {
+          const follow = JSON.parse(localStorage.getItem(handoffKey('follow')) || 'null');
+          state.followRecord = follow;
+          state.followingContextId = follow?.sourcePlaybackContextId || null;
+          state.followLeasePhase = follow ? 'recovery' : null;
           const stored = localStorage.getItem(handoffKey('broadcastRecovery'));
           const recovery = stored ? JSON.parse(stored) : persistedBroadcastRecovery;
           if (state.broadcastExecution || recovery) {
@@ -2413,6 +2755,7 @@
             state.releasedQueueAccount = state.releasedQueue ? state.client.userName : null;
           }
           state.handoffNeedsRecovery = Boolean(state.handoffRecord);
+          updateHandoffUi();
           const metadata = detail.metadata;
           text('strict-protocol', metadata.protocolVersion);
           text('strict-schema', metadata.schemaHash);
@@ -2437,8 +2780,9 @@
             showError(error.message);
             return null;
           })
-          .then(async () => {
-            if (state.client.bootstrapGeneration !== generation || state.broadcastExecution) return;
+          .then(async (follow) => {
+            if (state.client.bootstrapGeneration !== generation || state.broadcastExecution
+              || state.followingContextId || follow?.restored) return;
             if (state.handoffRecord) return recoverHandoff();
             if (state.releasedQueue && !state.contextId && !state.followingContextId && !state.activeBroadcastId) {
               const bindings = await state.client.fetchContextBindings();

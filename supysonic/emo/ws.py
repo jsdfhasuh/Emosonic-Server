@@ -8221,6 +8221,26 @@ def _handle_queue_context_sync(current_user_name, current_client, payload, reque
     if updated_context is None:
         raise LookupError("Playback context not found")
 
+    # An explicit queue clear can settle a stale playing source without a
+    # subsequent playback.update. Recheck its socket after the queue lock.
+    if not queue_song_ids:
+        client_id = current_client["clientId"]
+        with strictPhysicalGenerationLockSet(
+            (_physical_generation_key(current_user_name, client_id),)
+        ):
+            generation = state.get_current_physical_generation(
+                current_user_name, client_id, device_session_id, expected_sid=request.sid,
+            )
+            if (
+                generation
+                and generation["connectionNonce"] == connection_nonce
+                and socketio.server.manager.is_connected(request.sid, namespace="/emo")
+            ):
+                refreshFollowSourceGeneration(
+                    current_user_name, playback_context_id, client_id, device_session_id,
+                    connection_nonce, generation["connectionEpoch"], server_time_ms,
+                )
+
     settled_prepares = []
     if updated_context.get("queueSongIds"):
         settled_prepares = _settle_active_context_prepares_ready(
@@ -9708,6 +9728,8 @@ def _handle_handoff_complete(
         completed_handoff["_retiredStandbyPlaybackContextId"] = (
             retired_context["playbackContextId"]
         )
+        for lease in result.retired_follow_leases:
+            state.remove_follow_relationship(lease["followerClientId"])
     if result.mutated:
         completed_handoff["_completionMutated"] = True
         completed_handoff["_bindingMutation"] = {
@@ -10606,6 +10628,9 @@ class EmoNamespace(Namespace):
                                     current_user_name,
                                     retired_standby_context_id,
                                 ),
+                            )
+                            state.clear_playback_context_subscriptions(
+                                retired_standby_context_id
                             )
                         binding_mutation = handoff.get(
                             "_bindingMutation"

@@ -358,6 +358,20 @@ class EmoFollowStoreTestCase(unittest.TestCase):
         self.assertEqual(sorted(created), [False, True])
         self.assertEqual(db.EmoFollowSafetyLease.select().count(), 1)
 
+    def test_start_replay_rejects_a_closed_source_before_the_sweep(self):
+        self._create_lease()
+        db.EmoPlaybackContext.update(lifecycle="closed").where(
+            db.EmoPlaybackContext.playback_context_id == "context-source"
+        ).execute()
+        with self.assertRaises(FollowSafetyLeaseConflictError):
+            self._create_lease()
+        with self.assertRaises(FollowSafetyLeaseConflictError):
+            resumeFollowSafetyLease(
+                "alice", "follower-1", "device:follower-1", "follower-nonce-1",
+                1, "context-source", "a" * 64, 2000,
+            )
+        self.assertEqual(sweepFollowSafetyLeaseDeadlines(2000)[0]["reason"], "sourceClosed")
+
     def test_pair_context_occupancy_and_user_limit_fail_closed(self):
         self._create_lease()
         self._create_context(
@@ -812,6 +826,23 @@ class EmoFollowStoreTestCase(unittest.TestCase):
         self.assertEqual(expired[0]["reason"], "sourceRecoveryExpired")
         self.assertEqual(expired[0]["lease"]["phase"], "cleanupRequired")
 
+    def test_expired_recovery_cannot_be_saved_by_late_fresh_fact(self):
+        self._create_lease()
+        markFollowConnectionUnavailable(
+            "alice", "source-1", "device:source-1", "source-nonce-1", 1, 2000,
+            source_recovery_ms=100,
+        )
+        self._accept_source_rate(1.0, 1, 2100, nonce="source-nonce-2")
+        self.assertFalse(refreshFollowSourceGeneration(
+            "alice", "context-source", "source-1", "device:source-1",
+            "source-nonce-2", 1, 2100,
+        ))
+        with self.assertRaises(FollowSafetyLeaseConflictError):
+            self._create_lease(server_time_ms=2100)
+        self.assertEqual(
+            sweepFollowSafetyLeaseDeadlines(2100)[0]["reason"], "sourceRecoveryExpired",
+        )
+
     def test_reconnect_resume_updates_only_live_follower_generation(self):
         original, _created = self._create_lease()
         markFollowConnectionUnavailable(
@@ -932,10 +963,10 @@ class EmoFollowStoreTestCase(unittest.TestCase):
         self.assertEqual(lease["phase"], "active")
         self.assertNotIn("sourceRecoveryDeadlineAtMs", lease)
 
-    def _accept_source_rate(self, rate, client_seq, server_time_ms):
+    def _accept_source_rate(self, rate, client_seq, server_time_ms, nonce="source-nonce-1"):
         return applyStrictPlaybackUpdate(
             "context-source", "alice", "source-1", "device:source-1",
-            "source-nonce-1",
+            nonce,
             {
                 "playbackContextId": "context-source",
                 "deviceSessionId": "device:source-1",
@@ -1204,6 +1235,11 @@ class EmoFollowStoreTestCase(unittest.TestCase):
             2000,
         )
 
+        self.assertFalse(refreshFollowSourceGeneration(
+            "alice", "context-source", "source-1", "device:source-1",
+            "source-nonce-2", 1, 2500,
+        ))
+        self._accept_source_rate(1.0, 1, 3000, nonce="source-nonce-2")
         refreshed = refreshFollowSourceGeneration(
             "alice",
             "context-source",

@@ -114,8 +114,10 @@ class WebStrictV2FrontendTestCase(FrontendTestBase):
             "state.client.isCurrentContextSnapshot(context)",
             "const canonicalContext = state.client.cursor(context.playbackContextId)",
             "latestSnapshot.epoch !== snapshot.epoch",
-            "deviceStates.find((item) => item.clientId === context.authorityClientId)",
-            "loadRequiredCurrent(projected, false)",
+            "devices?.find((item) => item.clientId === context.authorityClientId",
+            "item.deviceSessionId === context.authorityDeviceSessionId",
+            "item.appliedControlVersion === context.controlVersion",
+            "loadRequiredCurrent(position, seek, current)",
             "META_BATCH_SIZE = 50",
             "missing.slice(offset, offset + META_BATCH_SIZE)",
             "audio.dataset.trackId === trackId",
@@ -140,7 +142,9 @@ class WebStrictV2FrontendTestCase(FrontendTestBase):
         self.assertNotIn("reportFeedback(releasedContextId)", response.data)
         for profile in ('"broadcast": false', '"follow": false', '"handoff": false'):
             self.assertIn(profile, response.data)
-        self.assertIn("stopFollow('source offline')", response.data)
+        self.assertIn("followSourceUnavailable('source offline')", response.data)
+        self.assertIn("optionalProfiles.follow === true", response.data)
+        self.assertIn("await restoreFollowTask(delivery)", response.data)
         self.assertIn("broadcast.status", response.data)
 
     def test_strict_player_loads_primary_track_and_syncs_first_queue_item(self):

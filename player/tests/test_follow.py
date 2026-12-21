@@ -5,9 +5,12 @@ from pathlib import Path
 import tempfile
 import unittest
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 from emosonic_player.errors import PlaybackError
 from emosonic_player.follow import Follow
+from emosonic_player.playback import Player
+from emosonic_player.protocol import ProtocolError
 
 
 def context(name, songs, *, index=0, state='playing'):
@@ -97,20 +100,10 @@ class FollowTests(unittest.IsolatedAsyncioTestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.wire, self.engine = Wire(), Engine()
-        player = SimpleNamespace(wire=self.wire, engine=self.engine, media=SimpleNamespace(stream_url=lambda s: s),
-                                 lock=asyncio.Lock(), run_id=self.engine.run, context=self.wire.own,
-                                 executed=copy.deepcopy(self.wire.own), applied=3,
-                                 _is_ours=lambda ctx: ctx['authorityClientId'] == 'local',
-                                 announcement=None, _announcement_request=None, _safe_stop=self.engine.stop)
-
-        async def load(ctx, paused):
-            await self.engine.load(ctx['queueSongIds'][ctx['currentIndex']], 'restored', ctx['positionMs'])
-            player.run_id = 'restored'
-            if not paused:
-                await self.engine.play()
-
-        player._load = load
-        self.player, self.follow = player, Follow(player, self.tmp.name)
+        player = Player(self.wire, self.engine, SimpleNamespace(stream_url=lambda s: s), self.tmp.name)
+        player.run_id, player.context = self.engine.run, self.wire.own
+        player.executed, player.applied = copy.deepcopy(self.wire.own), 3
+        self.player, self.follow = player, player.follow
         self.addAsyncCleanup(self.follow.close)
 
     async def emit(self, seq, **changes):
@@ -275,6 +268,7 @@ class FollowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.engine.loads[-1], 'original')
 
     async def test_reconnect_releases_pending_lease_without_replaying_mirror(self):
+        self.engine.speed = 1.25
         await self.follow.start('speaker')
         self.wire.ready = False
         await self.follow.disconnected()
@@ -285,8 +279,97 @@ class FollowTests(unittest.IsolatedAsyncioTestCase):
         self.wire.generation += 1
         await recovered.reconcile()
         self.assertFalse(recovered.active)
-        self.assertEqual(self.engine.loads, ['first'])
+        self.assertEqual(self.engine.loads, ['first', 'original'])
+        self.assertEqual((self.engine.position, self.engine.speed, self.engine.paused), (1801, 1.25, True))
         self.wire.ready = False
+
+    async def test_failure_loading_next_mirror_song_restores_before_releasing(self):
+        await self.follow.start('speaker')
+        load = self.engine.load
+
+        async def intermittent(url, *args, **kwargs):
+            if url == 'second':
+                raise PlaybackError('unavailable')
+            await load(url, *args, **kwargs)
+
+        self.engine.load = intermittent
+        self.wire.source.update(queueRevision=3, version=5, controlVersion=4, currentIndex=1, trackId='second')
+        await self.emit(2)
+        await self.follow.on_event({'action': 'queue.context.sync', 'payload': self.wire.source})
+        self.assertFalse(self.follow.active)
+        self.assertEqual((self.engine.loads, self.engine.position, self.engine.paused),
+                         (['first', 'original'], 1801, False))
+        self.assertEqual(self.wire.commands[-1][0], 'follow.stop')
+
+    async def test_cancelled_initial_load_retries_cleanup_without_new_mirror(self):
+        entered = asyncio.Event()
+
+        async def blocked(*args, **kwargs):
+            entered.set()
+            await asyncio.Future()
+
+        with patch.object(self.engine, 'load', blocked):
+            start = asyncio.create_task(self.follow.start('speaker'))
+            await asyncio.wait_for(entered.wait(), 2)
+            start.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await start
+        self.assertTrue(self.engine.paused)
+        await asyncio.wait_for(self.follow.release_retry, 3)
+        self.assertFalse(self.follow.active)
+        self.assertEqual(self.engine.loads, ['original'])
+
+    async def test_disconnect_during_mirror_seek_does_not_play(self):
+        await self.follow.start('speaker')
+        await self.emit(2, state='paused')
+        self.wire.source_fact = fact(self.wire.source, 3, positionMs=9000)
+
+        async def disconnect(target):
+            self.wire.ready = False
+            self.wire.generation += 1
+
+        with patch.object(self.engine, 'seek', disconnect), patch.object(self.engine, 'play') as play:
+            await self.follow._refresh()
+            play.assert_not_awaited()
+        self.assertTrue(self.engine.paused)
+
+    async def test_closed_original_releases_without_playing_retired_queue(self):
+        await self.follow.start('speaker')
+        with patch.object(self.follow, '_status', side_effect=ProtocolError('context_closed')):
+            await self.follow.stop()
+        self.assertFalse(self.follow.active)
+        self.assertIsNone(self.player.executed)
+        self.assertEqual(self.wire.commands[-1][0], 'follow.stop')
+        self.assertEqual(self.engine.loads, ['first'])
+
+    async def test_stale_playlist_result_cannot_stop_mirror_or_sync_queue(self):
+        async def playlist(_):
+            await self.follow.start('speaker')
+            return ['old']
+
+        self.player.media.playlist = playlist
+        self.wire.send_confirmed = AsyncMock()
+        with self.assertRaises(PlaybackError):
+            await self.player.cli('play', {'playlist': 'old-selection'})
+        self.assertFalse(self.engine.paused)
+        self.assertEqual(self.engine.loads, ['first'])
+        self.wire.send_confirmed.assert_not_awaited()
+
+    async def test_extra_or_wrong_type_ack_fields_never_touch_audio(self):
+        request = self.wire.request
+        for extra in ({'unknown': 1}, {'suspendedVersion': 4.0}):
+            async def malformed(action, *args, **kwargs):
+                result = await request(action, *args, **kwargs)
+                if action == 'follow.start':
+                    result['payload'].update(extra)
+                return result
+
+            with patch.object(self.wire, 'request', malformed), self.assertRaises(PlaybackError):
+                await self.follow.start('speaker')
+            self.assertFalse(self.follow.active)
+            self.assertEqual(self.wire.commands[-1][0], 'follow.stop')
+            self.assertEqual(self.engine.run, 'ordinary')
+            self.assertEqual(self.engine.loads, [])
 
     async def test_lost_stop_reply_is_retried_and_unblocks_ordinary_controls(self):
         await self.follow.start('speaker')

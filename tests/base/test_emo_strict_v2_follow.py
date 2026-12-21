@@ -506,6 +506,82 @@ class StrictV2FollowTestCase(EmoWebSocketTestCase):
             old_lease["sourceConnectionNonce"],
         )
 
+    def _follow_player(self, client_id):
+        return self.connect_device(
+            "alice", "Alic3", client_id, "device:" + client_id, ["player"],
+            capabilities={"effectiveAtPlayback": True, "supportsFollow": True},
+        )
+
+    def test_stale_reconnect_reports_do_not_restart_source_recovery(self):
+        def lease():
+            return getFollowSafetyLeaseForFollower(
+                "alice", "follower-1", "device:follower-1",
+            )
+
+        source, follower = self._follow_player("owner-1"), self._follow_player("follower-1")
+        self.prepare_follow_pair(source, follower, source_state="playing")
+        self.get_ack(self.start_follow(follower), "follow-start-1")
+        source.disconnect(namespace="/emo")
+        self.clients.remove(source)
+        deadline = lease()["sourceRecoveryDeadlineAtMs"]
+        replacement = self._follow_player("owner-1")
+        for seq in (1, 2):
+            messages = self.report_strict_playback_context(
+                replacement, f"stale-{seq}", "context-source-1", "device:owner-1",
+                client_seq=seq, sampled_at_server_ms=emo_ws._server_time_ms() - 5100,
+            )
+            self.assertFalse(any(m["action"] == "system.error" for m in messages))
+            self.assertEqual(lease().get("sourceRecoveryDeadlineAtMs"), deadline)
+        transitions = emo_ws._sweep_follow_safety_leases(deadline)
+        self.assertEqual([t["reason"] for t in transitions], ["sourceRecoveryExpired"])
+        self.assertEqual(lease()["phase"], "cleanupRequired")
+        self.assertIsNone(get_state().get_follow_relationship("follower-1"))
+
+    def test_source_clearing_queue_during_recovery_returns_to_idle_wait(self):
+        source, follower = self._follow_player("owner-1"), self._follow_player("follower-1")
+        self.prepare_follow_pair(source, follower, source_state="playing")
+        self.get_ack(self.start_follow(follower), "follow-start-1")
+        now = emo_ws._server_time_ms() + 2100
+        transitions = emo_ws._sweep_follow_safety_leases(now)
+        self.assertEqual([t["reason"] for t in transitions], ["sourceRecoveryStarted"])
+        with mock.patch.object(emo_ws, "_server_time_ms", return_value=now + 100):
+            source.emit("message", {
+                "type": "state", "action": "queue.context.sync", "requestId": "clear",
+                "payload": {
+                    "playbackContextId": "context-source-1", "deviceSessionId": "device:owner-1",
+                    "queueSongIds": [], "positionMs": 0, "positionSampledAtServerMs": now + 100,
+                    "baseQueueRevision": 1, "baseControlVersion": 1,
+                },
+            }, namespace="/emo")
+            self.get_ack(self.get_messages(source), "clear")
+        self.assertEqual(emo_ws._sweep_follow_safety_leases(now + 31000), [])
+        lease = getFollowSafetyLeaseForFollower("alice", "follower-1", "device:follower-1")
+        self.assertNotIn("sourceRecoveryDeadlineAtMs", lease)
+        self.assertEqual(lease["phase"], "active")
+
+    def test_follow_source_cannot_suspend_itself_under_another_source(self):
+        source, follower, other = (
+            self._follow_player(name) for name in ("owner-1", "follower-1", "other")
+        )
+        self.prepare_follow_pair(source, follower, source_state="paused")
+        self.prepare_context_fact(other, "other", "device:other", "context-other", state="paused")
+        self.get_ack(self.start_follow(follower), "follow-start-1")
+        original = getFollowSafetyLeaseForFollower("alice", "follower-1", "device:follower-1")
+        messages = self.start_follow(source, "nested", "context-other", "device:owner-1")
+        error = self.get_error(messages, "nested")["payload"]
+        self.assertEqual(error["code"], "conflict")
+        self.assertEqual(error["playbackContextId"], "context-source-1")
+        self.assertIsNone(getFollowSafetyLeaseForFollower("alice", "owner-1", "device:owner-1"))
+        self.assertIsNone(get_state().get_follow_relationship("owner-1"))
+        self.assertEqual(
+            getFollowSafetyLeaseForFollower("alice", "follower-1", "device:follower-1"),
+            original,
+        )
+        updates = self.report_strict_playback_context(
+            source, "unchanged-source", "context-source-1", "device:owner-1", client_seq=2,
+        )
+        self.assertFalse(any(m["action"] == "system.error" for m in updates))
+
     def test_cleanup_stop_ignores_disabled_capability_and_is_idempotent(self):
         source = self.connect_device(
             "alice",

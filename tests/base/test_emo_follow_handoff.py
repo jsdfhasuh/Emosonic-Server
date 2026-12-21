@@ -20,7 +20,7 @@ class FollowHandoffContinuityTestCase(ws_tests.EmoWebSocketTestCase):
     start_handoff = handoff_tests.StrictV2HandoffTestCase.start_handoff
     complete_handoff = handoff_tests.StrictV2HandoffTestCase.complete_handoff
 
-    def _connect_follower(self, suffix="1"):
+    def _connect_follower(self, suffix="1", source_id="context-handoff-1"):
         client_id = "follower-" + suffix
         device_id = "device:" + client_id
         context_id = "context-suspended-" + suffix
@@ -44,7 +44,7 @@ class FollowHandoffContinuityTestCase(ws_tests.EmoWebSocketTestCase):
         follower.emit("message", {
             "type": "command", "action": "follow.start",
             "requestId": "follow-start-" + suffix,
-            "payload": {"sourcePlaybackContextId": "context-handoff-1",
+            "payload": {"sourcePlaybackContextId": source_id,
                         "deviceSessionId": device_id},
         }, namespace="/emo")
         self.get_ack(self.get_messages(follower), "follow-start-" + suffix)
@@ -55,8 +55,10 @@ class FollowHandoffContinuityTestCase(ws_tests.EmoWebSocketTestCase):
             "alice", "follower-" + suffix, "device:follower-" + suffix,
         )
 
-    def _commit(self, target, controller):
-        ack = self.get_ack(self.start_handoff(controller), "handoff-start-1")
+    def _commit(self, target, controller, target_id="target-1"):
+        ack = self.get_ack(
+            self.start_handoff(controller, target_client_id=target_id), "handoff-start-1",
+        )
         target.emit("message", {
             "type": "event", "action": "playback.ready",
             "requestId": "handoff-ready-1",
@@ -64,7 +66,7 @@ class FollowHandoffContinuityTestCase(ws_tests.EmoWebSocketTestCase):
                 "playbackContextId": "context-handoff-1",
                 "handoffId": ack["payload"]["handoffId"],
                 "prepareId": ack["payload"]["prepareId"],
-                "deviceSessionId": "device:target-1", "ready": True,
+                "deviceSessionId": "device:" + target_id, "ready": True,
             },
         }, namespace="/emo")
         commit = next(m for m in self.get_messages(target)
@@ -139,6 +141,49 @@ class FollowHandoffContinuityTestCase(ws_tests.EmoWebSocketTestCase):
         self.assertFalse(any(m["action"] == "system.error" for m in new_messages))
         self.assertTrue(any(m["action"] == "system.error" for m in fenced))
         self.assertEqual(emo_ws._sweep_follow_safety_leases(now_ms + 2), [])
+
+    def test_handoff_retires_followed_standby_before_any_start_replay(self):
+        _, _, controller = self.connect_handoff_devices()
+        target = self.connect_authenticated_client("alice", "Alic3", "login-desktop")
+        registration = self.register_device(target, "register-desktop", {
+            "clientId": "desktop", "deviceSessionId": "device:desktop",
+            "roles": ["player"], "handoffRestoreVersion": 1,
+            "capabilities": {"playbackContextV2": True, "effectiveAtPlayback": True,
+                             "playbackPrepare": True},
+        })
+        self.get_ack(registration, "register-desktop")
+        for i in range(3):
+            target.emit("message", {
+                "type": "system", "action": "system.ping", "requestId": f"desktop-ping-{i}",
+                "payload": {},
+            }, namespace="/emo")
+        self.ensure_playback_context(
+            target, "desktop-queue", "context-desktop", "device:desktop",
+            queue_song_ids=["first", "second"], current_index=1, state="paused", position_ms=3100,
+        )
+        self.report_strict_playback_context(target, "fact-desktop", "context-desktop", "device:desktop")
+        follower, _ = self._connect_follower(source_id="context-desktop")
+        handoff_id, commit = self._commit(target, controller, target_id="desktop")
+        self.complete_handoff(
+            target, handoff_id, commit, "complete", overrides={"deviceSessionId": "device:desktop"},
+        )
+        self.assertEqual(getPlaybackContextState("context-desktop")["lifecycle"], "closed")
+        self.assertEqual(self._lease()["phase"], "cleanupRequired")
+        self.assertIsNone(get_state().get_follow_relationship("follower-1"))
+        self.assertTrue(any(
+            m["action"] == "playback.context.closed"
+            and m["payload"]["playbackContextId"] == "context-desktop"
+            for m in self.get_messages(follower)
+        ))
+        self.assertFalse(get_state().list_playback_context_subscribers("context-desktop", user_name="alice"))
+        follower.emit("message", {
+            "type": "command", "action": "follow.start", "requestId": "follow-replay",
+            "payload": {"sourcePlaybackContextId": "context-desktop",
+                        "deviceSessionId": "device:follower-1"},
+        }, namespace="/emo")
+        error = self.get_error(self.get_messages(follower), "follow-replay")
+        self.assertEqual(error["payload"]["code"], "conflict")
+        self.assertIsNone(get_state().get_follow_relationship("follower-1"))
 
     def test_follow_handoff_complete_replay_is_noop_for_lease(self):
         _, target, controller = self.connect_handoff_devices()

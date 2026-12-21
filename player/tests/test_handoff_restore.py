@@ -9,6 +9,7 @@ from emosonic_player.mpv import PlaybackEvent
 from emosonic_player.playback import Player
 from emosonic_player.protocol import ProtocolError
 
+from test_follow import context as follow_context, fact
 from test_playback import FakeEngine, FakeMedia, FakeWire, context
 
 
@@ -193,6 +194,70 @@ class HandoffRestoreTests(unittest.IsolatedAsyncioTestCase):
         await self.wire.deliver('playback.context.closed', {'playbackContextId': 'borrowed'})
         self.assertEqual(self.engine.run, restored_run)
         self.assert_original('paused', 0)
+
+    async def test_borrowed_eof_waits_for_follow_stop_ack_then_restores_original(self):
+        await self._borrowed_eof_during_stop(reconnect=False)
+
+    async def test_borrowed_eof_survives_disconnect_during_follow_stop(self):
+        await self._borrowed_eof_during_stop(reconnect=True)
+
+    async def _borrowed_eof_during_stop(self, *, reconnect: bool) -> None:
+        await self.set_original('paused', 3141)
+        await self.transfer(index=1)
+        self.wire.negotiated = dict(self.wire.negotiated, supportsFollow=True)
+        source = follow_context('speaker', ['mirrored'])
+        request = self.wire.request
+        stops = 0
+
+        async def respond(action, payload, **kwargs):
+            nonlocal stops
+            if action == 'follow.start':
+                own = self.wire.canonical
+                return {'payload': {
+                    'action': action, 'status': 'active', 'sourcePlaybackContextId': 'speaker',
+                    'suspendedPlaybackContextId': 'borrowed', 'suspendedAuthorityClientId': self.wire.client_id,
+                    'suspendedAuthorityDeviceSessionId': self.wire.device_session_id, 'suspendedEpoch': own['epoch'],
+                    'suspendedVersion': own['version'], 'suspendedQueueRevision': own['queueRevision'],
+                    'suspendedControlVersion': own['controlVersion'],
+                    'suspendedAppliedControlVersion': own['controlVersion']}}
+            if action == 'follow.stop':
+                stops += 1
+                if stops == 1:
+                    raise ProtocolError('request_timeout')
+                return {'payload': {'action': action}}
+            if action == 'playback.context.status' and payload['playbackContextId'] in ('speaker', 'borrowed'):
+                ctx = source if payload['playbackContextId'] == 'speaker' else self.wire.canonical
+                now = self.wire.server_time_ms()
+                return {'payload': {'playbackContext': copy.deepcopy(ctx), 'deviceStates': [
+                    fact(ctx, positionSampledAtServerMs=now, serverUpdatedAtMs=now)]}}
+            return await request(action, payload, **kwargs)
+
+        self.wire.request = respond
+        await self.player.start()
+        await self.player.cli('follow', {'context': 'speaker'})
+        self.assertEqual(self.player.follow.track, 'mirrored')
+        with self.assertRaises(ProtocolError):
+            await self.player.cli('follow-stop', {})
+        run = self.player.run_id
+        self.assertTrue(run)
+        await self.engine.stop()
+        await self.engine.events.put(PlaybackEvent('eof', run, 1))
+        async with asyncio.timeout(3):
+            while self.player.follow.pending_eof is None:
+                await asyncio.sleep(.001)
+            self.assertFalse(any(a == 'playback.context.close' for a, _ in self.wire.requests))
+            if reconnect:
+                self.wire.ready = False
+                await self.player.disconnected()
+                self.wire.generation += 1
+                self.wire.ready = True
+                await self.player.reconcile()
+            while self.player.handoff.recovery.record:
+                await asyncio.sleep(.001)
+        self.assertEqual(stops, 2)
+        self.assertEqual([p['playbackContextId'] for a, p in self.wire.requests if a == 'playback.context.close'],
+                         ['borrowed'])
+        self.assert_original('paused', 3141)
 
     async def test_onward_release_stops_borrowed_and_preserves_original_silently(self):
         await self.set_original('playing', 3141)

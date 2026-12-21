@@ -223,7 +223,14 @@ class Player:
         self._accept_contexts = True
         self._standby_generation = None
         await self.handoff.reset()
-        await self.follow.reconcile()
+        if await self.follow.reconcile():
+            async with self.lock:
+                self.last_sample = self.last_sample_time = None
+                self.sequence = self.volume_sequence = 0
+                self.invalidated.clear()
+                await self._report('passive', state=self.executed['state'])
+                self.error = None
+            return
         if await self.broadcast.recover():
             return
         async with self.lock:
@@ -707,6 +714,15 @@ class Player:
                     if event.run_id != self.run_id or not self.run_id:
                         continue
                     if self._other_audio:
+                        if (event.kind == 'eof' and self.follow.active and self.follow.restored
+                                and self.follow.phase == 'release_pending'):
+                            # The original track may finish while the stop ACK is
+                            # missing. Keep its exact run until writes are allowed.
+                            self.follow.pending_eof = event, self._music_cursor(self.executed)
+                            recovery = self.handoff.recovery
+                            if (recovery.borrowed(self.executed)
+                                    and self.executed['currentIndex'] + 1 == len(self.executed['queueSongIds'])):
+                                recovery.save(dict(recovery.record, ending=self._borrowed_selection(self.executed)))
                         continue
                     if event.kind != 'eof':
                         self.needs_engine_restart = True
@@ -902,6 +918,8 @@ class Player:
         if action == 'playlists':
             return await self.media.playlists()
         if action == 'play':
+            generation = self.wire.generation
+            cursor = self._music_cursor(self.context)
             if 'playlist' in params:
                 queue = await self.media.playlist(params['playlist'])
             elif 'album' in params:
@@ -913,6 +931,9 @@ class Player:
             if len(queue) != len(set(queue)):
                 raise PlaybackError('current server contract rejects duplicate song IDs')
             async with self.lock:
+                if (self._other_audio or not self.wire.ready or generation != self.wire.generation
+                        or cursor != self._music_cursor(self.context)):
+                    raise PlaybackError('playback changed while loading selection')
                 self.run_id = None
                 await self._safe_stop()
                 await self._sync_queue(queue, 0)
@@ -981,6 +1002,8 @@ class Player:
         return result
 
     async def _control(self, action, **extra):
+        if self._other_audio:
+            raise PlaybackError('finish synchronized playback before controlling the local queue')
         context = self.context
         if not context or not context.get('queueSongIds'):
             raise PlaybackError('queue is empty')

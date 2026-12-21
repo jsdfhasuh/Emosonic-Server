@@ -282,6 +282,31 @@ def _is_durable_start_replay(
     )
 
 
+def _require_replayable_follow_source(
+    record: EmoFollowSafetyLease,
+    server_time_ms: int,
+) -> None:
+    # The frozen ACK survives a normal authority transfer, but never a
+    # retired source or an expired recovery window awaiting the next sweep.
+    if record.phase == "cleanupRequired" or (
+        record.source_recovery_deadline_at_ms is not None
+        and record.source_recovery_deadline_at_ms <= server_time_ms
+    ):
+        raise FollowSafetyLeaseConflictError(
+            "Follow safety lease requires cleanup",
+            record.suspended_playback_context_id,
+        )
+    if not EmoPlaybackContext.select().where(
+        (EmoPlaybackContext.user_name == record.user_name)
+        & (EmoPlaybackContext.playback_context_id == record.source_playback_context_id)
+        & (EmoPlaybackContext.lifecycle == "active")
+    ).exists():
+        raise FollowSafetyLeaseConflictError(
+            "Follow source Context is unavailable",
+            record.suspended_playback_context_id,
+        )
+
+
 def _lease_lock_values(
     leases: Iterable[Dict[str, object]],
 ) -> Tuple[Tuple[str, ...], Tuple[Tuple[str, str, str], ...], Tuple[str, ...]]:
@@ -481,6 +506,16 @@ def _require_follow_profile_resources_available(
         raise FollowSafetyLeaseConflictError(
             "Follow source Context is occupied by another Follow",
             source_playback_context_id,
+        )
+
+    if EmoFollowSafetyLease.select().where(
+        (EmoFollowSafetyLease.user_name == user_name)
+        & (EmoFollowSafetyLease.source_playback_context_id == suspended_playback_context_id)
+        & (EmoFollowSafetyLease.phase.in_(("active", "reconnectGrace")))
+    ).exists():
+        raise FollowSafetyLeaseConflictError(
+            "Follow suspended Context is already a Follow source",
+            suspended_playback_context_id,
         )
 
     active_prepare = EmoPlaybackPrepareTransaction.get_or_none(
@@ -791,11 +826,7 @@ def resumeFollowSafetyLease(
                         "Follow start does not match the durable safety lease",
                         record.suspended_playback_context_id,
                     )
-                if record.phase == "cleanupRequired":
-                    raise FollowSafetyLeaseConflictError(
-                        "Follow safety lease requires cleanup",
-                        record.suspended_playback_context_id,
-                    )
+                _require_replayable_follow_source(record, server_time_ms)
                 if (
                     record.phase == "reconnectGrace"
                     and record.follow_reconnect_grace_expires_at_ms is not None
@@ -895,6 +926,7 @@ def refreshFollowSourceGeneration(
         return []
     lease_ids = [lease["leaseId"] for lease in leases]
     refreshed = []
+    valid_source_fact = None
     with _follow_lease_lock_set(leases):
         open_connection(reuse=True)
         try:
@@ -928,6 +960,22 @@ def refreshFollowSourceGeneration(
                             or record.source_recovery_deadline_at_ms is not None
                         )
                         if changed:
+                            # All matching leases share one authoritative fact.
+                            # An accepted playback.update may still be too old
+                            # to end recovery, even on a newly connected socket.
+                            deadline = record.source_recovery_deadline_at_ms
+                            if deadline is not None and deadline <= server_time_ms:
+                                continue
+                            if valid_source_fact is None:
+                                requires_recovery, _ = _source_fact_requires_recovery(
+                                    record,
+                                    server_time_ms,
+                                    FOLLOW_SOURCE_PLAYING_FRESHNESS_MS,
+                                    source_connection_nonce=source_connection_nonce,
+                                )
+                                valid_source_fact = not requires_recovery
+                            if not valid_source_fact:
+                                continue
                             record.source_connection_nonce = (
                                 source_connection_nonce
                             )
@@ -1247,6 +1295,7 @@ def createFollowSafetyLease(
                         suspended_playback_context_id,
                         start_request_fingerprint,
                     ):
+                        _require_replayable_follow_source(existing, server_time_ms)
                         return serializeFollowSafetyLease(existing), False
                     raise FollowSafetyLeaseConflictError(
                         "Follower already has another Follow safety lease",
@@ -1567,6 +1616,8 @@ def _source_fact_requires_recovery(
     record: EmoFollowSafetyLease,
     server_time_ms: int,
     freshness_ms: int,
+    *,
+    source_connection_nonce: Optional[str] = None,
 ) -> Tuple[bool, bool]:
     context = EmoPlaybackContext.get_or_none(
         EmoPlaybackContext.playback_context_id
@@ -1612,7 +1663,9 @@ def _source_fact_requires_recovery(
         )
     except (TypeError, ValueError):
         return True, False
-    if playback.get("_connectionNonce") != record.source_connection_nonce:
+    if playback.get("_connectionNonce") != (
+        source_connection_nonce or record.source_connection_nonce
+    ):
         return True, False
     if context.state == "idle":
         return False, False
