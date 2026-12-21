@@ -1348,7 +1348,7 @@
       throw error;
     }
     options.selectContext(contextId);
-    await options.applyContext(context);
+    await options.applyContext(context, response.payload.deviceStates || []);
     return { contextId, contextClosed: false };
   }
 

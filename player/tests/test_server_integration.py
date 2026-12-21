@@ -191,8 +191,11 @@ class ServerIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 await self.hub.pump()
                 await asyncio.sleep(.01)
 
-    async def handoff_with_original_queue(self, *, natural_end, replace_paused=False, fail_preload=False):
+    async def handoff_with_original_queue(self, *, natural_end: bool, replace_paused: bool = False,
+                                          fail_preload: bool = False, broadcast_source: bool = False) -> None:
         self.app.config['WEBAPP']['emo_strict_v2_handoff_enabled'] = True
+        if broadcast_source:
+            self.app.config['WEBAPP']['emo_strict_v2_broadcast_enabled'] = True
         original_queue = [f'speaker-track-{number}' for number in range(10)]
         async with AsyncExitStack() as stack:
             async def connect(client_id, restore=False):
@@ -280,8 +283,25 @@ class ServerIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     'client_id': speaker.wire.client_id, 'session_id': speaker.wire.device_session_id})
                 self.assertEqual([item['playbackContextId'] for item in bindings], [transferred['playbackContextId']])
             borrowed_id = transferred['playbackContextId']
+            if broadcast_source:
+                mirror = await connect('mirror')
+                await play(mirror, 'own-mirror-song')
+                await mirror.engine.seek(1870)
+                await speaker.cli('broadcast-start', {'participants': [mirror.wire.client_id]})
+                await self.until(lambda: mirror.broadcast.status().get('mirrorState') == 'playing')
+                await speaker.engine.seek(9640)
             if natural_end:
                 await speaker.engine.events.put(PlaybackEvent('eof', speaker.run_id, 1))
+                if broadcast_source:
+                    await self.until(lambda: mirror.broadcast.status().get('mirrorState') == 'stopped')
+                    ended = (await status(borrowed_id))['playbackContext']
+                    self.assertEqual((ended['state'], ended['positionMs']), ('stopped', 0))
+                    self.assertEqual(speaker.executed['playbackContextId'], borrowed_id)
+                    await speaker.cli('broadcast-stop', {})
+                    await self.until(lambda: not mirror.broadcast.occupied)
+                    self.assertFalse(mirror.engine.paused)
+                    self.assertEqual(mirror.engine.position, 1870)
+                    self.assertEqual(mirror.executed['queueSongIds'], ['own-mirror-song'])
             else:
                 await self.wire.request('playback.context.close', {
                     'playbackContextId': borrowed_id, 'expectedEpoch': transferred['epoch'],
@@ -306,6 +326,9 @@ class ServerIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_r19_desktop_handoff_then_native_final_eof_restores_occupied_speaker(self):
         await self.handoff_with_original_queue(natural_end=True)
+
+    async def test_borrowed_broadcast_source_eof_only_restores_original_after_group_stop(self):
+        await self.handoff_with_original_queue(natural_end=True, broadcast_source=True)
 
     async def test_phone_replaces_paused_desktop_handoff_then_close_restores_original_speaker_queue(self):
         await self.handoff_with_original_queue(natural_end=False, replace_paused=True)

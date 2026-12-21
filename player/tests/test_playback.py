@@ -655,11 +655,13 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_terminal_eof_reports_stopped_without_loading(self):
         self.player.context['currentIndex'] = 2
-        self.player.executed['currentIndex'] = 2
+        self.player.executed.update(currentIndex=2, state='playing', positionMs=9640)
+        self.engine.sample['position_ms'] = 9999
         self.start_events()
         await self.engine.events.put(PlaybackEvent('eof', self.player.run_id, 1))
         await self.wait_for(lambda: bool(self.wire.emitted))
         self.assertEqual(self.wire.emitted[-1][1]['state'], 'stopped')
+        self.assertEqual(self.wire.emitted[-1][1]['positionMs'], 0)
         self.assertEqual(len(self.engine.loads), 1)
 
     async def test_closed_engine_failure_still_reports_failed_execution(self):

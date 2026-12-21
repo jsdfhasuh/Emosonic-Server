@@ -19,7 +19,6 @@ from ..db import (
     EmoBroadcastRevision,
     EmoBroadcastTerminalRecovery,
     EmoDevicePlaybackState,
-    EmoPlaybackHandoff,
     EmoPlaybackControlTransaction,
     EmoPlaybackPrepareTransaction,
     EmoPlaybackContext,
@@ -34,7 +33,7 @@ from .ws_store import (
     PlaybackContextFollowBarrierError,
     PlaybackContextHandoffBarrierError,
     requireFollowSafetyLeaseResourceAvailable,
-    requirePlaybackHandoffTargetResourceAvailable,
+    requirePlaybackHandoffResourceAvailable,
     strictAuthorityPairLockSet,
     strictPlaybackContextLockSet,
 )
@@ -523,6 +522,8 @@ def _validate_start_source_records(
             "Source PlaybackContext has unsettled controls"
         )
     comparisons = {
+        "_connectionNonce": persisted.get("_connectionNonce"),
+        "_connectionEpoch": persisted.get("_connectionEpoch"),
         "deviceSessionId": device.device_session_id,
         "contextEpoch": device.context_epoch,
         "appliedControlVersion": device.applied_control_version,
@@ -636,16 +637,13 @@ def _start_participant_is_available(
             client_id=client_id,
             device_session_id=str(participant["deviceSessionId"]),
         )
-    except PlaybackContextFollowBarrierError:
-        return False
-    try:
-        requirePlaybackHandoffTargetResourceAvailable(
+        requirePlaybackHandoffResourceAvailable(
             playback_context_id=context_id,
             user_name=user_name,
             client_id=client_id,
             device_session_id=str(participant["deviceSessionId"]),
         )
-    except PlaybackContextHandoffBarrierError:
+    except (PlaybackContextFollowBarrierError, PlaybackContextHandoffBarrierError):
         return False
     if (
         EmoBroadcastFence.select()
@@ -666,26 +664,11 @@ def _start_participant_is_available(
         .exists()
     ):
         return False
-    if (
+    return not (
         EmoPlaybackPrepareTransaction.select()
         .where(
             (EmoPlaybackPrepareTransaction.playback_context_id == context_id)
             & (EmoPlaybackPrepareTransaction.status == "preparing")
-        )
-        .exists()
-    ):
-        return False
-    return not (
-        EmoPlaybackHandoff.select()
-        .where(
-            (EmoPlaybackHandoff.user_name == user_name)
-            & EmoPlaybackHandoff.status.in_(
-                ("preparing", "ready", "committed", "committing")
-            )
-            & (
-                (EmoPlaybackHandoff.playback_context_id == context_id)
-                | (EmoPlaybackHandoff.target_client_id == client_id)
-            )
         )
         .exists()
     )
@@ -937,7 +920,7 @@ def createBroadcastState(
                     requireFollowSafetyLeaseResourceAvailable(
                         playback_context_id=playback_context_id,
                     )
-                    requirePlaybackHandoffTargetResourceAvailable(
+                    requirePlaybackHandoffResourceAvailable(
                         playback_context_id=playback_context_id,
                         user_name=user_name,
                         client_id=authority_client_id,
@@ -990,7 +973,7 @@ def createBroadcastState(
                             client_id=str(participant["clientId"]),
                             device_session_id=str(participant["deviceSessionId"]),
                         )
-                        requirePlaybackHandoffTargetResourceAvailable(
+                        requirePlaybackHandoffResourceAvailable(
                             playback_context_id=str(
                                 participant["suspendedPlaybackContextId"]
                             ),

@@ -189,6 +189,8 @@ async function createPage(options = {}) {
                     playbackRate: payload.playbackRate, trackId: payload.trackId });
                 }
                 push(action, { ...payload, sourceClientId });
+              } else if (action === 'broadcast.feedback' && options.confirmBroadcast !== false) {
+                push(action, { ...payload, sourceClientId });
               } else if (action === 'device.volume.update') {
                 push(action, { ...payload, sourceClientId });
               } else if (['playback.context.subscribe', 'playback.handoff.cancel'].includes(action)) {

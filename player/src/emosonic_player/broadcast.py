@@ -88,6 +88,10 @@ class Broadcast:
     def occupied(self):
         return bool(self.record or self.pending_event)
 
+    def is_source(self, context_id: str) -> bool:
+        return (self.record.get('role') in ('source', 'starting')
+                and self.record.get('playbackContextId') == context_id)
+
     def status(self):
         return {k: self.record[k] for k in (
             'role', 'playbackContextId', 'broadcastId', 'intentId', 'lastApplied'
@@ -260,7 +264,7 @@ class Broadcast:
                     if not current():
                         return True
                 if not self.record.get('original'):
-                    await self._capture(p, is_terminal)
+                    await self._capture(p)
                 if not current():
                     return True
                 if is_terminal:
@@ -364,7 +368,7 @@ class Broadcast:
                 and sample.get('buffering') is False and sample.get('position_ms') is not None
                 and isinstance(speed, (int, float)) and abs(speed - p['playbackRate']) <= .001)
 
-    async def _capture(self, p, terminal):
+    async def _capture(self, p: dict) -> None:
         context = self.player.executed
         applied = self.player.applied
         if context is None or not self.player._is_ours(context):
@@ -384,13 +388,18 @@ class Broadcast:
         if not self.player._is_ours(context) or applied != context['controlVersion']:
             raise BroadcastError('restore_failed')
         original = copy.deepcopy(context)
-        if (self.player.run_id or self.player.announcement) and not terminal:
+        if original['state'] in ('playing', 'paused') and (self.player.run_id or self.player.announcement):
+            run = self.player.run_id
             sample = await self.player._music_sample()
-            if sample.get('position_ms') is not None:
-                original['positionMs'] = max(0, round(sample['position_ms']))
-            if original['state'] in ('playing', 'paused'):
-                original['state'] = 'paused' if sample['paused'] else 'playing'
-            original['playbackRate'] = sample.get('speed', 1.0)
+            position, rate = sample.get('position_ms'), sample.get('speed')
+            if ((run and (run != self.player.run_id or sample.get('run_id') != run))
+                    or type(sample.get('paused')) is not bool
+                    or type(position) not in (int, float) or not math.isfinite(position) or position < 0
+                    or type(rate) not in (int, float) or not .5 <= rate <= 2):
+                # An unavailable mpv property is not a new play intent or a usable checkpoint.
+                raise BroadcastError('restore_failed')
+            original.update(positionMs=round(position), playbackRate=rate,
+                            state='paused' if sample['paused'] else 'playing')
         self.record['original'] = original
         try:
             self._persist()
@@ -407,6 +416,9 @@ class Broadcast:
             raise BroadcastError('restore_failed')
         baseline = all(original.get(k) == canonical.get(k) for k in _CURSORS)
         context = copy.deepcopy(original if baseline else canonical)
+        if baseline and context.get('playbackRate', 1.0) is None:
+            # Older checkpoints could persist a temporarily unavailable mpv speed.
+            context['playbackRate'] = canonical.get('playbackRate', 1.0)
         state = context['state']
         self.player._interrupt_announcement()
         if state in ('playing', 'paused'):
@@ -607,13 +619,23 @@ class Broadcast:
                     not self.record.get('request') or self.record['request'] != [ctx, members]):
                 raise BroadcastError('broadcast_busy')
             if not self.record.get('intentId'):
+                # No start can have reached the server until the local sample is confirmed.
+                # Once dispatched, a retry must reuse the saved intent, even across restart.
+                if ctx == (self.player.context or {}).get('playbackContextId'):
+                    async with self.player.lock:
+                        if self.occupied:
+                            raise BroadcastError('broadcast_busy')
+                        if self.player.executed and self.player.executed.get('state') == 'playing':
+                            await self.player._report('passive')
+                if self.occupied:
+                    raise BroadcastError('broadcast_busy')
                 self.record = {'role': 'starting', 'intentId': uuid.uuid4().hex,
                                'playbackContextId': ctx, 'request': [ctx, members]}
-                self._persist()
-            if ctx == (self.player.context or {}).get('playbackContextId') and not self.blocks_core:
-                async with self.player.lock:
-                    if self.player.executed and self.player.executed.get('state') == 'playing':
-                        await self.player._report('passive')
+                try:
+                    self._persist()
+                except OSError:
+                    self.record = {}
+                    raise
             fields = {'playbackContextId': ctx, 'intentId': self.record['intentId']}
             if members is not None:
                 fields['participants'] = members

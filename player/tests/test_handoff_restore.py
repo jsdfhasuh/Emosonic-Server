@@ -58,6 +58,12 @@ class RestoreWire(FakeWire):
         return {'payload': {'action': action}}
 
     async def send_confirmed(self, action, payload, confirmation_action, predicate, **kwargs):
+        if action == 'broadcast.feedback':
+            self.emitted.append((action, copy.deepcopy(payload)))
+            message = {'action': confirmation_action, 'type': 'event',
+                       'payload': dict(payload, sourceClientId=self.client_id)}
+            assert predicate(message)
+            return message
         if action != 'playback.handoff.complete':
             return await super().send_confirmed(action, payload, confirmation_action, predicate, **kwargs)
         self.emitted.append((action, copy.deepcopy(payload)))
@@ -339,6 +345,96 @@ class HandoffRestoreTests(unittest.IsolatedAsyncioTestCase):
         self.assert_original('playing', 3141)
         self.assertEqual([p['playbackContextId'] for action, p in self.wire.requests
                           if action == 'playback.context.close'], ['borrowed'])
+
+    async def source_event(self, action: str, revision: int) -> None:
+        await self.wire.deliver('broadcast.' + action, {
+            'broadcastId': 'group', 'broadcastRevision': revision, 'playbackContextId': 'borrowed',
+            'authorityClientId': self.wire.client_id, 'authorityDeviceSessionId': self.wire.device_session_id})
+
+    async def test_borrowed_member_restarts_and_restores_both_tasks_in_order(self):
+        await self.set_original('paused', 3141)
+        await self.transfer(index=1)
+        await self.engine.seek(4165)
+        now = self.wire.server_time_ms()
+
+        async def mirror(action: str, revision: int, queue: list[str]) -> None:
+            await self.wire.deliver('broadcast.' + action, {
+                'broadcastId': 'group', 'broadcastRevision': revision, 'playbackContextId': 'other-source',
+                'authorityClientId': 'phone', 'authorityDeviceSessionId': 'phone-session',
+                'deliveryId': action + str(revision), 'participants': [self.wire.client_id],
+                'queueSongIds': queue, 'trackId': queue[-1], 'currentIndex': len(queue) - 1,
+                'state': 'playing', 'positionMs': 820, 'playbackRate': 1.25,
+                'lifecycleState': 'stopped' if action == 'stop' else 'active',
+                'serverUpdatedAtMs': now, 'effectiveAtServerMs': now, 'serverTimeMs': now - 300})
+            self.assertEqual(self.wire.emitted[-1][1]['executionStatus'], 'applied')
+
+        await mirror('start', 1, ['initial'])
+        await mirror('queue.sync', 2, ['next', 'last'])
+        await self.restart_player()
+        await mirror('resync', 2, ['next', 'last'])
+        self.assertEqual(self.player.broadcast.status()['mirrorTrackId'], 'last')
+        await mirror('stop', 3, ['next', 'last'])
+        self.assertTrue(self.wire.emitted[-1][1]['restoreCompleted'])
+        self.assertFalse(self.player.broadcast.occupied)
+        self.assertEqual(self.player.executed['playbackContextId'], 'borrowed')
+        self.assertEqual(self.player.executed['currentIndex'], 1)
+        self.assertEqual(self.engine.sample['position_ms'], 4165)
+        self.assertFalse(self.engine.sample['paused'])
+        await self.close_borrowed()
+        self.assert_original('paused', 3141)
+
+    async def broadcast_final_eof(self) -> str:
+        await self.set_original('paused', 3141)
+        await self.transfer(index=1)
+        await self.source_event('start', 1)
+        await self.engine.seek(9640)
+        await self.player._report_progress()
+        run = self.player.run_id
+        await self.engine.stop()
+        await self.player.start()
+        await self.engine.events.put(PlaybackEvent('eof', run, 1))
+        async with asyncio.timeout(2):
+            while self.player.run_id:
+                await asyncio.sleep(0)
+        async with self.player.lock:
+            await self.player._restore_standby()
+        self.assertFalse(any(action == 'playback.context.close' for action, _ in self.wire.requests))
+        fact = self.wire.emitted[-1][1]
+        self.assertEqual((fact['state'], fact['positionMs'], fact['origin']), ('stopped', 0, 'passive'))
+        self.assertEqual(self.player.executed['state'], 'stopped')
+        return run
+
+    async def test_borrowed_source_defers_final_close_across_restart_until_group_stops(self):
+        await self.broadcast_final_eof()
+        await self.restart_player()
+        self.assertFalse(any(action == 'playback.context.close' for action, _ in self.wire.requests))
+        self.assertIsNone(self.player.run_id)
+        self.assertEqual(self.player.executed['state'], 'stopped')
+        await self.source_event('stop', 2)
+        async with self.player.lock:
+            await self.player._restore_standby()
+        self.assert_original('paused', 3141)
+        self.assertEqual([p['playbackContextId'] for action, p in self.wire.requests
+                          if action == 'playback.context.close'], ['borrowed'])
+
+    async def test_replay_supersedes_borrowed_source_eof_without_closing_or_pausing_the_new_run(self):
+        old_run = await self.broadcast_final_eof()
+        await self.dispatch('player.play', {'playbackContextId': 'borrowed', 'sourceClientId': 'desktop',
+                                           'controlVersion': 7, 'dependsOnControlVersion': 6,
+                                           'executionTimeoutMs': 1000})
+        async with asyncio.timeout(2):
+            while self.player.applied != 7:
+                await asyncio.sleep(0)
+        new_run = self.player.run_id
+        await self.engine.events.put(PlaybackEvent('eof', old_run, 1))
+        await self.source_event('stop', 2)
+        async with self.player.lock:
+            await self.player._restore_standby()
+        await asyncio.sleep(0)
+        self.assertNotIn('ending', self.player.handoff.recovery.record)
+        self.assertEqual(self.player.run_id, new_run)
+        self.assertFalse(self.engine.sample['paused'])
+        self.assertFalse(any(action == 'playback.context.close' for action, _ in self.wire.requests))
 
     async def test_successive_transfers_preserve_only_the_first_queue_through_restart_and_final_eof(self):
         await self.set_original('paused', 3100)

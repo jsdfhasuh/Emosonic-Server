@@ -311,6 +311,11 @@ class Player:
                     self.context = copy.deepcopy(context)
                     if await self._finish_borrowed_queue():
                         return
+                    if (self.run_id and self._music_cursor(self.executed) == self._music_cursor(context)
+                            and self.applied == context['controlVersion']):
+                        # A newer play/queue selection superseded the deferred EOF during Broadcast.
+                        self._standby_generation = None
+                        return
                 await self._resume_ordinary(context)
         except Exception:
             if self._standby_generation == generation and self.wire.generation == generation:
@@ -723,7 +728,7 @@ class Player:
                             recovery.save(dict(recovery.record, ending=self._borrowed_selection(self.executed)))
                             await self._finish_borrowed_queue()
                         else:
-                            await self._report('passive', state='stopped')
+                            await self._report_natural_end()
                         continue
                     await self._sync_queue(queue, next_index)
                     await self._load(self.executed, paused=False)
@@ -733,6 +738,11 @@ class Player:
             except Exception:
                 self.error = 'queue_advance_failed'
                 await self._safe_stop()
+
+    async def _report_natural_end(self) -> None:
+        # mpv may still expose the last audible position, or none at all, after EOF.
+        self.executed.update(state='stopped', positionMs=0)
+        await self._report('passive', state='stopped')
 
     @staticmethod
     def _borrowed_selection(context):
@@ -752,6 +762,14 @@ class Player:
             return False
         generation = self.wire.generation
         context_id = context['playbackContextId']
+        if self.broadcast.is_source(context_id):
+            # Closing a source is forbidden while the group owns it. Report the terminal
+            # fact now, then let the standby loop recheck the exact selection after stop.
+            self._standby_generation = generation
+            self.executed = copy.deepcopy(context)
+            self.applied = context['controlVersion']
+            await self._report_natural_end()
+            return True
         try:
             await self.wire.request('playback.context.close', {
                 'playbackContextId': context_id, 'expectedEpoch': context['epoch'], 'baseVersion': context['version']})

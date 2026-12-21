@@ -114,7 +114,6 @@ from .ws_store import (
     PlaybackContextCloseConflictError,
     PlaybackContextClosedError,
     PlaybackContextEnsureConflictError,
-    PlaybackContextHandoffBarrierError,
     PlaybackContextIntentConflictError,
     PlaybackContextQueueRequiredError,
     PlaybackContextRestoreInProgressError,
@@ -154,7 +153,6 @@ from .ws_store import (
     markStrictPlaybackHandoffCommitEnqueued,
     markPlaybackControlTransactionExecutionEligible,
     mutateStrictPlaybackContextControl,
-    requirePlaybackHandoffTargetResourceAvailable,
     mutateStrictPlaybackContextQueue,
     recoverPendingPlaybackControlsForStartup,
     savePlaybackHandoff,
@@ -2376,15 +2374,6 @@ def _resolve_strict_broadcast_start_participants(
             if explicit:
                 skipped_client_ids.add(client_id)
             continue
-        try:
-            requirePlaybackHandoffTargetResourceAvailable(
-                playback_context_id=suspended_context_id,
-                user_name=current_user_name,
-                client_id=client_id,
-                device_session_id=device_session_id,
-            )
-        except PlaybackContextHandoffBarrierError as exc:
-            raise BroadcastConflictError(str(exc)) from exc
         device_state = getDevicePlaybackState(suspended_context_id, client_id)
         applied_control_version = (
             0
@@ -3754,6 +3743,20 @@ def _handle_strict_broadcast_start_locked(
         )
     except EffectiveAtEligibilityError as exc:
         raise BroadcastConflictError(str(exc)) from exc
+    if (
+        source_device_state.get("_connectionNonce")
+        != authority_generation["connectionNonce"]
+        or source_device_state.get("_connectionEpoch", 1)
+        != authority_generation["connectionEpoch"]
+    ):
+        raise ControlConflictError(
+            "Broadcast source playback belongs to an earlier connection",
+            playback_context_id=playback_context_id,
+            current_epoch=context["epoch"],
+            current_version=context["version"],
+            current_queue_revision=context["queueRevision"],
+            current_control_version=context["controlVersion"],
+        )
     (
         participant_records,
         skipped_client_ids,

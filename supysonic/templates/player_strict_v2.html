@@ -164,10 +164,9 @@
     activeBroadcastId: persistedBroadcastRecovery?.broadcastId || null,
     broadcastContextId: persistedBroadcastRecovery?.playbackContextId || null,
     broadcastCursor: null,
-    broadcastAppliedRevision:
-      persistedBroadcastRecovery?.lastAppliedBroadcastRevision || 0,
     broadcastExecution: persistedBroadcastRecovery,
-    broadcastApplying: false,
+    broadcastPlay: null,
+    pendingBroadcast: null,
     broadcastRestorePending: Boolean(persistedBroadcastRecovery),
     pendingPrepare: null,
     handoffPlayPending: null,
@@ -296,7 +295,7 @@
     else localStorage.removeItem('emosonic.webPlayer.playbackContextId.v2');
   }
   function activeFeedbackContextId() {
-    if (state.broadcastExecution || state.broadcastApplying || handoffBusy()) return null;
+    if (state.broadcastExecution || state.broadcastPlay || handoffBusy()) return null;
     return state.followingContextId || state.contextId;
   }
   function alreadyProcessed(action, payload) {
@@ -351,7 +350,7 @@
     }
   }
 
-  function loadCurrent(positionMs = 0, seekExisting = true) {
+  function loadCurrent(positionMs = 0, seekExisting = true, isCurrent = () => true) {
     const trackId = state.queue[state.index];
     const meta = state.trackMeta[trackId];
     if (!trackId || !meta?.streamUrl) return false;
@@ -363,7 +362,7 @@
     if (trackChanged || seekExisting) {
       const contextId = state.contextId;
       const setPosition = () => {
-        if (state.contextId !== contextId || audio.dataset.trackId !== trackId || state.pendingPrepare) return;
+        if (!isCurrent() || state.contextId !== contextId || audio.dataset.trackId !== trackId || state.pendingPrepare) return;
         try { audio.currentTime = Math.max(0, positionMs) / 1000; } catch (error) { /* metadata not ready */ }
       };
       if (audio.readyState >= 1) setPosition();
@@ -373,9 +372,9 @@
     return true;
   }
 
-  function loadRequiredCurrent(positionMs = 0, seekExisting = true) {
+  function loadRequiredCurrent(positionMs = 0, seekExisting = true, isCurrent) {
     const trackId = state.queue[state.index];
-    if (loadCurrent(positionMs, seekExisting) && audio.dataset.trackId === trackId) return;
+    if (loadCurrent(positionMs, seekExisting, isCurrent) && audio.dataset.trackId === trackId) return;
     audio.pause();
     audio.removeAttribute('src');
     delete audio.dataset.trackId;
@@ -668,13 +667,8 @@
     }
   }
 
-  async function applyContext(
-    context,
-    follow = false,
-    deviceStates = [],
-    requirePlaybackRestore = false,
-  ) {
-    if (handoffBusy()) return;
+  async function applyContext(context, follow = false, deviceStates = []) {
+    if (handoffBusy() || state.broadcastExecution || state.pendingBroadcast) return;
     if (!context || typeof context.playbackContextId !== 'string') return;
     const incomingCurrent = state.client.isCurrentContextSnapshot(context);
     const canonicalContext = state.client.cursor(context.playbackContextId);
@@ -709,7 +703,7 @@
     ) return;
     if (snapshot) state.contextSnapshots.set(context.playbackContextId, snapshot);
     await ensureMeta(context.queueSongIds);
-    if (handoffBusy()) return;
+    if (handoffBusy() || state.broadcastExecution || state.pendingBroadcast) return;
     if ((follow ? state.followingContextId : state.contextId) !== expectedContextId) return;
     if (snapshot) {
       const latestSnapshot = state.contextSnapshots.get(context.playbackContextId);
@@ -766,10 +760,7 @@
       loadRequiredCurrent(context.positionMs || 0);
     }
     if (playback.state === 'playing') {
-      const started = await safePlay('远程播放需要用户手势');
-      if (!started && requirePlaybackRestore) {
-        throw new Error('Original Context playback did not resume');
-      }
+      await safePlay('远程播放需要用户手势');
     } else if (playback.state === 'paused') audio.pause();
     else { audio.pause(); state.playbackState = 'stopped'; }
     renderQueue();
@@ -1137,12 +1128,12 @@
       && api.stableStringify(snapshot.queueSongIds) === api.stableStringify(context.queueSongIds);
   }
 
-  function saveHandoff(prepared) {
+  function localPlaybackSnapshot() {
     const id = state.contextId;
     const cursor = id && state.client.cursor(id);
     const trackId = state.queue[state.index];
     const stopped = state.playbackState === 'stopped';
-    const saved = {
+    return {
       playbackContextId: id, queueSongIds: state.queue.slice(), currentIndex: state.index,
       state: !trackId ? 'idle' : stopped ? 'stopped' : audio.paused ? 'paused' : 'playing',
       positionMs: !trackId ? 0 : stopped && !audio.dataset.trackId
@@ -1151,6 +1142,14 @@
       queueRevision: cursor?.queueRevision, controlVersion: cursor?.controlVersion,
       ...(!id && state.releasedQueue ? { released: true } : {}),
     };
+  }
+
+  function saveHandoff(prepared) {
+    const saved = localPlaybackSnapshot();
+    const id = saved.playbackContextId;
+    const cursor = id && state.client.cursor(id);
+    const trackId = saved.queueSongIds[saved.currentIndex];
+    const stopped = saved.state === 'stopped';
     const prior = state.handoffRecord;
     if ((prior && prior.borrowed !== id) || id === prepared.playbackContextId
       || (id && (!localAuthority(cursor) || !sameQueue(saved, cursor)
@@ -1159,7 +1158,7 @@
         || (trackId && (state.appliedControlVersions.get(id) !== cursor.controlVersion
           || (cursor.trackId && cursor.trackId !== trackId)))))
       || (trackId && ((!id && (!state.releasedQueue || !audio.paused))
-        || (!stopped && (!handoffMediaMatches(saved) || audio.ended || audio.seeking))))
+        || (!stopped && (!playbackMediaMatches(saved) || audio.ended || audio.seeking))))
       || (!trackId && (state.queue.length || audio.dataset.trackId))
       || state.controlLeases.size) return false;
     storeHandoff({
@@ -1357,10 +1356,23 @@
       && ['playing', 'paused', 'stopped'].includes(device.state) && Number.isInteger(device.positionMs);
     const playback = useSaved ? saved : freshDevice ? device : context;
     const rate = useSaved ? saved.playbackRate : device?.playbackRate ?? 1;
+    const preserve = !useSaved && id === record.borrowed && !audio.paused && !audio.ended
+      && playback.state === 'playing' && playbackMediaMatches(context);
+    await restoreLocalPlayback(recovery, current, valid, context, playback, rate, preserve);
+    if (!current()) return;
+    if (!await sendFeedback(id, null, true)) throw new Error('未确认恢复结果');
+    if (!current()) return;
+    storeHandoff(borrowed ? { original, borrowed: id, controlVersion: context.controlVersion } : null);
+    if (state.releasedQueue) storeReleasedQueue(null);
+    state.handoffNeedsRecovery = false;
+    text('strict-handoff-state', borrowed ? 'completed' : 'no handoff');
+    clearError();
+  }
+
+  async function restoreLocalPlayback(recovery, current, valid, context, playback, rate, preserve = false) {
+    const id = context.playbackContextId;
     const index = context.currentIndex ?? 0;
     const track = context.queueSongIds[index];
-    const preserve = !useSaved && id === record.borrowed && !audio.paused && !audio.ended
-      && playback.state === 'playing' && handoffMediaMatches(context);
     if (!preserve) audio.pause();
     if (track && playback.state !== 'stopped') await ensureMeta(context.queueSongIds, current);
     if (!current()) return;
@@ -1378,13 +1390,13 @@
       state.stoppedPositionMs = playback.positionMs;
       audio.playbackRate = rate;
     } else if (!preserve) {
-      loadRequiredCurrent(playback.positionMs);
+      loadRequiredCurrent(playback.positionMs, true, current);
       audio.playbackRate = rate;
-      if (audio.readyState < 2) await waitForHandoff(recovery, 8000, 'canplay');
+      if (audio.readyState < 2) await waitForPlayback(recovery, 8000, 'canplay');
       if (!current()) return;
-      if (audio.seeking) await waitForHandoff(recovery, 8000, 'seeked');
+      if (audio.seeking) await waitForPlayback(recovery, 8000, 'seeked');
       if (!current()) return;
-      if (!valid() || !handoffMediaMatches(context) || audio.seeking
+      if (!valid() || !playbackMediaMatches(context) || audio.seeking
         || Math.abs(currentPositionMs() - playback.positionMs) > 1000) throw new Error('曲目或进度未恢复');
       if (playback.state === 'playing') await audio.play();
       if (!current()) return;
@@ -1392,13 +1404,6 @@
     state.playbackState = playback.state;
     if (!valid() || audio.paused === (playback.state === 'playing') || audio.ended
       || (!preserve && audio.playbackRate !== rate)) throw new Error('播放状态未恢复');
-    if (!await sendFeedback(id, null, true)) throw new Error('未确认恢复结果');
-    if (!current()) return;
-    storeHandoff(borrowed ? { original, borrowed: id, controlVersion: context.controlVersion } : null);
-    if (state.releasedQueue) storeReleasedQueue(null);
-    state.handoffNeedsRecovery = false;
-    text('strict-handoff-state', borrowed ? 'completed' : 'no handoff');
-    clearError();
   }
 
   function currentHandoff(prepared) {
@@ -1444,7 +1449,7 @@
     return state.client.request('playback.ready', handoffReadyPayload(prepared, ready, errorCode));
   }
 
-  function waitForHandoff(prepared, delay, mediaEvent = null) {
+  function waitForPlayback(prepared, delay, mediaEvent = null) {
     return new Promise((resolve, reject) => {
       const finish = (error) => {
         clearTimeout(timer);
@@ -1496,7 +1501,7 @@
     }
   }
 
-  function handoffMediaMatches(prepared) {
+  function playbackMediaMatches(prepared) {
     const trackId = prepared.queueSongIds[prepared.currentIndex];
     const expectedUrl = state.trackMeta[trackId]?.streamUrl;
     return state.index === prepared.currentIndex
@@ -1616,9 +1621,9 @@
       audio.pause();
       audio.src = state.trackMeta[trackId].streamUrl;
       audio.dataset.trackId = trackId;
-      if (!handoffMediaMatches(prepared)) await waitForHandoff(prepared, 8000, 'canplay');
+      if (!playbackMediaMatches(prepared)) await waitForPlayback(prepared, 8000, 'canplay');
       if (!currentHandoff(prepared)) return;
-      if (!handoffMediaMatches(prepared)) throw new Error('media_load_failed');
+      if (!playbackMediaMatches(prepared)) throw new Error('media_load_failed');
       if (!state.client.isClockSynchronized()) {
         await failHandoffPrepare(prepared, 'clock_unsynchronized');
         return;
@@ -1663,12 +1668,12 @@
       const deadline = setTimeout(() => { failHandoffCommit(prepared); }, 5000);
       prepared.cleanups.add(() => clearTimeout(deadline));
       while (currentHandoff(prepared) && state.client.serverNowMs() < payload.effectiveAtServerMs) {
-        await waitForHandoff(prepared, Math.ceil(payload.effectiveAtServerMs - state.client.serverNowMs()));
+        await waitForPlayback(prepared, Math.ceil(payload.effectiveAtServerMs - state.client.serverNowMs()));
       }
       if (!currentHandoff(prepared)) return;
       if (state.broadcastRestorePending || document.visibilityState !== 'visible'
         || !state.userGestureSeen || !state.client.isClockSynchronized()
-        || !handoffMediaMatches(prepared) || !handoffSourceMatches(prepared)) throw new Error('execution_unavailable');
+        || !playbackMediaMatches(prepared) || !handoffSourceMatches(prepared)) throw new Error('execution_unavailable');
       const lateMs = Math.max(0, state.client.serverNowMs() - payload.effectiveAtServerMs);
       const positionMs = payload.positionMs + Math.floor(lateMs * payload.playbackRate);
       if (lateMs > 1000 || (durationMs() > 0 && positionMs >= durationMs())) throw new Error('effective_at_missed');
@@ -1685,7 +1690,7 @@
       if (audio.seeking) {
         const remaining = payload.effectiveAtServerMs + 1000 - state.client.serverNowMs();
         if (remaining <= 0) throw new Error('seek_timeout');
-        await waitForHandoff(prepared, Math.ceil(remaining), 'seeked');
+        await waitForPlayback(prepared, Math.ceil(remaining), 'seeked');
         if (!currentHandoff(prepared)) return;
       }
       const sampledPositionMs = currentPositionMs();
@@ -1693,7 +1698,7 @@
       const actualRate = audio.playbackRate;
       const expectedPosition = payload.positionMs + Math.floor(Math.max(0, sampledAt - payload.effectiveAtServerMs) * actualRate);
       if (state.broadcastRestorePending || document.visibilityState !== 'visible'
-        || !handoffMediaMatches(prepared) || !handoffSourceMatches(prepared) || audio.paused || audio.ended || audio.seeking
+        || !playbackMediaMatches(prepared) || !handoffSourceMatches(prepared) || audio.paused || audio.ended || audio.seeking
         || actualRate !== payload.playbackRate || !state.client.isClockSynchronized()
         || sampledAt < payload.effectiveAtServerMs || sampledAt - payload.effectiveAtServerMs > 1000
         || Math.abs(sampledPositionMs - Math.min(expectedPosition, durationMs() || Infinity)) > 1000
@@ -1725,7 +1730,7 @@
         log('handoff_commit_diagnostic ' + JSON.stringify({
           reason, phase: prepared.phase, clockSynchronized: state.client.isClockSynchronized(),
           lateMs: Math.round(state.client.serverNowMs() - payload.effectiveAtServerMs),
-          sourceMatches: handoffSourceMatches(prepared), mediaMatches: Boolean(handoffMediaMatches(prepared)),
+          sourceMatches: handoffSourceMatches(prepared), mediaMatches: Boolean(playbackMediaMatches(prepared)),
           sourceVersion: prepared.sourceVersion, cachedVersion: cursor?.version,
           sourceControlVersion: prepared.controlVersion, cachedControlVersion: cursor?.controlVersion,
           visible: document.visibilityState === 'visible', userGestureSeen: state.userGestureSeen,
@@ -1759,8 +1764,51 @@
     renderQueue();
   }
 
+  function saveBroadcastRecovery() {
+    const key = handoffKey('broadcastRecovery');
+    if (state.broadcastExecution) localStorage.setItem(key, JSON.stringify(state.broadcastExecution));
+    else localStorage.removeItem(key);
+    localStorage.removeItem('emosonic.webPlayer.broadcastRecovery.v2');
+    persistedBroadcastRecovery = null;
+  }
+
+  function clearBroadcast() {
+    state.broadcastExecution = null;
+    state.broadcastRestorePending = false;
+    state.activeBroadcastId = null;
+    state.broadcastContextId = null;
+    text('strict-broadcast-state', 'no broadcast');
+    saveBroadcastRecovery();
+  }
+
+  async function refreshBroadcastStatus() {
+    const broadcastId = state.activeBroadcastId;
+    const playbackContextId = state.broadcastContextId;
+    if (!broadcastId || !playbackContextId) return;
+    const cursor = state.broadcastCursor;
+    const generation = state.client.bootstrapGeneration;
+    const current = () => state.activeBroadcastId === broadcastId && state.broadcastCursor === cursor
+      && state.client.bootstrapGeneration === generation && state.client.state === 'ready' && lock.acquired;
+    try {
+      const { payload } = await state.client.request('broadcast.status', { playbackContextId, broadcastId });
+      if (!current()) return;
+      if (payload.recovery) await applyBroadcast({ action: 'broadcast.restore', payload: payload.recovery });
+      else if (payload.broadcast) await applyBroadcast({ action: 'broadcast.status', payload: payload.broadcast });
+    } catch (error) {
+      if (!current()) return;
+      if (error.code !== 'not_found') throw error;
+      if (state.broadcastExecution) {
+        // Never use the visible mirror as input for a new local Context.
+        const recovery = cursor || { cleanups: new Set() };
+        await restoreBroadcast({}, recovery, current);
+        if (!current()) return;
+      }
+      clearBroadcast();
+    }
+  }
+
   async function sendBroadcastFeedback(snapshot, terminal, failure = null) {
-    if (!snapshot.deliveryId || !state.client) return false;
+    const recovery = state.broadcastExecution;
     const revision = snapshot.broadcastRevision ?? snapshot.terminalBroadcastRevision;
     const payload = {
       playbackContextId: snapshot.playbackContextId,
@@ -1772,9 +1820,8 @@
     };
     if (failure) {
       payload.failedBroadcastRevision = revision;
-      payload.lastAppliedBroadcastRevision = state.broadcastAppliedRevision;
-      payload.errorCode = failure.code || 'execution_failed';
-      payload.errorMessage = failure.message || 'Broadcast execution failed';
+      payload.lastAppliedBroadcastRevision = recovery.lastAppliedBroadcastRevision || 0;
+      payload.errorCode = failure;
     } else {
       Object.assign(payload, {
         appliedBroadcastRevision: revision,
@@ -1782,7 +1829,7 @@
         trackId: snapshot.trackId,
         state: terminal ? 'stopped' : snapshot.state,
         positionMs: terminal ? snapshot.positionMs : currentPositionMs(),
-        playbackRate: snapshot.playbackRate,
+        playbackRate: terminal ? snapshot.playbackRate : audio.playbackRate,
       });
       if (terminal) payload.restoreCompleted = true;
     }
@@ -1792,18 +1839,10 @@
         requireRegistration: true,
       });
       if (response.action !== 'broadcast.feedback') return false;
-      if (!failure) {
-        state.broadcastAppliedRevision = revision;
-        const recovery = JSON.parse(
-          localStorage.getItem('emosonic.webPlayer.broadcastRecovery.v2') || 'null',
-        );
-        if (recovery?.broadcastId === snapshot.broadcastId) {
-          recovery.lastAppliedBroadcastRevision = revision;
-          localStorage.setItem(
-            'emosonic.webPlayer.broadcastRecovery.v2',
-            JSON.stringify(recovery),
-          );
-        }
+      if (!failure && !terminal && state.broadcastExecution === recovery
+        && revision > (recovery.lastAppliedBroadcastRevision || 0)) {
+        recovery.lastAppliedBroadcastRevision = revision;
+        saveBroadcastRecovery();
       }
       return true;
     } catch (error) {
@@ -1813,138 +1852,179 @@
     }
   }
 
+  async function restoreBroadcast(snapshot, delivery, current) {
+    audio.pause();
+    state.playbackState = 'stopped';
+    const recovery = state.broadcastExecution;
+    await api.restoreBroadcastParticipantContext({
+      snapshot, recovery, currentContextId: state.contextId,
+      refreshContext: (id) => state.client.refreshContext(id),
+      selectContext: (id) => { if (current()) setContextId(id); },
+      clearContext(id) {
+        if (!current()) return;
+        state.client.forgetSubscription(id);
+        if (state.contextId === id) setContextId(null);
+        state.queue = [];
+        state.index = 0;
+        audio.removeAttribute('src');
+        delete audio.dataset.trackId;
+        audio.load();
+      },
+      async applyContext(context, devices) {
+        if (!current()) return;
+        const valid = () => localAuthority(context) && state.client.isCurrentContextSnapshot(context)
+          && context.playbackContextId === state.contextId;
+        if (!valid()) throw new Error('原任务已转交');
+        const original = recovery.original;
+        const matched = original?.playbackContextId === context.playbackContextId
+          && original.epoch === context.epoch && original.queueRevision === context.queueRevision
+          && original.controlVersion === context.controlVersion && sameQueue(original, context);
+        const device = devices.find((item) => item.clientId === clientId
+          && item.deviceSessionId === deviceSessionId && item.appliedControlVersion === context.controlVersion
+          && item.trackId === context.trackId && Number.isInteger(item.positionMs) && item.state);
+        const playback = matched ? original : device || context;
+        await restoreLocalPlayback(delivery, current, valid, context, playback, playback.playbackRate ?? 1);
+      },
+    });
+    if (current()) renderQueue();
+  }
+
   async function applyBroadcast(message) {
     if (['broadcast.feedback', 'broadcast.feedback.rejected'].includes(message.action)) return;
-    if (alreadyProcessed(message.action, message.payload)) return;
     const snapshot = message.payload;
-    const terminal = (
-      message.action === 'broadcast.stop'
-      || message.action === 'broadcast.restore'
-      || snapshot.lifecycleState === 'stopped'
-    );
-    if (!state.client.capability('supportsBroadcast') && !terminal) return;
-    const revision = snapshot.broadcastRevision ?? snapshot.terminalBroadcastRevision;
-    if (
-      state.broadcastCursor
-      && state.broadcastCursor.broadcastId === snapshot.broadcastId
-      && Number.isInteger(revision)
-      && revision < state.broadcastCursor.revision
-    ) return;
-    if (Number.isInteger(revision)) {
-      state.broadcastCursor = { broadcastId: snapshot.broadcastId, revision };
-    }
+    if (!snapshot.broadcastId) return;
     const executesAudio = typeof snapshot.deliveryId === 'string';
-    if (terminal && executesAudio) {
-      state.broadcastRestorePending = true;
-      if (state.pendingPrepare) {
-        const prepared = state.pendingPrepare;
-        if (prepared.phase === 'committing') await failHandoffCommit(prepared);
-        else await failHandoffPrepare(prepared, 'restore_in_progress');
-      }
-    }
-    if (!executesAudio) {
-      state.activeBroadcastId = terminal ? null : snapshot.broadcastId;
-      state.broadcastContextId = terminal ? null : snapshot.playbackContextId;
-      text(
-        'strict-broadcast-state',
-        terminal ? 'no broadcast' : `${snapshot.state} · ${snapshot.broadcastId}`,
-      );
+    if (executesAudio && state.client.state !== 'ready') {
+      // Registration can replay a delivery before clock sampling and subscriptions finish.
+      state.pendingBroadcast = message;
       return;
     }
-    if (Number.isInteger(snapshot.effectiveAtServerMs)) {
-      const delay = Math.max(0, snapshot.effectiveAtServerMs - state.client.serverNowMs());
-      if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+    const terminal = message.action === 'broadcast.stop' || message.action === 'broadcast.restore'
+      || snapshot.lifecycleState === 'stopped';
+    if (!state.client.capability('supportsBroadcast') && !terminal) return;
+    const revision = snapshot.broadcastRevision ?? snapshot.terminalBroadcastRevision;
+    const previous = state.broadcastCursor;
+    if (previous?.broadcastId === snapshot.broadcastId
+      && (revision < previous.revision || (previous.terminal && !terminal))) return;
+    if (!executesAudio) {
+      if (state.broadcastExecution) return; // Status cannot supersede a participant delivery.
+      state.activeBroadcastId = terminal ? null : snapshot.broadcastId;
+      state.broadcastContextId = terminal ? null : snapshot.playbackContextId;
+      text('strict-broadcast-state', terminal ? 'no broadcast' : `${snapshot.state} · ${snapshot.broadcastId}`);
+      return;
     }
-    if (
-      Number.isInteger(revision)
-      && (
-        state.broadcastCursor?.broadcastId !== snapshot.broadcastId
-        || state.broadcastCursor.revision !== revision
-      )
-    ) return;
-
-    state.broadcastApplying = true;
-    try {
-      if (terminal) {
-        audio.pause();
-        state.playbackState = 'stopped';
-        try {
-          await api.restoreBroadcastParticipantContext({
-            snapshot,
-            recovery: state.broadcastExecution,
-            currentContextId: state.contextId,
-            refreshContext: (contextId) => state.client.refreshContext(contextId),
-            selectContext: (contextId) => setContextId(contextId),
-            clearContext: (contextId) => {
-              state.client.forgetSubscription(contextId);
-              if (state.contextId === contextId) setContextId(null);
-            },
-            applyContext: (context) => applyContext(context, false, [], true),
-          });
-        } catch (error) {
-          state.processedCommands.delete(api.stableStringify({
-            action: message.action,
-            payload: message.payload,
-          }));
-          await sendBroadcastFeedback(snapshot, true, {
-            code: 'restore_failed',
-            message: error.message || 'Original Context restore failed',
-          });
-          return;
-        }
-        const terminalConfirmed = await sendBroadcastFeedback(snapshot, true);
-        if (!terminalConfirmed) return;
-        localStorage.removeItem('emosonic.webPlayer.broadcastRecovery.v2');
-        state.broadcastExecution = null;
-        state.broadcastRestorePending = false;
-        state.activeBroadcastId = null;
-        state.broadcastContextId = null;
-        text('strict-broadcast-state', 'no broadcast');
-        return;
-      }
-
-      state.activeBroadcastId = snapshot.broadcastId;
-      state.broadcastRestorePending = false;
-      state.broadcastContextId = snapshot.playbackContextId;
+    if (state.broadcastExecution && state.broadcastExecution.broadcastId !== snapshot.broadcastId
+      && (terminal || !previous?.terminal)) return;
+    if (alreadyProcessed(message.action, snapshot)) return;
+    if (previous) for (const cancel of previous.cleanups) cancel();
+    // The same revision can be redelivered with a new deliveryId after reconnect.
+    const delivery = { broadcastId: snapshot.broadcastId, revision, terminal, cleanups: new Set() };
+    state.broadcastCursor = delivery;
+    const generation = state.client.bootstrapGeneration;
+    const current = () => state.broadcastCursor === delivery && state.activeBroadcastId === snapshot.broadcastId
+      && lock.acquired
+      && state.client.bootstrapGeneration === generation && state.client.state === 'ready';
+    if (state.broadcastExecution?.broadcastId !== snapshot.broadcastId) {
       state.broadcastExecution = {
         broadcastId: snapshot.broadcastId,
-        deliveryId: snapshot.deliveryId,
-        suspendedPlaybackContextId:
-          snapshot.suspendedPlaybackContextId || state.contextId,
+        playbackContextId: snapshot.playbackContextId,
+        suspendedPlaybackContextId: snapshot.suspendedPlaybackContextId || state.contextId,
+        lastAppliedBroadcastRevision: snapshot.lastAppliedBroadcastRevision || 0,
+        original: terminal ? null : localPlaybackSnapshot(),
       };
-      localStorage.setItem(
-        'emosonic.webPlayer.broadcastRecovery.v2',
-        JSON.stringify({
-          broadcastId: snapshot.broadcastId,
-          playbackContextId: snapshot.playbackContextId,
-          suspendedPlaybackContextId:
-            snapshot.suspendedPlaybackContextId || state.contextId,
-          lastAppliedBroadcastRevision: state.broadcastAppliedRevision,
-        }),
-      );
-      text('strict-broadcast-state', `${snapshot.state} · ${snapshot.broadcastId}`);
-      await ensureMeta(snapshot.queueSongIds || []);
-      state.queue = snapshot.queueSongIds.slice();
-      state.index = snapshot.currentIndex || 0;
-      loadRequiredCurrent(snapshot.positionMs || 0);
-      let playbackStarted = true;
-      if (snapshot.state === 'playing') {
-        playbackStarted = await safePlay('群播自动播放被阻止');
-      } else {
-        state.playbackState = 'paused';
-        audio.pause();
-      }
-      renderQueue();
-      if (!playbackStarted) {
-        await sendBroadcastFeedback(snapshot, false, {
-          code: 'execution_failed',
-          message: 'Browser playback did not start',
-        });
+    }
+    state.activeBroadcastId = snapshot.broadcastId;
+    state.broadcastContextId = snapshot.playbackContextId;
+    state.broadcastRestorePending = terminal;
+    let failure = terminal ? 'restore_failed' : 'queue_apply_failed';
+    try {
+      saveBroadcastRecovery();
+      if (terminal) {
+        if (state.pendingPrepare) {
+          const prepared = state.pendingPrepare;
+          if (prepared.phase === 'committing') await failHandoffCommit(prepared);
+          else await failHandoffPrepare(prepared, 'restore_in_progress');
+          if (!current()) return;
+        }
+        await restoreBroadcast(snapshot, delivery, current);
+        if (!current()) return;
+        const confirmed = await sendBroadcastFeedback(snapshot, true);
+        if (!confirmed || !current()) return;
+        clearBroadcast();
+        if (state.handoffRecord?.borrowed === state.contextId) state.handoffNeedsRecovery = false;
+        updateHandoffUi();
         return;
       }
+
+      const scheduled = Number.isInteger(snapshot.effectiveAtServerMs);
+      if (scheduled) {
+        while (current() && state.client.serverNowMs() < snapshot.effectiveAtServerMs) {
+          await waitForPlayback(delivery, Math.ceil(snapshot.effectiveAtServerMs - state.client.serverNowMs()));
+        }
+        if (!current()) return;
+      }
+      text('strict-broadcast-state', `${snapshot.state} · ${snapshot.broadcastId}`);
+      api.validateQueue(snapshot.queueSongIds, snapshot.currentIndex);
+      if (snapshot.queueSongIds[snapshot.currentIndex] !== snapshot.trackId) throw new Error('群播曲目与队列不一致');
+      failure = 'track_load_failed';
+      await ensureMeta(snapshot.queueSongIds, current);
+      if (!current()) return;
+      const checkClock = () => {
+        if (scheduled && !state.client.isClockSynchronized()) {
+          failure = 'clock_unsynchronized';
+          throw new Error('群播时钟未同步');
+        }
+        if (scheduled && state.client.serverNowMs() - snapshot.effectiveAtServerMs > 1000) {
+          failure = 'effective_at_missed';
+          throw new Error('已错过群播执行时间');
+        }
+      };
+      checkClock();
+      const playing = snapshot.state === 'playing';
+      const elapsed = playing ? Math.max(0, state.client.serverNowMs() - snapshot.serverUpdatedAtMs) : 0;
+      const position = snapshot.positionMs + Math.floor(elapsed * snapshot.playbackRate);
+      state.queue = snapshot.queueSongIds.slice();
+      state.index = snapshot.currentIndex;
+      if (!playing) audio.pause();
+      loadRequiredCurrent(position, true, current);
+      if (audio.readyState < 2) await waitForPlayback(delivery, 8000, 'canplay');
+      if (!current()) return;
+      if (audio.seeking) await waitForPlayback(delivery, 8000, 'seeked');
+      if (!current()) return;
+      checkClock();
+      if (!playbackMediaMatches(snapshot) || audio.error) throw new Error('群播媒体未就绪');
+      failure = 'rate_unsupported';
+      audio.playbackRate = snapshot.playbackRate;
+      if (audio.playbackRate !== snapshot.playbackRate) throw new Error('浏览器不支持群播倍速');
+      failure = 'execution_failed';
+      if (playing && audio.paused) {
+        state.broadcastPlay = delivery;
+        try {
+          await audio.play();
+          if (!current()) {
+            if (state.playbackState !== 'playing') audio.pause();
+            return;
+          }
+        } finally {
+          if (state.broadcastPlay === delivery) state.broadcastPlay = null;
+        }
+      }
+      checkClock();
+      if (audio.paused === playing || audio.ended || audio.playbackRate !== snapshot.playbackRate
+        || !playbackMediaMatches(snapshot)) throw new Error('未能应用群播状态');
+      state.playbackState = snapshot.state;
+      renderQueue();
+      clearError();
       await sendBroadcastFeedback(snapshot, false);
-    } finally {
-      state.broadcastApplying = false;
+    } catch (_error) {
+      if (!current()) return;
+      state.processedCommands.delete(api.stableStringify({ action: message.action, payload: snapshot }));
+      if (state.broadcastExecution && audio.dataset.trackId === snapshot.trackId) audio.pause();
+      showError(terminal ? '群播结束后未能恢复原任务' : '群播执行失败 · ' + failure);
+      if (state.broadcastExecution?.lastAppliedBroadcastRevision >= revision) {
+        // The failed shape requires lastApplied < failed. Never invent a lower revision.
+        await refreshBroadcastStatus();
+      } else if (state.broadcastExecution) await sendBroadcastFeedback(snapshot, terminal, failure);
     }
   }
 
@@ -1982,7 +2062,7 @@
         && context.playbackContextId === state.contextId
         && (!context.authorityClientId || localAuthority(context))
         && !(state.handoffRecord?.borrowed === state.contextId && context.state === 'playing'
-          && !audio.paused && handoffMediaMatches(context)
+          && !audio.paused && playbackMediaMatches(context)
           && state.appliedControlVersions.get(state.contextId) === context.controlVersion)
         && (!message.requestId || !keepLocalMediaDuringHandshake(context))
       ) applyContext(context, false, message.payload.deviceStates).catch((error) => showError(error.message));
@@ -2191,21 +2271,32 @@
       runQueueMutation(resetDevice).catch((error) => showError(error.message));
     });
     audio.volume = .7;
-    audio.addEventListener('play', () => { if (!handoffBusy()) { state.playbackState = 'playing'; reportFeedback(); } });
-    audio.addEventListener('pause', () => { if (!handoffBusy() && !audio.ended && audio.paused && audio.dataset.trackId) { state.playbackState = 'paused'; reportFeedback(); } });
+    audio.addEventListener('play', () => {
+      if (!handoffBusy() && !state.broadcastExecution && !state.broadcastPlay) {
+        state.playbackState = 'playing';
+        reportFeedback();
+      }
+    });
+    audio.addEventListener('pause', () => {
+      if (!handoffBusy() && !state.broadcastExecution && !state.broadcastPlay
+        && !audio.ended && audio.paused && audio.dataset.trackId) {
+        state.playbackState = 'paused';
+        reportFeedback();
+      }
+    });
     audio.addEventListener('ended', () => {
       if (!audio.ended || audio.error) return;
       if (state.pendingPrepare) {
-        if (!state.pendingPrepare.ownsMedia || !handoffMediaMatches(state.pendingPrepare)) return;
+        if (!state.pendingPrepare.ownsMedia || !playbackMediaMatches(state.pendingPrepare)) return;
         if (state.pendingPrepare.phase === 'committing') failHandoffCommit(state.pendingPrepare);
         else failHandoffPrepare(state.pendingPrepare, 'media_load_failed');
         return;
       }
-      if (handoffBusy() || (state.releasedQueue && !state.contextId)) return;
+      if (handoffBusy() || state.broadcastExecution || (state.releasedQueue && !state.contextId)) return;
       if (state.handoffRecord?.borrowed === state.contextId && !state.followingContextId && !state.activeBroadcastId) {
         const id = state.contextId;
         const cursor = state.client.cursor(id);
-        if (state.playbackState !== 'playing' || !localAuthority(cursor) || !handoffMediaMatches(cursor)
+        if (state.playbackState !== 'playing' || !localAuthority(cursor) || !playbackMediaMatches(cursor)
           || state.controlLeases.size || cursor.controlVersion !== state.appliedControlVersions.get(id)) return;
         if (state.index === state.queue.length - 1) {
           closeContext().catch((error) => showError('结束接管失败，请点击结束播放任务重试。' + error.message));
@@ -2257,6 +2348,9 @@
             ? state.client.bootstrapGeneration : null;
         }
         if (['disconnected', 'offline', 'protocol_error'].includes(connectionState)) {
+          state.pendingBroadcast = null;
+          if (state.broadcastCursor) for (const cancel of state.broadcastCursor.cleanups) cancel();
+          state.broadcastCursor = null;
           state.checkingBinding = null;
           if (state.handoffRecovery) {
             for (const cleanup of state.handoffRecovery.cleanups) cleanup();
@@ -2274,6 +2368,14 @@
           }
         }
         if (connectionState === 'registered' && detail) {
+          const stored = localStorage.getItem(handoffKey('broadcastRecovery'));
+          const recovery = stored ? JSON.parse(stored) : persistedBroadcastRecovery;
+          if (state.broadcastExecution || recovery) {
+            state.broadcastExecution = recovery;
+            state.broadcastRestorePending = Boolean(recovery);
+            state.activeBroadcastId = recovery?.broadcastId || null;
+            state.broadcastContextId = recovery?.playbackContextId || null;
+          }
           state.handoffRecord = JSON.parse(localStorage.getItem(handoffKey()) || 'null');
           if (state.releasedQueueAccount !== state.client.userName) {
             if (state.releasedQueue && !state.contextId) {
@@ -2295,6 +2397,11 @@
           text('strict-build', metadata.serverBuildCommit);
           text('strict-capabilities', JSON.stringify(detail.negotiatedCapabilities));
         }
+        if (connectionState === 'ready' && state.pendingBroadcast) {
+          const pending = state.pendingBroadcast;
+          state.pendingBroadcast = null;
+          onEvent(pending);
+        }
         updateCapabilityUi();
       },
       onEvent,
@@ -2309,7 +2416,7 @@
             return null;
           })
           .then(async () => {
-            if (state.client.bootstrapGeneration !== generation) return;
+            if (state.client.bootstrapGeneration !== generation || state.broadcastExecution) return;
             if (state.handoffRecord) return recoverHandoff();
             if (state.releasedQueue && !state.contextId && !state.followingContextId && !state.activeBroadcastId) {
               const bindings = await state.client.fetchContextBindings();
@@ -2328,32 +2435,7 @@
           })
           .then(refreshBindings)
           .then(reportDeviceVolume)
-          .then(async () => {
-            if (!state.activeBroadcastId || !state.broadcastContextId) return;
-            try {
-              const response = await state.client.request('broadcast.status', {
-                playbackContextId: state.broadcastContextId,
-                broadcastId: state.activeBroadcastId,
-              });
-              if (response.payload.recovery) {
-                await applyBroadcast({
-                  action: 'broadcast.restore',
-                  payload: response.payload.recovery,
-                });
-              } else if (response.payload.broadcast) {
-                await applyBroadcast({
-                  action: 'broadcast.status',
-                  payload: response.payload.broadcast,
-                });
-              }
-            } catch (error) {
-              if (error.code !== 'not_found') throw error;
-              localStorage.removeItem('emosonic.webPlayer.broadcastRecovery.v2');
-              state.activeBroadcastId = null;
-              state.broadcastContextId = null;
-              state.broadcastExecution = null;
-            }
-          })
+          .then(refreshBroadcastStatus)
           .catch((error) => showError(error.message));
       },
       onBootstrapError(error) { showError(`strict-v2 bootstrap failed: ${error.message}`); },

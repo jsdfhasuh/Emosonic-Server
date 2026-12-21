@@ -267,6 +267,7 @@
     deviceStates: [],
     trackMeta: {},
     activeBroadcast: null,
+    skippedBroadcast: null,
     broadcastBusy: false,
     participantStates: [],
     handoff: null,
@@ -689,7 +690,7 @@
     const base = snapshot.positionMs || 0;
     const projected = snapshot.state !== 'playing' || !snapshot.serverUpdatedAtMs
       ? base
-      : base + Math.max(0, state.client.serverNowMs() - snapshot.serverUpdatedAtMs);
+      : base + Math.max(0, state.client.serverNowMs() - snapshot.serverUpdatedAtMs) * snapshot.playbackRate;
     return Math.max(0, Math.round(projected));
   }
 
@@ -1099,10 +1100,18 @@
       updateCapabilityUi();
       return;
     }
+    const skipped = state.skippedBroadcast?.broadcastId === snapshot.broadcastId
+      ? state.skippedBroadcast.clientIds.map((id) => {
+        const device = state.devices.find((item) => item.clientId === id);
+        return device ? displayName(device) : id;
+      }) : [];
     text('strict-broadcast-summary', i18n(
       `${snapshot.lifecycleState} · ${snapshot.state} · ${snapshot.participants.length} participants · Broadcast r${snapshot.broadcastRevision}`,
       `${snapshot.lifecycleState} · ${snapshot.state} · ${snapshot.participants.length} 台参与设备 · 群播 r${snapshot.broadcastRevision}`
-    ));
+    ) + (skipped.length ? i18n(
+      ` · Skipped ${skipped.join(', ')}`,
+      ` · 未加入群播的设备有${skipped.join('、')}`
+    ) : ''));
     state.participantStates.forEach((participant) => {
       const device = state.devices.find((item) => item.clientId === participant.clientId);
       const row = document.createElement('div');
@@ -1143,6 +1152,10 @@
       participants,
     });
     localStorage.removeItem(intentKey);
+    state.skippedBroadcast = {
+      broadcastId: response.payload.broadcastId,
+      clientIds: response.payload.skippedClientIds || [],
+    };
     state.activeBroadcast = {
       playbackContextId: state.selectedContextId,
       broadcastId: response.payload.broadcastId,

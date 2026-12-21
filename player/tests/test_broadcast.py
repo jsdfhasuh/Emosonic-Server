@@ -6,9 +6,10 @@ import time
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from emosonic_player.broadcast import Broadcast
+from emosonic_player.broadcast import Broadcast, BroadcastError
 from emosonic_player.mpv import MpvPlayer
 from emosonic_player.playback import Player
+from emosonic_player.protocol import ProtocolError
 from test_mpv import FakeMpv, MemoryWriter
 from test_playback import FakeEngine, FakeMedia, FakeWire, context
 
@@ -74,6 +75,86 @@ class BroadcastTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.engine.loads), 1)
         self.assertEqual(self.wire.emitted, [])
 
+    async def test_failed_preflight_leaves_no_intent_but_an_unconfirmed_start_is_retried(self):
+        self.player.broadcast = self.b
+        self.player.executed['state'] = 'playing'
+        self.player._report = AsyncMock(side_effect=ProtocolError('canonical_timeout'))
+        self.wire.request = AsyncMock(side_effect=ProtocolError('request_timeout'))
+        with self.assertRaisesRegex(ProtocolError, 'canonical_timeout'):
+            await self.player.cli('broadcast-start', {'participants': ['first']})
+        self.wire.request.assert_not_awaited()
+        self.assertFalse(self.b.occupied)
+        self.player.broadcast = Broadcast(self.player, self.temp.name)
+        self.assertFalse(self.player.broadcast.occupied)
+
+        with patch.object(self.player.broadcast, '_persist', side_effect=OSError('disk unavailable')):
+            self.player._report = AsyncMock()
+            with self.assertRaises(OSError):
+                await self.player.cli('broadcast-start', {'participants': ['first']})
+        self.wire.request.assert_not_awaited()
+        self.assertFalse(self.player.broadcast.occupied)
+
+        self.player._report = AsyncMock()
+        params = {'participants': ['other']}
+        with self.assertRaisesRegex(ProtocolError, 'request_timeout'):
+            await self.player.cli('broadcast-start', params)
+        first = self.wire.request.await_args
+        self.assertEqual(first.args[0], 'broadcast.start')
+        self.player.broadcast = Broadcast(self.player, self.temp.name)
+        self.assertTrue(self.player.broadcast.occupied)
+        self.wire.request.side_effect = None
+        self.wire.request.return_value = {'payload': {'broadcastId': 'group'}}
+        await self.player.cli('broadcast-start', params)
+        self.assertEqual(self.wire.request.await_args, first)
+        self.player._report.assert_awaited_once_with('passive')
+        self.assertTrue(self.player.broadcast.is_source('ctx'))
+
+    async def test_competing_source_event_wins_over_a_start_waiting_for_the_player(self):
+        self.player.broadcast = self.b
+        self.player.executed['state'] = 'playing'
+        self.player._report = AsyncMock()
+        async with self.player.lock:
+            start = asyncio.create_task(self.player.cli('broadcast-start', {'participants': ['first']}))
+            await asyncio.sleep(0)
+            await self.b.on_event(self.event('start', 1, source=True, playbackContextId='ctx'))
+        with self.assertRaisesRegex(BroadcastError, 'broadcast_busy'):
+            await start
+        self.player._report.assert_not_awaited()
+        self.assertEqual(self.b.record['broadcastId'], 'group')
+
+    async def test_invalid_original_sample_never_replaces_the_paused_queue_or_checkpoint(self):
+        original_run = self.player.run_id
+        for rev, (field, value) in enumerate([
+                ('speed', None), ('paused', None), ('position_ms', None),
+                ('position_ms', float('nan')), ('speed', 0), ('run_id', 'another')], 1):
+            with self.subTest(field=field, value=value), patch.dict(self.engine.sample, {field: value}):
+                await self.b.on_event(self.event('start' if rev == 1 else 'progress', rev))
+                self.assertEqual(self.wire.emitted[-1]['errorCode'], 'restore_failed')
+                self.assertNotIn('original', self.b.record)
+                self.assertFalse(self.b.path.exists())
+                self.assertEqual(self.player.run_id, original_run)
+                self.assertEqual(self.engine.run, original_run)
+                self.assertEqual(len(self.engine.loads), 1)
+        await self.b.on_event(self.event('progress', 7))
+        self.assertEqual(self.wire.emitted[-1]['executionStatus'], 'applied')
+        await self.b.on_event(self.event('stop', 8))
+        self.assertTrue(self.wire.emitted[-1]['restoreCompleted'])
+        self.assertTrue(self.engine.sample['paused'])
+        self.assertEqual(self.engine.sample['position_ms'], 980)
+
+    async def test_restart_recovers_legacy_missing_speed_from_the_same_context(self):
+        self.wire.canonical['playbackRate'] = 1.5
+        await self.b.on_event(self.event('start', 1))
+        self.b.record['original']['playbackRate'] = None
+        self.b._persist()
+        restarted = Broadcast(self.player, self.temp.name)
+        await restarted.on_event(self.event('stop', 2))
+        self.assertTrue(self.wire.emitted[-1]['restoreCompleted'])
+        self.assertFalse(restarted.blocks_core)
+        self.assertEqual(self.engine.sample['speed'], 1.5)
+        self.assertEqual(self.engine.sample['position_ms'], 980)
+        self.assertTrue(self.engine.sample['paused'])
+
     async def test_progress_closes_measured_drift_and_restores_the_users_rate(self):
         stamp = 100000
         self.wire.server_time_ms = lambda: stamp
@@ -121,6 +202,7 @@ class BroadcastTests(unittest.IsolatedAsyncioTestCase):
     async def test_progress_ignores_jitter_and_does_not_exceed_rate_limits(self):
         stamp = 100000
         self.wire.server_time_ms = lambda: stamp
+        loop = asyncio.get_running_loop()
         revision = 0
         for rate, errors in [(1., (55, -55, 55, 12)), (2., (-95, -95)), (.5, (81, 81))]:
             revision += 1
@@ -128,9 +210,11 @@ class BroadcastTests(unittest.IsolatedAsyncioTestCase):
             for drift in errors:
                 stamp += 1000
                 revision += 1
-                self.engine.sample.update(position_ms=500 + drift,
-                    position_sampled_monotonic=asyncio.get_running_loop().time())
-                with patch('asyncio.wait_for', side_effect=AssertionError('unneeded speed change')):
+                # Keep the simulated 12 ms drift inside the 20 ms deadband even on a busy host.
+                sampled = loop.time()
+                self.engine.sample.update(position_ms=500 + drift, position_sampled_monotonic=sampled)
+                with patch.object(loop, 'time', return_value=sampled), \
+                        patch('asyncio.wait_for', side_effect=AssertionError('unneeded speed change')):
                     await self.b.on_event(self.event('progress', revision, playbackRate=rate))
                 self.assertEqual(self.wire.emitted[-1]['executionStatus'], 'applied')
                 self.assertEqual(self.engine.sample['speed'], rate)
@@ -411,6 +495,7 @@ class BroadcastTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(close_peer)
         self.player.engine = engine
         await engine.load('ordinary', self.player.run_id, 980)
+        await engine.set_speed(1.0)
 
         queue = ['mirror', 'next']
         await self.b.on_event(self.event('start', 118, queueSongIds=queue))

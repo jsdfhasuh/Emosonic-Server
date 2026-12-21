@@ -7,6 +7,8 @@ import time
 import unittest
 from unittest import mock
 
+from flask_socketio.test_client import SocketIOTestClient
+
 from supysonic import db
 from supysonic.emo import broadcast_store as emo_broadcast_store
 from supysonic.emo import ws as emo_ws
@@ -841,13 +843,14 @@ class StrictV2BroadcastTestCase(EmoWebSocketTestCase):
         self.assertEqual(db.EmoBroadcast.select().count(), 0)
         self.get_messages(authority)
 
-    def test_start_skips_participant_with_pending_ordinary_control(self):
-        authority, participant, controller = self.connect_broadcast_devices()
-        participant_two = self.connect_device(
+    def _additional_player(
+        self, client_id: str, state: str = "paused"
+    ) -> SocketIOTestClient:
+        player = self.connect_device(
             "alice",
             "Alic3",
-            "participant-2",
-            "device:participant-2",
+            client_id,
+            "device:" + client_id,
             ["player"],
             capabilities={
                 CAPABILITY_PLAYBACK_CONTEXT_V2: True,
@@ -855,14 +858,19 @@ class StrictV2BroadcastTestCase(EmoWebSocketTestCase):
             },
         )
         self.ensure_playback_context(
-            participant_two,
-            "context-create-participant-two",
-            playback_context_id="context-participant-two",
-            device_session_id="device:participant-2",
-            queue_song_ids=["participant-two-song"],
+            player,
+            "context-create-" + client_id,
+            playback_context_id="context-" + client_id,
+            device_session_id="device:" + client_id,
+            queue_song_ids=[client_id + "-song"],
             position_ms=0,
-            state="paused",
+            state=state,
         )
+        return player
+
+    def test_start_skips_participant_with_pending_ordinary_control(self):
+        authority, participant, controller = self.connect_broadcast_devices()
+        participant_two = self._additional_player("participant-2")
         for client in (authority, participant, participant_two, controller):
             self.get_messages(client)
 
@@ -1133,6 +1141,38 @@ class StrictV2BroadcastTestCase(EmoWebSocketTestCase):
             "broadcast-start-after-fresh-feedback-%s" % request_suffix,
         )
         self.assertTrue(ack["payload"]["started"])
+
+    def test_start_requires_new_source_feedback_even_if_old_sample_is_fresh(self) -> None:
+        authority, participant, controller = self.connect_broadcast_devices()
+        authority.disconnect(namespace="/emo")
+        replacement = self._reconnect_broadcast_source()
+        generation = get_state().get_current_physical_generation(
+            "alice", "authority-1", "device:authority-1"
+        )
+        old = getDevicePlaybackState("context-broadcast-source", "authority-1")
+        self.assertNotEqual(old["_connectionNonce"], generation["connectionNonce"])
+        self.assertGreater(old["clientSeq"], 0)
+        now_ms = emo_ws._server_time_ms()
+        self.set_persisted_source_device_state(
+            serverUpdatedAtMs=now_ms, positionSampledAtServerMs=now_ms
+        )
+
+        blocked = self.get_error(
+            self.start_strict_broadcast(controller, participants=["participant-1"]),
+            "broadcast-start-1",
+        )["payload"]
+        self.assertEqual(blocked["code"], "conflict")
+        self.assertEqual(blocked["playbackContextId"], "context-broadcast-source")
+        self.assertEqual(db.EmoBroadcast.select().count(), 0)
+        self.assertFalse(
+            any(m["action"] == "broadcast.start" for m in self.get_messages(participant))
+        )
+
+        self.report_source_state(replacement)
+        messages = self.start_strict_broadcast(
+            controller, request_id="fresh-start", participants=["participant-1"]
+        )
+        self.assertTrue(self.get_ack(messages, "fresh-start")["payload"]["started"])
 
     def test_reconnected_source_requires_fresh_feedback_after_queue_sync(self):
         self._assert_reconnected_source_requires_fresh_feedback_after_queue_sync(
@@ -4255,73 +4295,77 @@ class StrictV2BroadcastTestCase(EmoWebSocketTestCase):
         )
         self.assertEqual(unchanged_source["authorityClientId"], "other-source")
 
-    def test_cross_profile_occupancy_matrix_preserves_source_and_blocks_target(self):
-        authority, _participant, controller = self.connect_broadcast_devices()
+    def test_cross_profile_occupancy_matrix_preserves_source_and_blocks_target(self) -> None:
+        _, _, controller = self.connect_broadcast_devices()
+        other = self._additional_player("other")
+        source = getPlaybackContextState("context-broadcast-source")
+        self.create_raced_handoff("active-handoff")
+        # The Handoff source is fenced even when the proposed Broadcast
+        # recipient is unrelated to the Handoff target.
+        for status in ("preparing", "committed"):
+            with self.subTest(status=status):
+                db.EmoPlaybackHandoff.update(status=status).where(
+                    db.EmoPlaybackHandoff.handoff_id == "active-handoff"
+                ).execute()
+                messages = self.start_strict_broadcast(
+                    controller,
+                    request_id=status,
+                    intent_id=status,
+                    participants=["other"],
+                )
+                error = self.get_error(messages, status)["payload"]
+                self.assertEqual(error["code"], "conflict")
+                self.assertEqual(error["playbackContextId"], "context-broadcast-source")
+                for field in ("Epoch", "Version", "ControlVersion", "QueueRevision"):
+                    self.assertEqual(
+                        error["current" + field], source[field[0].lower() + field[1:]]
+                    )
+                self.assertEqual(getPlaybackContextState("context-broadcast-source"), source)
+                self.assertEqual(getPlaybackHandoff("active-handoff")["status"], status)
+                self.assertEqual(db.EmoBroadcast.select().count(), 0)
+                self.assertEqual(db.EmoBroadcastFence.select().count(), 0)
+                self.assertFalse(
+                    any(m["action"] == "broadcast.start" for m in self.get_messages(other))
+                )
 
-        source_generation = get_state().get_current_physical_generation(
-            "alice",
-            "authority-1",
-            "device:authority-1",
+    def test_broadcast_start_rejects_handoff_target_before_persisting_rows(self) -> None:
+        _, target, controller = self.connect_broadcast_devices()
+        other = self._additional_player("other", state="playing")
+        eligible = self._additional_player("eligible")
+        self.report_strict_playback_context(
+            other, "other-playing", "context-other", "device:other"
         )
-        source_context = getPlaybackContextState("context-broadcast-source")
-        db.EmoPlaybackHandoff.create(
-            handoff_id="handoff-source-only-matrix",
-            playback_context_id="context-broadcast-source",
-            user_name="alice",
-            source_client_id=source_generation["clientId"],
-            source_device_session_id=source_generation["deviceSessionId"],
-            source_connection_nonce=source_generation["connectionNonce"],
-            source_connection_epoch=source_generation["connectionEpoch"],
-            target_client_id="unselected-target",
-            target_device_session_id="device:unselected-target",
-            target_connection_nonce="unselected-target-nonce",
-            target_connection_epoch=1,
-            status="preparing",
-            base_control_version=source_context["controlVersion"],
-            context_epoch=source_context["epoch"],
-            provisional_control_version=source_context["controlVersion"] + 1,
-            snapshot_json=json.dumps({
-                "completeExpiresAtMs": int(time.time() * 1000) + 10000,
-            }),
-        )
-
-        accepted = self.get_ack(
-            self.start_strict_broadcast(
-                controller,
-                participants=["participant-1"],
-                request_id="broadcast-source-handoff-source-matrix",
-                intent_id="broadcast-source-handoff-source-matrix",
-            ),
-            "broadcast-source-handoff-source-matrix",
-        )
-        self.assertEqual(accepted["payload"]["participants"], ["participant-1"])
-        self.assertEqual(
-            getPlaybackContextState("context-broadcast-source")["authorityClientId"],
-            "authority-1",
-        )
-        db.EmoPlaybackHandoff.update(status="failed").where(
-            db.EmoPlaybackHandoff.handoff_id == "handoff-source-only-matrix"
-        ).execute()
-
-    def test_broadcast_start_rejects_handoff_target_before_persisting_rows(self):
-        _authority, _participant, controller = self.connect_broadcast_devices()
-        self.create_raced_handoff("handoff-participant-target-matrix")
+        self.create_raced_handoff("another-handoff")
         before = getPlaybackContextState("context-participant-original")
-
         messages = self.start_strict_broadcast(
             controller,
-            request_id="broadcast-handoff-target-matrix",
-            intent_id="broadcast-handoff-target-matrix",
+            playbackContextId="context-other",
             participants=["participant-1"],
         )
-        error = self.get_error(messages, "broadcast-handoff-target-matrix")
-        self.assertEqual(error["payload"]["code"], "conflict")
         self.assertEqual(
-            getPlaybackContextState("context-participant-original"),
-            before,
+            self.get_error(messages, "broadcast-start-1")["payload"]["code"], "bad_request"
         )
         self.assertEqual(db.EmoBroadcast.select().count(), 0)
         self.assertEqual(db.EmoBroadcastFence.select().count(), 0)
+
+        messages = self.start_strict_broadcast(
+            controller,
+            request_id="mixed-start",
+            intent_id="mixed-intent",
+            playbackContextId="context-other",
+            participants=["participant-1", "eligible"],
+        )
+        ack = self.get_ack(messages, "mixed-start")["payload"]
+        self.assertEqual(ack["participants"], ["eligible"])
+        self.assertEqual(ack["skippedClientIds"], ["participant-1"])
+        self.assertEqual(
+            self._push(self.get_messages(eligible))["payload"]["participants"], ["eligible"]
+        )
+        self.assertFalse(
+            any(m["action"] == "broadcast.start" for m in self.get_messages(target))
+        )
+        self.assertEqual(getPlaybackContextState("context-participant-original"), before)
+        self.assertEqual(getPlaybackHandoff("another-handoff")["status"], "preparing")
 
     def test_restore_pending_ensure_is_cached_without_side_effects(self):
         authority, participant, controller = self.connect_broadcast_devices()
