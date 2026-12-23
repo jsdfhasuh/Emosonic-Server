@@ -5,10 +5,18 @@
 #
 # Distributed under terms of the GNU AGPLv3 license.
 
+from __future__ import annotations
+
 from collections import OrderedDict
 from datetime import datetime
+from functools import lru_cache, reduce
 import logging
+from operator import or_
+import re
+
 from flask import request
+from opencc import OpenCC
+from peewee import Expression, Field
 
 from ..db import Folder, Track, Artist, Album
 
@@ -17,6 +25,24 @@ from .exceptions import MissingParameter
 
 
 logger = logging.getLogger(__name__)
+_HAN = re.compile(r"[\u3400-\u9fff\uf900-\ufaff]")
+
+
+@lru_cache(maxsize=2)
+def _converter(direction: str) -> OpenCC:
+    return OpenCC(direction)
+
+
+def _search_terms(query: str) -> tuple[str, ...]:
+    if not _HAN.search(query):
+        return (query,)
+    simplified = _converter("t2s").convert(query)
+    traditional = _converter("s2t").convert(simplified)
+    return tuple(dict.fromkeys((query, simplified, traditional)))
+
+
+def _matches(field: Field, terms: tuple[str, ...]) -> Expression:
+    return reduce(or_, (field.contains(term) for term in terms))
 
 
 @api_routing("/search")
@@ -37,26 +63,27 @@ def old_search():
             Folder.select()
             .join(Child, on=Child.parent == Folder.id)
             .join(Track, on=Track.folder == Child.id)
-            .where(Folder.name.contains(artist), Folder.created > min_date)
+            .where(_matches(Folder.name, _search_terms(artist)), Folder.created > min_date)
             .distinct()
         )
     elif album:
         query = (
             Folder.select()
             .join(Track, on=Track.folder)
-            .where(Folder.name.contains(album), Folder.created > min_date)
+            .where(_matches(Folder.name, _search_terms(album)), Folder.created > min_date)
             .distinct()
         )
     elif title:
         query = Track.select().where(
-            Track.title.contains(title), Track.created > min_date
+            _matches(Track.title, _search_terms(title)), Track.created > min_date
         )
     elif anyf:
+        terms = _search_terms(anyf)
         folders = Folder.select().where(
-            Folder.name.contains(anyf), Folder.created > min_date
+            _matches(Folder.name, terms), Folder.created > min_date
         )
         tracks = Track.select().where(
-            Track.title.contains(anyf), Track.created > min_date
+            _matches(Track.title, terms), Track.created > min_date
         )
         res = folders[offset : offset + count]
         fcount = folders.count()
@@ -102,7 +129,7 @@ def old_search():
 
 @api_routing("/search2")
 def new_search():
-    query = request.values["query"]
+    terms = _search_terms(request.values["query"])
     (
         artist_count,
         artist_offset,
@@ -137,16 +164,16 @@ def new_search():
         Folder.select()
         .join(Child, on=Child.parent == Folder.id)
         .join(Track, on=Track.folder == Child.id)
-        .where(Folder.name.contains(query))
+        .where(_matches(Folder.name, terms))
         .distinct()
     )
     albums = (
         Folder.select()
         .join(Track, on=Track.folder)
-        .where(Folder.name.contains(query))
+        .where(_matches(Folder.name, terms))
         .distinct()
     )
-    songs = Track.select().where(Track.title.contains(query))
+    songs = Track.select().where(_matches(Track.title, terms))
 
     if root is not None:
         artists = artists.where(Track.root_folder == root)
@@ -208,11 +235,12 @@ def search_id3():
         albums = Album.select()
         songs = Track.select().order_by(Track.created.desc())
     else:
-        artists = Artist.select().where(Artist.name.contains(query))
-        albums = Album.select().where(Album.name.contains(query))
+        terms = _search_terms(query)
+        artists = Artist.select().where(_matches(Artist.name, terms))
+        albums = Album.select().where(_matches(Album.name, terms))
         songs = (
             Track.select()
-            .where(Track.title.contains(query))
+            .where(_matches(Track.title, terms))
             .order_by(Track.created.desc())
         )
     logger.debug(

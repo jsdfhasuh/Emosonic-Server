@@ -305,6 +305,37 @@ class SearchTestCase(ApiTestBase):
 
     # Almost identical as above. Test dataset (and tests) should probably be changed
     # to have folders that don't share names with artists or albums
+    def test_chinese_song_search(self) -> None:
+        titles = ["葡萄成熟時", "葡萄成熟时 (Live)"]
+        for song, title in zip(Track.select().limit(2), titles):
+            song.title = title
+            song.save()
+
+        for query in ("葡萄成熟时", "葡萄成熟時"):
+            for endpoint, key, tag in (
+                ("search", "title", "searchResult"),
+                ("search2", "query", "searchResult2"),
+                ("search3", "query", "searchResult3"),
+            ):
+                with self.subTest(endpoint=endpoint, query=query):
+                    _, results = self._make_request(endpoint, {key: query}, tag=tag)
+                    self.assertCountEqual([item.get("title") for item in results], titles)
+
+        _, page = self._make_request(
+            "search3", {"query": "葡萄成熟时", "songOffset": 1, "songCount": 1},
+            tag="searchResult3",
+        )
+        self.assertEqual(len(page), 1)
+
+    def test_chinese_artist_and_album_search(self) -> None:
+        Artist.update(name="陈奕迅").where(Artist.name == "Artist").execute()
+        Album.update(name="陳奕迅精選").where(Album.name == "AAlbum").execute()
+        for query in ("陈奕迅", "陳奕迅"):
+            _, results = self._make_request("search3", {"query": query}, tag="searchResult3")
+            self.assertCountEqual(
+                [item.get("name") for item in results], ["陈奕迅", "陳奕迅精選"]
+            )
+
     def test_search3(self):
         # invalid parameters
         self._make_request("search3", {"query": "a", "artistCount": "string"}, error=0)
