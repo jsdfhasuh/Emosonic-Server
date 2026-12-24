@@ -1090,7 +1090,11 @@ def _serialize_strict_playback_context_mutation(function):
                 requireFollowSafetyLeaseResourceAvailable(
                     playback_context_id=playback_context_id,
                 )
-                if function.__name__ != "applyStrictPlaybackUpdate":
+                # Source feedback and authoritative queue sync check the
+                # frozen connection inside the same transaction as the write.
+                if function.__name__ not in {
+                    "applyStrictPlaybackUpdate", "mutateStrictPlaybackContextQueue",
+                }:
                     allowed_handoff_id = None
                     if function.__name__ == "createStrictPlaybackHandoff" and args:
                         handoff = args[0]
@@ -5708,6 +5712,7 @@ def mutateStrictPlaybackContextQueue(
     connection_nonce=None,
     post_mutation_hook=None,
     waiting_broadcast=None,
+    connection_epoch=None,
 ):
     queue_song_ids = list(queue_song_ids)
     open_connection(reuse=True)
@@ -5810,6 +5815,24 @@ def mutateStrictPlaybackContextQueue(
                         "across a pending control"
                     )
 
+            handoff_settlement = None
+            handoff, role = _active_handoff_for_context(playback_context_id, user_name)
+            if handoff is not None:
+                _require_handoff_generation(handoff)
+                source_changed = (
+                    control_changed or previous_queue != queue_song_ids
+                    or (record.state in ("paused", "stopped") and position_changed)
+                )
+                if (
+                    role != "source" or not source_changed
+                    or not _handoff_generation_matches(
+                        handoff, "source", user_name, authority_client_id,
+                        authority_device_session_id, connection_nonce, connection_epoch,
+                    )
+                ):
+                    _raise_handoff_fence(handoff, playback_context_id)
+                handoff_settlement = _settle_handoff_source_changed(handoff)
+
             record.queue_json = json.dumps(queue_song_ids, ensure_ascii=True)
             record.current_index = next_index or 0
             record.track_id = next_track
@@ -5868,6 +5891,8 @@ def mutateStrictPlaybackContextQueue(
                     ),
                 )
             result = _playback_context_payload(record)
+            if handoff_settlement is not None:
+                result["_handoffSettlement"] = handoff_settlement
             if post_mutation_hook is not None:
                 result["_broadcastMutation"] = post_mutation_hook(
                     record,

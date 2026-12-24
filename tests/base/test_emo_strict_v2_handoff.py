@@ -18,6 +18,7 @@ from supysonic.emo.ws import (
     strict_request_cache,
 )
 from supysonic.emo.ws_store import (
+    PlaybackContextHandoffBarrierError,
     failActivePlaybackHandoffsForRestart,
     getActivePlaybackHandoffs,
     getDevicePlaybackStates,
@@ -25,6 +26,7 @@ from supysonic.emo.ws_store import (
     getPlaybackHandoff,
     getPlaybackHandoffByRequest,
     listPlaybackContexts,
+    mutateStrictPlaybackContextQueue,
 )
 from supysonic.emo.ws_state import get_state
 
@@ -97,7 +99,7 @@ class StrictV2HandoffTestCase(EmoWebSocketTestCase):
         )
 
     def connect_handoff_devices(
-        self,
+        self, *, cold_paused: bool = False,
     ) -> Tuple[SocketIOTestClient, SocketIOTestClient, SocketIOTestClient]:
         source = self.connect_device(
             "alice",
@@ -138,8 +140,8 @@ class StrictV2HandoffTestCase(EmoWebSocketTestCase):
             playback_context_id="context-handoff-1",
             device_session_id="device:source-1",
             queue_song_ids=["song-1", "song-2"],
-            position_ms=1200,
-            state="playing",
+            position_ms=74000 if cold_paused else 1200,
+            state="paused" if cold_paused else "playing",
         )
         self.ensure_playback_context(
             target,
@@ -150,15 +152,16 @@ class StrictV2HandoffTestCase(EmoWebSocketTestCase):
             position_ms=0,
             state="idle",
         )
-        self.report_strict_playback_context(
-            source,
-            "source-state-handoff-1",
-            "context-handoff-1",
-            "device:source-1",
-            state="playing",
-            position_ms=1200,
-            client_seq=1,
-        )
+        if not cold_paused:
+            self.report_strict_playback_context(
+                source,
+                "source-state-handoff-1",
+                "context-handoff-1",
+                "device:source-1",
+                state="playing",
+                position_ms=1200,
+                client_seq=1,
+            )
         for client in (source, target, controller):
             self.get_messages(client)
         return source, target, controller
@@ -253,7 +256,7 @@ class StrictV2HandoffTestCase(EmoWebSocketTestCase):
         self.assertEqual(prepare["payload"]["positionMs"], position_ms)
         return source, target, ack
 
-    def _static_commit(self, target, ack: dict) -> dict:
+    def _static_ready(self, target, ack: dict):
         target.emit("message", {
             "type": "event", "action": "playback.ready", "requestId": "static-ready",
             "payload": {
@@ -262,7 +265,175 @@ class StrictV2HandoffTestCase(EmoWebSocketTestCase):
                 "ready": True,
             },
         }, namespace="/emo")
-        return next(m for m in self.get_messages(target) if m["action"] == "player.play")
+        return self.get_messages(target)
+
+    def _static_commit(self, target, ack: dict) -> dict:
+        return next(m for m in self._static_ready(target, ack) if m["action"] == "player.play")
+
+    def test_r21_pause_at_track_end_does_not_commit(self):
+        _, target, ack = self._start_static_handoff("paused", 74000)
+        with mock.patch.object(emo_ws, "getTrackDurationMs", return_value=74000):
+            messages = self._static_ready(target, ack)
+        self.assertFalse(any(m["action"] == "player.play" for m in messages))
+        self.assertEqual(getPlaybackHandoff(ack["handoffId"])["errorCode"], "source_changed")
+
+    def test_r21_queue_sync_cannot_reuse_a_previous_pause_as_feedback(self):
+        source, target, controller = self.connect_handoff_devices(cold_paused=True)
+        self.report_strict_playback_context(
+            source, "initial-pause", "context-handoff-1", "device:source-1",
+            state="paused", position_ms=74000, client_seq=1,
+        )
+        source.emit("message", {
+            "type": "state", "action": "queue.context.sync", "requestId": "new-track",
+            "payload": {
+                "playbackContextId": "context-handoff-1", "deviceSessionId": "device:source-1",
+                "queueSongIds": ["song-1", "song-2"], "currentIndex": 1, "positionMs": 3000,
+                "positionSampledAtServerMs": emo_ws._server_time_ms(),
+                "baseQueueRevision": 1, "baseControlVersion": 1,
+            },
+        }, namespace="/emo")
+        self.get_ack(self.get_messages(source), "new-track")
+        before = self.start_handoff(controller, "queue-only", base_control_version=2)
+        self.assertEqual(self.get_error(before, "queue-only")["payload"]["code"], "conflict")
+        self.assertFalse(any(m["action"] == "playback.prepare" for m in self.get_messages(target)))
+        self.report_strict_playback_context(
+            source, "new-pause", "context-handoff-1", "device:source-1",
+            state="paused", position_ms=3000, client_seq=2,
+        )
+        self.get_ack(self.start_handoff(controller, "confirmed", base_control_version=2), "confirmed")
+
+    def test_r21_pause_in_future_is_not_a_valid_source(self):
+        source, target, controller = self.connect_handoff_devices(cold_paused=True)
+        now = emo_ws._server_time_ms()
+        with mock.patch.object(emo_ws, "_server_time_ms", return_value=now):
+            self.report_strict_playback_context(
+                source, "future", "context-handoff-1", "device:source-1",
+                state="paused", position_ms=74000, client_seq=1, sampled_at_server_ms=now + 51,
+            )
+            error = self.get_error(self.start_handoff(controller), "handoff-start-1")
+        self.assertEqual(error["payload"]["code"], "conflict")
+        self.assertFalse(any(m["action"] == "playback.prepare" for m in self.get_messages(target)))
+
+    def _assert_static_track_change_wins(self, *, committed: bool, clear: bool = False):
+        source, target, ack = self._start_static_handoff("paused", 74000)
+        commit = self._static_commit(target, ack) if committed else None
+        context = getPlaybackContextState("context-handoff-1")
+        selection = {"queueSongIds": []} if clear else {
+            "queueSongIds": context["queueSongIds"], "currentIndex": 1,
+        }
+        source.emit("message", {
+            "type": "state", "action": "queue.context.sync", "requestId": "skip",
+            "payload": {
+                "playbackContextId": "context-handoff-1", "deviceSessionId": "device:source-1",
+                **selection, "positionMs": 0,
+                "positionSampledAtServerMs": emo_ws._server_time_ms(),
+                "baseQueueRevision": context["queueRevision"], "baseControlVersion": context["controlVersion"],
+            },
+        }, namespace="/emo")
+        self.get_ack(self.get_messages(source), "skip")
+        cancellations = [
+            m["payload"]["handoffId"] for m in self.get_messages(target)
+            if m["action"] == "playback.handoff.cancel"
+        ]
+        self.assertEqual(cancellations, [ack["handoffId"]])
+        if commit is not None:
+            self.complete_handoff(target, ack["handoffId"], commit, "skip-late")
+        self.assertEqual(getPlaybackHandoff(ack["handoffId"])["errorCode"], "source_changed")
+        updated = getPlaybackContextState("context-handoff-1")
+        self.assertEqual(updated["authorityClientId"], "source-1")
+        if clear:
+            self.assertEqual(updated["queueSongIds"], [])
+            self.assertEqual(updated["state"], "idle")
+        else:
+            self.assertEqual(updated["trackId"], "song-2")
+
+    def test_r21_track_change_during_prepare(self):
+        self._assert_static_track_change_wins(committed=False)
+
+    def test_r21_track_change_after_commit(self):
+        self._assert_static_track_change_wins(committed=True)
+
+    def test_r21_clear_after_commit(self):
+        self._assert_static_track_change_wins(committed=True, clear=True)
+
+    def test_r21_stale_source_and_standby_queue_updates_cannot_abort_handoff(self):
+        _, target, ack = self._start_static_handoff("paused", 74000)
+        for context_id, client_id in (
+            ("context-handoff-1", "source-1"),
+            ("context-handoff-target-idle", "target-1"),
+        ):
+            before = getPlaybackContextState(context_id)
+            generation = get_state().get_current_physical_generation(
+                "alice", client_id, "device:" + client_id,
+            )
+            with self.assertRaises(PlaybackContextHandoffBarrierError):
+                mutateStrictPlaybackContextQueue(
+                    context_id, "alice", client_id, "device:" + client_id,
+                    ["unrelated-song"], 0, 0, before["queueRevision"], before["controlVersion"],
+                    connection_nonce="stale" if client_id == "source-1" else generation["connectionNonce"],
+                    connection_epoch=generation["connectionEpoch"],
+                )
+            self.assertEqual(getPlaybackContextState(context_id), before)
+        self.assertEqual(getPlaybackHandoff(ack["handoffId"])["status"], "preparing")
+        self.assertEqual(self._static_commit(target, ack)["payload"]["positionMs"], 74000)
+
+    def test_r21_cold_pause_requires_first_update_on_current_connection(self):
+        source, target, controller = self.connect_handoff_devices(cold_paused=True)
+        initial = self.start_handoff(controller, "snapshot-only")
+        self.assertEqual(self.get_error(initial, "snapshot-only")["payload"]["code"], "conflict")
+        self.assertFalse(any(m["action"] == "playback.prepare" for m in self.get_messages(target)))
+        self.report_strict_playback_context(
+            source, "cold-pause", "context-handoff-1", "device:source-1",
+            state="paused", position_ms=74000, playback_rate=1.25, client_seq=1,
+        )
+        feedback, = getDevicePlaybackStates("context-handoff-1")
+        self.assertEqual(feedback["clientSeq"], 1)
+        self.assertEqual(feedback["state"], "paused")
+        self.assertEqual(feedback["positionMs"], 74000)
+        self.assertEqual(feedback["appliedControlVersion"], 1)
+        ack = self.get_ack(self.start_handoff(controller), "handoff-start-1")["payload"]
+        prepare = next(m for m in self.get_messages(target) if m["action"] == "playback.prepare")
+        self.assertEqual(prepare["payload"]["positionMs"], 74000)
+        commit = self._static_commit(target, ack)
+        self.assertEqual(commit["payload"]["positionMs"], 74000)
+        self.assertEqual(commit["payload"]["playbackRate"], 1.25)
+        sample = commit["payload"]["effectiveAtServerMs"] + 400
+        self.complete_handoff(
+            target, ack["handoffId"], commit, "cold-complete", position_ms=74500,
+            overrides={"positionSampledAtServerMs": sample}, server_received_at_ms=sample,
+        )
+        self.assertEqual(getPlaybackHandoff(ack["handoffId"])["status"], "completed")
+        self.assertEqual(getPlaybackContextState("context-handoff-1")["authorityClientId"], "target-1")
+
+    def test_r21_resume_during_prepare_invalidates_pause(self):
+        source, _, ack = self._start_static_handoff("paused", 74000)
+        self.report_strict_playback_context(
+            source, "resume", "context-handoff-1", "device:source-1",
+            state="playing", position_ms=74000, client_seq=3,
+        )
+        self.assertEqual(getPlaybackHandoff(ack["handoffId"])["errorCode"], "source_changed")
+
+    def test_r21_resume_after_commit_invalidates_late_proof(self):
+        source, target, ack = self._start_static_handoff("paused", 74000)
+        commit = self._static_commit(target, ack)
+        self.report_strict_playback_context(
+            source, "resume", "context-handoff-1", "device:source-1",
+            state="playing", position_ms=74000, client_seq=3,
+        )
+        self.complete_handoff(target, ack["handoffId"], commit, "resume-late")
+        self.assertEqual(getPlaybackHandoff(ack["handoffId"])["errorCode"], "source_changed")
+        self.assertEqual(getPlaybackContextState("context-handoff-1")["authorityClientId"], "source-1")
+
+    def test_r21_source_disconnect_after_commit_cancels_static_handoff(self):
+        source, target, ack = self._start_static_handoff("paused", 74000)
+        commit = self._static_commit(target, ack)
+        source.disconnect(namespace="/emo")
+        self.clients.remove(source)
+        self.complete_handoff(target, ack["handoffId"], commit, "disconnected-late")
+        handoff = getPlaybackHandoff(ack["handoffId"])
+        self.assertEqual(handoff["status"], "cancelled")
+        self.assertEqual(handoff["errorCode"], "source_disconnected")
+        self.assertEqual(getPlaybackContextState("context-handoff-1")["authorityClientId"], "source-1")
 
     def test_r21_long_pause_is_frozen_through_commit_and_complete(self):
         source, target, ack = self._start_static_handoff("paused", 74000)
