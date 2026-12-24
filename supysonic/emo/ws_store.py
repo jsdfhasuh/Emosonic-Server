@@ -572,6 +572,10 @@ _HANDOFF_PROVISIONAL_SNAPSHOT_FIELDS = (
 )
 
 
+def _handoff_position_changed(state: str, old_ms: int, new_ms: int) -> bool:
+    return new_ms < old_ms if state == "playing" else new_ms != old_ms
+
+
 def _handoff_source_changed_before_commit(
     handoff_record,
     context_record,
@@ -616,7 +620,9 @@ def _handoff_source_changed_before_commit(
         or source_device.get("state") != snapshot.get("state")
         or source_device.get("playbackRate", 1.0)
         != snapshot.get("playbackRate", 1.0)
-        or source_device.get("positionMs", 0) < snapshot.get("positionMs", 0)
+        or _handoff_position_changed(
+            snapshot["state"], snapshot["positionMs"], source_device["positionMs"]
+        )
         or source_device.get("positionSampledAtServerMs", 0)
         < snapshot.get("positionSampledAtServerMs", 0)
     ):
@@ -910,7 +916,9 @@ def _handoff_source_update_changes_actual(record, payload, existing=None):
         payload.get("trackId") != expected_track_id
         or payload.get("state") != expected_state
         or payload.get("playbackRate", 1.0) != expected_rate
-        or payload.get("positionMs", 0) < expected_position_ms
+        or _handoff_position_changed(
+            expected_state, expected_position_ms, payload.get("positionMs", 0)
+        )
         or payload.get("positionSampledAtServerMs", 0) < expected_sample_ms
     )
 
@@ -7333,12 +7341,14 @@ def commitStrictPlaybackHandoff(
                 source_device_record
             )
             try:
-                projected_position_ms = projectBroadcastPositionMs(
-                    source_device["positionMs"],
-                    source_device["positionSampledAtServerMs"],
-                    effective_at_server_ms,
-                    source_device["playbackRate"],
-                )
+                projected_position_ms = source_device["positionMs"]
+                if source_device["state"] == "playing":
+                    projected_position_ms = projectBroadcastPositionMs(
+                        projected_position_ms,
+                        source_device["positionSampledAtServerMs"],
+                        effective_at_server_ms,
+                        source_device["playbackRate"],
+                    )
             except ValueError:
                 _fail_handoff_source_changed(record)
                 return serializePlaybackHandoff(record), True

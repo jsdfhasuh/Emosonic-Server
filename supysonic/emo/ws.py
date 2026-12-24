@@ -2004,7 +2004,7 @@ def _strict_registration_ack_fields(client: dict, session_info: dict) -> dict:
     fields = {
         "negotiatedCapabilities": dict(client["capabilities"]),
         "strictV2": get_strict_v2_registration_metadata(
-            (session_info or {}).get("connectionNonce"), handoff_restore=restore
+            (session_info or {}).get("connectionNonce")
         ),
     }
     if restore:
@@ -9277,6 +9277,7 @@ def _handle_handoff_start(
             context,
             source_fact,
             now_ms=_server_time_ms(),
+            require_playing=False,
             has_unsettled_controls=bool(
                 listPendingPlaybackControlTransactions(
                     playback_context_id,

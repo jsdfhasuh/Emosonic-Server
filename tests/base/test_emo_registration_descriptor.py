@@ -27,6 +27,7 @@ class EmoRegistrationDescriptorTestCase(unittest.TestCase):
             "payload": {
                 "clientId": "phone-1",
                 "deviceSessionId": "device:phone-1",
+                "protocolVersion": "2.11.0",
                 "deviceName": "Alice phone",
                 "roles": ["player", "controller"],
                 "capabilities": {
@@ -78,19 +79,30 @@ class EmoRegistrationDescriptorTestCase(unittest.TestCase):
     def test_descriptor_accepts_a_strict_registration_request(self):
         self.assertTrue(self.validator.is_valid(self._strict_register_request()))
 
-    def test_restore_registration_is_optional_and_versioned_only_for_its_recipient(self):
+    def test_r21_is_mandatory_regardless_of_optional_restore(self):
         request = self._strict_register_request()
         request["payload"]["handoffRestoreVersion"] = 1
         self.assertTrue(self.validator.is_valid(request))
+        request["payload"]["roles"] = ["controller"]
+        self.assertFalse(self.validator.is_valid(request))
+        request["payload"]["roles"] = ["player"]
         request["payload"]["handoffRestoreVersion"] = True
         self.assertFalse(self.validator.is_valid(request))
         ack = self._strict_register_ack()
         ack["payload"]["handoffRestoreVersion"] = 1
-        self.assertFalse(self.validator.is_valid(ack))
-        ack["payload"]["strictV2"] = get_strict_v2_registration_metadata("speaker-session", handoff_restore=True)
         self.assertTrue(self.validator.is_valid(ack))
-        del ack["payload"]["handoffRestoreVersion"]
+        ack["payload"]["negotiatedCapabilities"]["playbackPrepare"] = False
         self.assertFalse(self.validator.is_valid(ack))
+        del ack["payload"]["handoffRestoreVersion"]
+        self.assertTrue(self.validator.is_valid(ack))
+        request = self._strict_register_request()
+        del request["payload"]["protocolVersion"]
+        self.assertFalse(self.validator.is_valid(request))
+        for version in ("2.9.0", "2.10.0", "2.12.0", 211):
+            request["payload"]["protocolVersion"] = version
+            ack["payload"]["strictV2"]["protocolVersion"] = version
+            self.assertFalse(self.validator.is_valid(request))
+            self.assertFalse(self.validator.is_valid(ack))
 
     def test_descriptor_accepts_optional_finite_request_timestamp(self):
         for timestamp in (1, 1.5):

@@ -85,6 +85,7 @@ class StrictV2HandoffTestCase(EmoWebSocketTestCase):
             {
                 "clientId": client_id,
                 "deviceSessionId": device_session_id,
+                "protocolVersion": "2.11.0",
                 "deviceName": client_id,
                 "roles": ["player"],
                 "capabilities": {
@@ -239,6 +240,62 @@ class StrictV2HandoffTestCase(EmoWebSocketTestCase):
                 namespace="/emo",
             )
         return self.get_messages(target)
+
+    def _start_static_handoff(self, state: str, position_ms: int):
+        source, target, controller = self.connect_handoff_devices()
+        self.report_strict_playback_context(
+            source, "static-source", "context-handoff-1", "device:source-1",
+            state=state, position_ms=position_ms, client_seq=2,
+        )
+        with mock.patch.object(emo_ws, "_server_time_ms", return_value=emo_ws._server_time_ms() + 601000):
+            ack = self.get_ack(self.start_handoff(controller), "handoff-start-1")["payload"]
+        prepare = next(m for m in self.get_messages(target) if m["action"] == "playback.prepare")
+        self.assertEqual(prepare["payload"]["positionMs"], position_ms)
+        return source, target, ack
+
+    def _static_commit(self, target, ack: dict) -> dict:
+        target.emit("message", {
+            "type": "event", "action": "playback.ready", "requestId": "static-ready",
+            "payload": {
+                "playbackContextId": "context-handoff-1", "handoffId": ack["handoffId"],
+                "prepareId": ack["prepareId"], "deviceSessionId": "device:target-1",
+                "ready": True,
+            },
+        }, namespace="/emo")
+        return next(m for m in self.get_messages(target) if m["action"] == "player.play")
+
+    def test_r21_long_pause_is_frozen_through_commit_and_complete(self):
+        source, target, ack = self._start_static_handoff("paused", 74000)
+        self.report_strict_playback_context(
+            source, "repeat", "context-handoff-1", "device:source-1",
+            state="paused", position_ms=74000, client_seq=3,
+        )
+        commit = self._static_commit(target, ack)
+        self.assertEqual(commit["payload"]["positionMs"], 74000)
+        self.complete_handoff(target, ack["handoffId"], commit, "static-complete")
+        self.assertEqual(getPlaybackHandoff(ack["handoffId"])["status"], "completed")
+
+    def test_r21_stopped_zero_is_frozen(self):
+        _, target, ack = self._start_static_handoff("stopped", 0)
+        self.assertEqual(self._static_commit(target, ack)["payload"]["positionMs"], 0)
+
+    def test_r21_seek_forward_before_commit_invalidates_pause(self):
+        source, _, ack = self._start_static_handoff("paused", 74000)
+        self.report_strict_playback_context(
+            source, "seek-forward", "context-handoff-1", "device:source-1",
+            state="paused", position_ms=75000, client_seq=3,
+        )
+        self.assertEqual(getPlaybackHandoff(ack["handoffId"])["errorCode"], "source_changed")
+
+    def test_r21_seek_after_commit_invalidates_late_proof(self):
+        source, target, ack = self._start_static_handoff("paused", 74000)
+        commit = self._static_commit(target, ack)
+        self.report_strict_playback_context(
+            source, "seek-back", "context-handoff-1", "device:source-1",
+            state="paused", position_ms=72000, client_seq=3,
+        )
+        self.complete_handoff(target, ack["handoffId"], commit, "static-late")
+        self.assertEqual(getPlaybackHandoff(ack["handoffId"])["errorCode"], "source_changed")
 
     def test_success_uses_strict_settlement_schema_and_atomic_authority_switch(self):
         source, target, controller = self.connect_handoff_devices()
@@ -973,7 +1030,7 @@ class StrictV2HandoffTestCase(EmoWebSocketTestCase):
                              "playbackPrepare": True},
         })
         ack = self.get_ack(registration, "register-desktop")["payload"]
-        self.assertEqual(ack["strictV2"]["protocolVersion"], "2.10.0")
+        self.assertEqual(ack["strictV2"]["protocolVersion"], "2.11.0")
         self.assertEqual(ack["handoffRestoreVersion"], 1)
         for i in range(3):
             target.emit("message", {

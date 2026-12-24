@@ -1,6 +1,6 @@
 # EmoSonic strict-v2 服务端联调变更说明
 
-> 更新日期：2026-07-16
+> 更新日期：2026-12-24
 > 面向：Flutter / Web / 桌面客户端工程师
 > 范围：Socket.IO namespace `/emo`、事件名 `message` 的 strict-v2 握手和 PlaybackContext v2。
 
@@ -10,11 +10,8 @@
 
 ## 1. 兼容性结论
 
-- legacy 注册（未声明 `playbackContextV2: true`）保持原有兼容行为。
-- strict-v2 注册现在是 fail-closed：字段不完整会收到 `system.error`，不会得到 strict
-  metadata，也不能继续 strict-v2 会话。
-- 已按 strict-v2 契约实现的客户端不需要降级；应按本文的完整 `device.register` payload
-  注册。
+- 所有接入端同步升级到 [r21](../specs/emosonic_strict_v2_r21.md)。请求的 `payload.protocolVersion` 和注册回执的 `payload.strictV2.protocolVersion` 必须均为 `2.11.0`。
+- 缺失或畸形版本返回 `bad_request`，其他合法版本返回 `not_supported`。客户端不得降级重试。
 
 ## 2. `auth.login`：浏览器 OTP 与 ACK 关联
 
@@ -56,6 +53,7 @@ Flask session 就忽略 `u/p`”的例外。OTP 只保存摘要、短期有效�
   "payload": {
     "clientId": "phone-1",
     "deviceSessionId": "device:phone-1",
+    "protocolVersion": "2.11.0",
     "deviceName": "Alice phone",
     "roles": ["player", "controller"],
     "capabilities": {
@@ -79,8 +77,8 @@ Flask session 就忽略 `u/p`”的例外。OTP 只保存摘要、短期有效�
 - `clientId`、`deviceSessionId`、`deviceName` 必须是非空字符串；
 - `roles` 必须是非空数组，只能包含 `player`、`controller`，且不得重复。客户端可以声明其中
   一个角色或同时声明两个；同时声明时服务端规范化为 `player`、`controller` 顺序；
-- 基础 9 个 capability 必须全部存在且均为 JSON boolean；`2.3.0` negotiated reconnect 可增加
-  可选 boolean `remoteVolumeControl`，probe 继续允许基础 9 字段；
+- 包括 `remoteVolumeControl` 在内的十个 capability 必须全部存在且均为 JSON boolean。
+- 具备持久恢复能力的播放器可额外声明 `handoffRestoreVersion: 1`。该字段独立于协议版本，纯控制器不声明。
 - strict payload 不得带 `sessionId`；
 - `alias` 若提供，必须是非空字符串。
 
@@ -128,7 +126,7 @@ Flask session 就忽略 `u/p`”的例外。OTP 只保存摘要、短期有效�
       "remoteVolumeControl": true
     },
     "strictV2": {
-      "protocolVersion": "2.3.0",
+      "protocolVersion": "2.11.0",
       "schemaHash": "0000000000000000000000000000000000000000000000000000000000000000",
       "serverBuildCommit": "0000000000000000000000000000000000000000",
       "connectionNonce": "example-physical-socket-nonce",

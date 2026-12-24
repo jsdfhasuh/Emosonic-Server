@@ -14,9 +14,9 @@ from typing import Dict, Mapping, Sequence
 
 
 FROZEN_CONTRACT_SHA256 = (
-    "eb29368b2ba618e4b43da37b9f12b230772682d233314f927f3ee51c0eb730a1"
+    "fd425dfe556585e30ff5f654a5370394ac500d0fd3cef635b880ba0b0b59c910"
 )
-FROZEN_PROTOCOL_VERSION = "2.9.0"
+FROZEN_PROTOCOL_VERSION = "2.11.0"
 PACKAGE_FILES = (
     "supysonic/emo/strict_v2_conformance.json",
     "supysonic/emo/strict_v2_registration_descriptor.json",

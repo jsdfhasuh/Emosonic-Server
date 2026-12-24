@@ -196,6 +196,7 @@
       this.socket = null;
       this.state = 'disconnected';
       this.registration = cloneJson(this.options.registration || {});
+      this.registration.protocolVersion = '2.11.0';
       this.pending = new Map();
       this.settled = new Map();
       this.settledLimit = Number.isInteger(this.options.settledLimit)
@@ -346,15 +347,7 @@
         this.userName = credential.userName;
         this._notifyState('authenticated');
         this._notifyState('registering');
-        try {
-          await this.request('device.register', this.registration, { allowBeforeReady: true });
-        } catch (error) {
-          if (generation !== this.bootstrapGeneration) return;
-          if (this.registration.handoffRestoreVersion !== 1 || error.code !== 'bad_request') throw error;
-          const legacy = { ...this.registration };
-          delete legacy.handoffRestoreVersion;
-          await this.request('device.register', legacy, { allowBeforeReady: true });
-        }
+        await this.request('device.register', this.registration, { allowBeforeReady: true });
         if (generation !== this.bootstrapGeneration) return;
         this._notifyState('registered', {
           metadata: this.metadata,
@@ -492,14 +485,7 @@
         throw new StrictProtocolError('Registration ACK strictV2 metadata shape is not closed');
       }
       const version = metadata.protocolVersion;
-      const versionMatch = typeof version === 'string'
-        ? /^(\d+)\.(\d+)\.(\d+)$/.exec(version)
-        : null;
-      if (
-        !versionMatch
-        || Number(versionMatch[1]) !== 2
-        || Number(versionMatch[2]) < 9
-      ) {
+      if (version !== '2.11.0') {
         throw new StrictProtocolError(`Unsupported strict-v2 protocol version: ${String(version)}`);
       }
       if (
@@ -521,11 +507,11 @@
         throw new StrictProtocolError('Registration provenance does not match metadata');
       }
       const restore = Object.prototype.hasOwnProperty.call(payload, 'handoffRestoreVersion');
-      if (restore !== (version === '2.10.0') || (restore && (
+      if (restore && (
         payload.handoffRestoreVersion !== 1 || requested.handoffRestoreVersion !== 1
         || !Array.isArray(requested.roles) || !requested.roles.includes('player')
         || !negotiatedCapabilities.playbackPrepare || !negotiatedCapabilities.effectiveAtPlayback
-      ))) throw new StrictProtocolError('Invalid Handoff restore negotiation');
+      )) throw new StrictProtocolError('Invalid Handoff restore negotiation');
       this.negotiatedCapabilities = negotiatedCapabilities;
       this.handoffRestoreVersion = restore ? 1 : null;
       this.metadata = cloneJson(metadata);

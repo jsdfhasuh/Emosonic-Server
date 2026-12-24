@@ -45,7 +45,7 @@ class Socket:
                 payload['handoffRestoreVersion'] = 1
             payload.update(clientId='wrong' if self.bad_registration else 'box',
                            deviceSessionId='instance', negotiatedCapabilities=dict(CAPABILITIES),
-                           strictV2={'protocolVersion': '2.10.0' if 'handoffRestoreVersion' in payload else '2.9.0',
+                           strictV2={'protocolVersion': '2.11.0',
                                      'connectionNonce': 'nonce',
                                      'connectionEpoch': 1, 'schemaHash': 'irrelevant'})
             reply.update(connectionNonce='nonce', connectionEpoch=1)
@@ -67,11 +67,13 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
         await self.client.close()
         self.assertFalse(self.client.handoff_restore)
         self.socket.restore_extension = False
-        await self.client.connect()
-        self.assertTrue(self.client.ready)
+        with self.assertRaisesRegex(ProtocolError, "bad_request"):
+            await self.client.connect()
+        self.assertFalse(self.client.ready)
         self.assertFalse(self.client.handoff_restore)
         requests = [m['payload'] for m in self.socket.messages if m['action'] == 'device.register']
-        self.assertEqual([r.get('handoffRestoreVersion') for r in requests], [None, 1, 1, None])
+        self.assertEqual([r.get('handoffRestoreVersion') for r in requests], [None, 1, 1])
+        self.assertTrue(all(r["protocolVersion"] == "2.11.0" for r in requests))
 
     async def asyncSetUp(self):
         self.socket = Socket()
@@ -96,13 +98,17 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_server_can_negotiate_core_without_synchronization(self):
         envelope = {'payload': {'action': 'device.register', 'clientId': 'box',
-            'deviceSessionId': 'instance', 'strictV2': {'protocolVersion': '2.9.0',
+            'deviceSessionId': 'instance', 'strictV2': {'protocolVersion': '2.11.0',
             'connectionEpoch': 1, 'connectionNonce': 'nonce'},
             'negotiatedCapabilities': dict(CAPABILITIES, supportsFollow=False,
                 supportsBroadcast=False, effectiveAtPlayback=False, playbackPrepare=False)}}
         self.client._validate_registration(envelope)
         self.assertTrue(self.client.negotiated['canPlay'])
         self.assertFalse(self.client.negotiated['supportsFollow'])
+        for version in ('2.9.0', '2.10.0', '2.12.0'):
+            envelope['payload']['strictV2']['protocolVersion'] = version
+            with self.assertRaisesRegex(ProtocolError, "registration_mismatch"):
+                self.client._validate_registration(envelope)
 
     async def test_idle_heartbeat_and_reconnect_after_losing_registration(self):
         await self.client.close()

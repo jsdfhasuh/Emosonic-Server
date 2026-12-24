@@ -428,6 +428,7 @@ class StrictV2BroadcastTestCase(EmoWebSocketTestCase):
                 "requestId": request_id,
                 "payload": {
                     "clientId": "participant-1",
+                    "protocolVersion": "2.11.0",
                     "deviceName": "participant-1",
                     "deviceSessionId": "device:participant-1",
                     "roles": ["player"],
