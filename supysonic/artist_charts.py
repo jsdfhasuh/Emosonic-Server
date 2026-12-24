@@ -8,7 +8,7 @@ import logging
 import re
 from threading import Lock
 import time
-from typing import Dict, Mapping, Optional, Sequence, Tuple
+from typing import Dict, Mapping, Optional, Sequence, Tuple, Union
 
 import requests
 from peewee import JOIN, fn
@@ -20,7 +20,7 @@ from .album_discovery_catalog import (
 )
 from .album_discovery_credits import _simplified
 from .album_discovery_public_catalog import (
-    PublicAppleMusicCatalog, _descriptor, _identity, _items, _object, _text,
+    PublicAppleMusicCatalog, _artists, _descriptor, _identity, _items, _object, _text,
 )
 from .album_discovery_settings import load_album_discovery_apple_token
 from .cache import Cache, CacheMiss
@@ -47,8 +47,9 @@ class Hit:
     isrc: Optional[str] = None
 
 
-def _resolve_artist(catalog: Optional[AppleMusicCatalog], name: str) -> str:
-    if catalog:
+def _resolve_artist(catalog: Union[AppleMusicCatalog, PublicAppleMusicCatalog], name: str,
+                    tracks: Sequence[Track] = ()) -> str:
+    if not isinstance(catalog, PublicAppleMusicCatalog):
         response = catalog._get(CATALOG_PREFIX + "search", types="artists", term=name, limit=10)
         artists = _object(_object(_object(response).get("results")).get("artists"))
         rows = [(row.get("id"), _object(row.get("attributes")).get("name"))
@@ -65,9 +66,50 @@ def _resolve_artist(catalog: Optional[AppleMusicCatalog], name: str) -> str:
                     for row in _items(_object(response.json()).get("results")) if isinstance(row, dict)]
     ids = {identifier for identifier, label in rows
            if catalog_identifier(identifier) and normalized(_text(label)) == normalized(name)}
+    if len(ids) > 1 and len(tracks) >= 2:
+        public = catalog if isinstance(catalog, PublicAppleMusicCatalog) else PublicAppleMusicCatalog()
+        verified = _verified_artist(public, name, ids, tracks)
+        if verified:
+            return verified
     if len(ids) != 1:
         raise CatalogError("Artist was missing or ambiguous")
     return ids.pop()
+
+
+def _verified_artist(public: PublicAppleMusicCatalog, name: str, ids: set[str],
+                     tracks: Sequence[Track]) -> Optional[str]:
+    # Search by artist name only. Never send local song titles or play history.
+    page = public._page("search", name)
+    local = {}
+    for track in tracks:
+        title = normalized(track.title)
+        if title and track.duration and track.album.name:
+            local.setdefault(title, []).append(track)
+    credits = {}
+    for row in page.rows("track-section - song") if page else ():
+        title = normalized(_text(row.get("title")))
+        if title not in local or not _descriptor(row, "song"):
+            continue
+        for credit in _artists(row.get("subtitleLinks")):
+            if credit.artist_id in ids and normalized(credit.name) == normalized(name):
+                credits.setdefault(credit.artist_id, set()).add(title)
+    if len(credits) != 1:
+        return None
+    identifier, titles = next(iter(credits.items()))
+    if len(titles) < 2:
+        return None
+    # Require two different credited songs on this artist's own chart, with
+    # stricter evidence than the compilation fallback used for known artists.
+    verified = set()
+    for hit in _public_hits(public, identifier, name, "apple"):
+        title = normalized(hit.title)
+        if title in titles and hit.album and hit.duration_ms and any(
+            normalized(track.album.name) == normalized(hit.album)
+            and abs(track.duration * 1000 - hit.duration_ms) <= 3000
+            for track in local[title]
+        ):
+            verified.add(title)
+    return identifier if len(verified) >= 2 else None
 
 
 def _is_essentials(title: str, name: str) -> bool:
@@ -293,9 +335,8 @@ def _refresh_sources(config: object, name: str, tracks: Sequence[Track], saved: 
     if "essentials" in due or "apple" in due:
         try:
             token = load_album_discovery_apple_token(config)
-            catalog = AppleMusicCatalog(token) if token else None
-            artist_id = _resolve_artist(catalog, name)
-            catalog = catalog or PublicAppleMusicCatalog()
+            catalog = AppleMusicCatalog(token) if token else PublicAppleMusicCatalog()
+            artist_id = _resolve_artist(catalog, name, tracks)
         except (CatalogError, requests.RequestException, ValueError) as error:
             logger.info("artist_chart lookup_failed type=%s", type(error).__name__)
 

@@ -451,6 +451,45 @@ class ChartMetadataTest(unittest.TestCase):
             hits = charts._public_hits(catalog, "10", "甲", source)
             self.assertEqual(hits, [charts.Hit("Song", 180000, song_id="111")])
 
+    def test_namesakes_need_unique_credits_and_two_verified_recordings(self):
+        def resource(kind, identifier):
+            return {"contentDescriptor": {"kind": kind, "identifiers": {"storeAdamID": identifier},
+                    "url": f"https://music.apple.com/cn/{kind}/{identifier}"}}
+
+        def song(title, song_id, artist_id):
+            link = {"title": "甲", "segue": {"destination": resource("artist", artist_id)}}
+            return {**resource("song", song_id), "title": title, "subtitleLinks": [link]}
+
+        catalog = PublicAppleMusicCatalog()
+        page = Mock()
+        catalog._page = Mock(return_value=page)
+        rows = [song("一", "21", "2"), song("二", "22", "2")]
+        page.rows.return_value = rows
+        tracks = [SimpleNamespace(title=t, duration=180, album=SimpleNamespace(name="专辑"))
+                  for t in ("一", "二")]
+        hits = [charts.Hit(t.title, 181000, "專輯") for t in tracks]
+        with patch.object(charts.requests, "get") as get, patch.object(charts, "_public_hits") as top:
+            response = get.return_value.__enter__.return_value
+            response.status_code = 200
+            response.json.return_value = {"results": [
+                {"artistId": i, "artistName": "甲"} for i in (1, 2)
+            ]}
+            top.return_value = hits
+            self.assertEqual(charts._resolve_artist(catalog, "甲", tracks), "2")
+            catalog._page.assert_called_once_with("search", "甲")
+            top.assert_called_once_with(catalog, "2", "甲", "apple")
+            for second in (hits[0], charts.Hit("二", 180000, "其他专辑"),
+                           charts.Hit("二", 183001, "专辑"), charts.Hit("二", 0, "专辑")):
+                top.return_value = [hits[0], second]
+                with self.assertRaises(CatalogError):
+                    charts._resolve_artist(catalog, "甲", tracks)
+            top.return_value = hits
+            for ambiguous in (rows + [song("一", "31", "1")], rows[:1] * 2,
+                              [song("一", "21", "3"), song("二", "22", "3")]):
+                page.rows.return_value = ambiguous
+                with self.assertRaises(CatalogError):
+                    charts._resolve_artist(catalog, "甲", tracks)
+
     def test_lastfm_order_and_ambiguous_apple_names(self):
         client = Mock()
         client.get_top_tracks.return_value = {"toptracks": {"track": [
