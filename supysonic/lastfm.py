@@ -315,15 +315,15 @@ class LastFm:
                     "https://ws.audioscrobbler.com/2.0/", params=kwargs, timeout=5
                 )
         except requests.exceptions.RequestException as e:
-            logger.warning("Error while connecting to LastFM: " + str(e))
+            logger.warning("Error while connecting to LastFM: %s", type(e).__name__)
             return None
 
         json = r.json()
         if "error" in json:
-            if json["error"] in (9, "9"):
+            if write and json["error"] in (9, "9"):
                 self.__user.lastfm_status = False
                 self.__user.save()
-            logger.warning("LastFM error %i: %s", json["error"], json["message"])
+            logger.warning("LastFM error %s", json["error"])
 
         return json
 

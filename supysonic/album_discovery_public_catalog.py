@@ -40,6 +40,8 @@ def _identity(url, kind):
     if (parts.scheme != "https" or parts.netloc != "music.apple.com"
             or len(path) not in (4, 5) or path[:3] != ["", "cn", kind]):
         return None
+    if kind == "playlist":
+        return path[-1] if re.fullmatch(r"pl\.[a-zA-Z0-9_-]{1,96}", path[-1]) else None
     return catalog_identifier(path[-1])
 
 
@@ -139,7 +141,10 @@ def _parse_page(html, kind, identifier):
             if kind == "search":
                 return identifier == "track-section - song"
             if kind == "artist":
-                return ".TopSongs-" in identifier or _similar_section(section)
+                return (".TopSongs-" in identifier or ".ArtistPlaylists-" in identifier
+                        or _similar_section(section))
+            if kind == "playlist":
+                return identifier.startswith(("playlist-detail-header-section - ", "track-list - "))
             if kind == "curator":
                 return identifier.startswith("copper-track-swoosh - ") and section.get("itemKind") == "trackLockup"
             return identifier.startswith(("track-list -", "track-list-section -", "other-versions -"))

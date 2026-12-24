@@ -12,7 +12,10 @@ import string
 from flask import current_app, request
 from peewee import fn
 from ..lastfm import LastFm
+from ..artist_charts import artist_charts
+from ..artist_recommendations import artist_tracks, recommend_for_artist
 from ..db import Folder, Artist, Album, Track
+from .exceptions import GenericError
 from ..TaskManger import get_task_manager, TaskManager
 from . import api_routing, get_entity, get_entity_by_id, get_entity_by_name, get_root_folder, log_api_event
 
@@ -153,6 +156,31 @@ def list_genres():
             ]
         },
     )
+
+
+@api_routing("/getArtistRecommendations")
+def artist_recommendations():
+    artist = get_entity(Artist)
+    artist = artist.real_artist or artist
+    try:
+        count = int(request.values.get("count", "30"))
+        batch = int(request.values.get("batch", "0"))
+    except ValueError as error:
+        raise GenericError("Invalid artist recommendation parameters") from error
+    if not 1 <= count <= 100 or not 0 <= batch <= 2147483647:
+        raise GenericError("Invalid artist recommendation parameters")
+    tracks = artist_tracks(artist)
+    charts, refreshing = ({}, False)
+    if tracks:
+        charts, refreshing = artist_charts(current_app.cache, current_app.config, artist, tracks)
+    songs = []
+    for track, reason in recommend_for_artist(request.user, artist, tracks, charts, count, batch):
+        entry = track.as_subsonic_child(request.user, request.client)
+        entry["recommendReason"] = reason
+        songs.append(entry)
+    return request.formatter("artistRecommendations", {
+        "song": songs, "songCount": len(songs), "refreshing": refreshing,
+    })
 
 
 @api_routing("/getTopSongs")
