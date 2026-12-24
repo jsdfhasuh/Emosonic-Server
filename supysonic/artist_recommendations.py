@@ -1,15 +1,15 @@
 """Personal, library-only selections for one credited artist."""
 
-from collections import Counter, deque
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 import math
 import re
-from typing import Deque, List, Mapping, Optional, Sequence, Tuple
+from typing import List, Mapping, Optional, Sequence, Tuple
 
 from peewee import fn
 
-from .artist_charts import normalized
+from .artist_charts import is_live_recording, normalized
 from .db import Album, Artist, StarredTrack, Track, TrackArtist, TrackMetadata, User, User_Play_Activity, now
 from .recommend import (
     _buildLikedMoreProfile, _buildMetadataPreferenceProfile, _dailyRecommendationJitter,
@@ -21,6 +21,7 @@ from .recommendation_feedback import (
 )
 from .user_listening_profile import build_recommendation_play_weights, get_recommendation_language
 
+_NON_SONG = re.compile(r"伴奏版|串烧|[\[(](?:伴奏|纯伴奏|instrumental|karaoke)|\b(?:medley|interlude)\b")
 _VERSION = re.compile(
     r"\s*(?:[\[(]|[-–—]\s*)(?:[^\])]*\b(?:live|remaster(?:ed)?|remix|acoustic|"
     r"unplugged|instrumental|karaoke|demo)\b|[^\])]*(?:现场|重制|伴奏|演唱会|翻唱))[^\])]*[\])]?$"
@@ -38,12 +39,14 @@ def artist_tracks(artist: Artist) -> List[Track]:
 @dataclass
 class _Pick:
     track: Track
-    heat: float
+    classic: float
+    popular: float
     affinity: float
     discovery: float
     memory: float
-    reason: str
+    personal_reason: str
     unheard: bool
+    live: bool
 
 
 def _candidates(user: User, artist: Artist, tracks: Sequence[Track], charts: Mapping,
@@ -55,7 +58,8 @@ def _candidates(user: User, artist: Artist, tracks: Sequence[Track], charts: Map
     keys = {identifier: _VERSION.sub("", title).strip() or title for identifier, title in titles.items()}
     disliked = {keys[t.id] for t in tracks if str(t.id) in preferences["disliked_song_ids"]}
     allowed = [t for t in tracks if keys[t.id] not in disliked
-               and not track_matches_negative_recommendation_feedback(t, preferences)]
+               and not track_matches_negative_recommendation_feedback(t, preferences)
+               and not _NON_SONG.search(titles[t.id])]
     if not allowed:
         return []
     ids = [track.id for track in allowed]
@@ -87,97 +91,130 @@ def _candidates(user: User, artist: Artist, tracks: Sequence[Track], charts: Map
         identifier = str(track.id)
         classic, apple, lastfm = (charts.get(source, {}).get(identifier, 0)
                                   for source in ("essentials", "apple", "lastfm"))
-        heat = 0.45 * classic + 0.35 * apple + 0.20 * lastfm
-        if not heat and track.play_count_web:
-            heat = min(0.1, math.log1p(max(0, track.play_count_web)) / 180)
-        reason = "经典代表作" if classic else "热门歌曲"
+        popular = 0.35 * apple + 0.20 * lastfm
+        live = is_live_recording(titles[track.id], normalized(track.album.name))
+        primary = (track.artist.real_artist_id or track.artist_id) == artist.id
+        # Keep the chart-matched edition when choosing between studio duplicates.
+        preference = (not live, titles[track.id] == key, primary, 0.45 * classic + popular,
+                      track.id in starred, track.bitrate)
+        previous = picks.get(key)
+        if previous and previous[0] >= preference:
+            continue
         meta = metadata.get(track.id)
         language = get_recommendation_language(track, meta)
         taste = (
             0.25 * _normalized_count(genres.get(track.genre, 0), top_genre)
-            + 0.15 * _normalized_count(albums.get(track.album_id, 0), top_album)
+            + 0.03 * _normalized_count(albums.get(track.album_id, 0), top_album)
             + 0.20 * _normalized_count(languages.get(language, 0), top_language)
             + 0.08 * sum(_trackMetadataScore(meta, profile).values())
             + 0.08 * _recommendationFeedbackScore(track, liked)
         )
-        primary = (track.artist.real_artist_id or track.artist_id) == artist.id
-        # The same recording may occur on a single, an album and a compilation.
-        preference = (titles[track.id] == key, primary, track.id in starred, heat, track.bitrate)
-        previous = picks.get(key)
-        if previous and previous[0] >= preference:
-            continue
         last = latest.get(key)
         fresh = last is None
         recent = last is not None and last > reference - timedelta(days=7)
         memory = math.log1p(counts[key]) if last and last <= reference - timedelta(days=30) else 0
-        jitter = _dailyRecommendationJitter(track, day) * 100000
-        bonus = 0.2 * (track.id in starred) + 0.05 * primary + jitter
-        penalty = 0.25 if recent else 1.0
+        bonus = 0.2 * (track.id in starred) + 0.05 * primary + _dailyRecommendationJitter(track, day) * 5000
+        if track.id in starred:
+            reason = "你收藏过"
+        elif identifier in preferences["liked_more_song_ids"]:
+            reason = "你点过多推荐"
+        elif counts[key] >= 3:
+            reason = "你常听的歌"
+        elif fresh:
+            reason = "尚未听过"
+        elif memory:
+            reason = "很久没听"
+        else:
+            reason = "歌手精选"
         picks[key] = (preference, _Pick(
-            track, heat * penalty, (taste + bonus) * penalty,
-            taste + bonus + (0.1 if fresh else 0), memory, reason, fresh,
+            track, classic, popular, (taste + bonus) * (0.25 if recent else 1),
+            taste + bonus, memory, reason, fresh, live,
         ))
     return [pick for _, pick in picks.values()]
 
 
-def _take_diverse(pool: Deque[_Pick], chosen: set, albums: Counter, eras: Counter) -> Optional[_Pick]:
-    """Spread neighbouring choices across albums and eras without scanning the whole pool each time."""
-    candidates = []
-    while pool and len(candidates) < 10:
-        pick = pool.popleft()
-        if pick.track.id not in chosen:
-            candidates.append(pick)
-    if not candidates:
-        return None
+def _live_limit(count: int) -> int:
+    return min(2, max(1, count // 15))
 
-    def penalty(position: int) -> float:
-        track = candidates[position].track
-        return position + 2 * albums[track.album_id] + (eras[track.year // 5] * 0.5 if track.year else 0)
 
-    selected = candidates.pop(min(range(len(candidates)), key=penalty))
-    pool.extendleft(reversed(candidates))
-    return selected
+def _select_page(picks: Sequence[_Pick], count: int) -> List[Tuple[Track, str]]:
+    """Select chart evidence first, then fill the personal section without reusing tracks."""
+    chart_slots = (2 * count + 1) // 3
+    personal_slots = count - chart_slots
+    live_limit = _live_limit(count)
+    live_count = 0
+    chosen = set()
+    albums = Counter()
+    result = []
+
+    def take(pool: Sequence[_Pick], limit: int, reason: Optional[str], *, relax_album: bool = False) -> None:
+        nonlocal live_count
+        for pick in pool:
+            if limit <= 0 or len(result) >= count:
+                break
+            track = pick.track
+            if track.id in chosen or (pick.live and live_count >= live_limit):
+                continue
+            if not relax_album and albums[track.album_id] >= 3:
+                continue
+            result.append((track, reason or pick.personal_reason))
+            chosen.add(track.id)
+            albums[track.album_id] += 1
+            live_count += int(pick.live)
+            limit -= 1
+
+    classics = sorted((p for p in picks if p.classic), key=lambda p: -(p.classic + 0.3 * p.popular))
+    popular = sorted((p for p in picks if p.popular), key=lambda p: -p.popular)
+    # Reserve the top chart positions before overlapping Essentials entries
+    # can consume them. One recording can appear in only one section.
+    take(popular, (chart_slots * 2 + 2) // 5, "热门歌曲")
+    take(classics, chart_slots - len(result), "经典代表作")
+    take(popular, chart_slots - len(result), "热门歌曲")
+
+    personal = sorted(picks, key=lambda p: (p.live, -p.affinity))
+    discovery = sorted((p for p in picks if p.unheard), key=lambda p: (p.live, -p.discovery))
+    memory = sorted((p for p in picks if p.memory), key=lambda p: (p.live, -p.memory))
+    take(personal, personal_slots // 2, None)
+    take(discovery, (personal_slots * 3 + 5) // 10, "尚未听过")
+    take(memory, (personal_slots + 2) // 5, "很久没听")
+    take(personal, count, None)
+    # Small discographies may have only one album. The Live cap always applies.
+    take(personal, count, None, relax_album=True)
+    return result
 
 
 def recommend_for_artist(user: User, artist: Artist, tracks: Sequence[Track], charts: Mapping,
                          count: int, batch: int) -> List[Tuple[Track, str]]:
-    picks = _candidates(user, artist, tracks, charts, now())
-    if not picks:
+    remaining = _candidates(user, artist, tracks, charts, now())
+    if not remaining:
         return []
-    heard = sum(not p.unheard for p in picks)
-    weights = {"hits": 30, "personal": 35, "discovery": 20, "memory": 15}
-    if not heard:
-        weights.update(hits=50, personal=30, discovery=20, memory=0)
-    elif heard >= 10:
-        weights.update(hits=20, discovery=30)
-    pools = {
-        "hits": deque(sorted((p for p in picks if p.heat), key=lambda p: -p.heat)),
-        "personal": deque(sorted(picks, key=lambda p: -p.affinity)),
-        "discovery": deque(sorted((p for p in picks if p.unheard), key=lambda p: -p.discovery)),
-        "memory": deque(sorted((p for p in picks if p.memory), key=lambda p: -p.memory)),
-    }
-    # Page through the merged selection. Rotating overlapping pools independently would repeat songs.
-    offset = batch * (count if len(picks) > count else 1) % len(picks)
-    served = Counter()
-    chosen = set()
-    albums = Counter()
-    eras = Counter()
-    result = []
-    while len(result) < min(offset + count, len(picks)):
-        # Prefer the most underrepresented available category. Personal covers all remaining songs.
-        kind = max(pools, key=lambda k: weights[k] * (len(result) + 1) - served[k] * 100)
-        pick = _take_diverse(pools[kind], chosen, albums, eras)
-        if pick is None:
-            del pools[kind]
-            continue
-        served[kind] += 1
-        track = pick.track
-        chosen.add(track.id)
-        albums[track.album_id] += 1
-        if track.year:
-            eras[track.year // 5] += 1
-        personal = "符合你的口味" if heard else "歌手精选"
-        reason = {"hits": pick.reason, "personal": personal,
-                  "discovery": "尚未听过", "memory": "很久没听"}[kind]
-        result.append((track, reason))
-    return (result[offset:] + result[:offset])[:count]
+    # The last batches may contain only live performances.
+    live_ids = {p.track.id for p in remaining if p.live}
+    pages = []
+    while remaining:
+        if all(p.live for p in remaining):
+            limit = _live_limit(count)
+            remaining.sort(key=lambda p: -(p.classic + p.popular + p.affinity))
+            for start in range(0, len(remaining), limit):
+                pages.append(_select_page(remaining[start:start + limit], count))
+            break
+        page = _select_page(remaining, count)
+        pages.append(page)
+        if len(pages) > batch:
+            break
+        used = {t.id for t, _ in page}
+        remaining = [p for p in remaining if p.track.id not in used]
+    page = pages[batch % len(pages)]
+    if len(page) < count and len(pages) > 1:
+        # Wrap to earlier songs only after the unused part of the library.
+        live_count = sum(t.id in live_ids for t, _ in page)
+        for track, reason in pages[0]:
+            if len(page) >= count:
+                break
+            live = track.id in live_ids
+            if not live or live_count < _live_limit(count):
+                page.append((track, reason))
+                live_count += int(live)
+    # Wrapping a short final batch must not place chart songs after personal ones.
+    section = {"热门歌曲": 0, "经典代表作": 1}
+    return sorted(page, key=lambda item: section.get(item[1], 2))

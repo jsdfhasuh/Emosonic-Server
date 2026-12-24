@@ -97,6 +97,8 @@ class DefaultConfig:
         "log_rotate": True,
         "recommend_daily_refresh": True,
         "recommend_refresh_interval": 300,
+        "artist_chart_prewarm": True,
+        "artist_chart_interval": 30,
         "recommend_playlist_size": 50,
         "recommend_playlist_archive_enabled": True,
         "recommend_playlist_retention_days": 5,

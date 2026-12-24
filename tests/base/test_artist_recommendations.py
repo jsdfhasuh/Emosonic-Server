@@ -7,7 +7,8 @@ from unittest.mock import Mock, patch
 from supysonic import artist_charts as charts
 from supysonic.album_discovery_catalog import AppleMusicCatalog, CatalogError
 from supysonic.album_discovery_public_catalog import PublicAppleMusicCatalog, _parse_page
-from supysonic.db import Album, Artist, Folder, Track, TrackArtist, User, User_Play_Activity, now
+from supysonic.db import Album, Artist, ArtistChart, Folder, Track, TrackArtist, User, User_Play_Activity, now
+from supysonic.db import execute_sql_resource_script
 from supysonic.recommendation_feedback import set_recommendation_feedback
 from ..testbase import TestBase
 
@@ -122,6 +123,155 @@ class ArtistRecommendationTest(TestBase):
             self.assertEqual(len(self.songs()), 1)
             self.assertEqual(len(self.songs(user="bob")), 3)
             task.submit_task.assert_called_once()
+
+    def test_charts_come_first_without_recent_play_penalty_or_live_flooding(self):
+        classics, popular = {}, {}
+        albums = [Album.create(name=f"Record {i}", artist=self.artist) for i in range(14)]
+        for i in range(48):
+            song = self.track(f"Track {i}")
+            song.album = albums[i % len(albums)]
+            song.save()
+            if i < 12:
+                classics[str(song.id)] = 1 / (i + 1)
+            elif i < 20:
+                popular[str(song.id)] = 1 / (i - 11)
+            if i == 12:
+                for _ in range(2):
+                    User_Play_Activity.create(user=self.alice, track=song, time=now())
+            if 20 <= i < 30:
+                User_Play_Activity.create(user=self.alice, track=song, time=now() - timedelta(days=60))
+        for i in range(18):
+            self.track(f"Other {i} (Live)")
+        self.track("Unity (Interlude)")
+        self.charts.return_value = ({"essentials": classics, "apple": popular}, False)
+        songs = self.songs()
+        self.assertEqual(len(songs), 30)
+        self.assertEqual([s["recommendReason"] for s in songs[:20]],
+                         ["热门歌曲"] * 8 + ["经典代表作"] * 12)
+        self.assertEqual(songs[0]["title"], "Track 12")
+        self.assertNotIn("符合你的口味", [s["recommendReason"] for s in songs])
+        self.assertFalse(any("Interlude" in s["title"] for s in songs))
+        self.assertLessEqual(sum("(Live)" in s["title"] for s in songs), 2)
+        self.assertEqual(self.songs(user="bob")[0]["title"], "Track 12")
+
+    def test_overlapping_charts_reserve_top_songs_and_keep_the_same_artist_in_both_sections(self):
+        songs = []
+        for i in range(30):
+            song = self.track(f"Song {i}")
+            song.album = Album.create(name=f"Album {i}", artist=self.artist)
+            song.save()
+            songs.append(song)
+        self.charts.return_value = ({
+            "essentials": {str(t.id): 1 / (1 + i) for i, t in enumerate(songs[:20])},
+            "apple": {str(t.id): 1 / (1 + i) for i, t in enumerate(songs[:12])},
+        }, False)
+        User_Play_Activity.create(user=self.alice, track=songs[0], time=now())
+        result = self.songs()
+        self.assertEqual([s["title"] for s in result[:8]], [s.title for s in songs[:8]])
+        self.assertEqual([s["recommendReason"] for s in result[:20]],
+                         ["热门歌曲"] * 8 + ["经典代表作"] * 12)
+        self.assertEqual(len({s["id"] for s in result}), 30)
+
+    def test_chart_migration_preserves_artist_and_previous_refresh(self):
+        ArtistChart.drop_table()
+        migration = "schema/migration/sqlite/20261225.sql"
+        execute_sql_resource_script(migration)
+        ArtistChart.create(artist=self.artist, artist_name=self.artist.name, next_refresh=12345)
+        execute_sql_resource_script(migration)
+        self.assertEqual(ArtistChart.get_by_id(self.artist.id).next_refresh, 12345)
+        self.assertEqual(Artist.get_by_id(self.artist.id).name, "甲")
+
+    def test_live_only_albums_respect_limit_on_every_batch(self):
+        concert = Album.create(name="2010 Duo演唱會", artist=self.artist)
+        for i in range(9):
+            track = self.track(f"演出 {i}")
+            track.album = concert
+            track.save()
+        for title in ("甲曲 (Live)", "乙曲（現場版）", "丙曲 (Live at Wembley)"):
+            self.track(title)
+        self.assertFalse(charts.is_live_recording("song", "live for today"))
+        self.assertTrue(charts.is_live_recording("song", "fear and dreams (live)"))
+        self.assertEqual(len(self.songs()), 2)
+        self.assertEqual(len(self.songs(batch=1)), 2)
+        self.assertTrue({s["id"] for s in self.songs()}.isdisjoint(
+            {s["id"] for s in self.songs(batch=1)}))
+        self.assertLessEqual(len(self.songs(batch=2147483647)), 2)
+
+    def test_prewarm_prioritizes_credited_artists_and_rematches_new_tracks_without_fetch(self):
+        alias = Artist.create(name="A", real_artist=self.artist)
+        first = self.track("First", alias)
+        first.play_count = 55
+        first.save()
+        collaborator = Artist.create(name="丙")
+        TrackArtist.create(track_id=first, artist_id=collaborator, position=2)
+        self.track("Another", self.other)
+        app = self.client.application
+        with patch.object(charts, "_resolve_artist", return_value="123") as resolve, \
+                patch.object(charts, "load_album_discovery_apple_token", return_value=None), \
+                patch.object(charts, "_public_hits",
+                             return_value=[charts.Hit("First"), charts.Hit("Added")]) as read:
+            self.assertEqual(charts.prewarm_artist_chart(app.config)["status"], "updated")
+            # Only the alias and its collaborator have play history.
+            self.assertIn(resolve.call_args.args[1], {"甲", "丙"})
+            for _ in range(2):
+                self.assertEqual(charts.prewarm_artist_chart(app.config)["status"], "updated")
+            self.assertEqual(charts.prewarm_artist_chart(app.config)["status"], "idle")
+            self.assertCountEqual([c.args[1] for c in resolve.call_args_list], ["甲", "乙", "丙"])
+            self.assertEqual(read.call_count, 6)
+            added = self.track("Added")
+            self.assertEqual(charts.prewarm_artist_chart(app.config)["status"], "updated")
+            self.assertEqual(read.call_count, 6)
+            self.assertEqual(charts.prewarm_artist_chart(app.config)["status"], "idle")
+            with patch.object(charts, "get_task_manager") as tasks:
+                scores, pending = charts.artist_charts(Mock(), app.config, self.artist,
+                                                        sorted([first, added], key=lambda t: t.id))
+                self.assertFalse(pending)
+                self.assertIn(str(added.id), scores["apple"])
+                tasks.assert_not_called()
+            self.assertEqual(ArtistChart.select().count(), 3)
+            self.assertEqual(ArtistChart.get_by_id(self.artist.id).track_count, 2)
+
+    def test_daemon_and_web_share_claim_and_pro_denial_cooldown(self):
+        self.track("A")
+        self.track("B", self.other)
+        app = self.client.application
+        app.config["LASTFM"] = {"api_key": "test", "secret": "test"}
+        def fetch(catalog, identifier, name, source):
+            artist = Artist.get(Artist.name == name)
+            self.assertEqual(charts._refresh(artist, [], app.config, {}), "busy")
+            return [charts.Hit("A")]
+
+        with patch.object(charts, "_resolve_artist", return_value="123"), \
+                patch.object(charts, "load_album_discovery_apple_token", return_value=None), \
+                patch.object(charts, "_public_hits", side_effect=fetch), \
+                patch.object(charts.LastFm, "get_top_tracks", return_value={"error": 33}) as lastfm:
+            for _ in range(2):
+                self.assertEqual(charts.prewarm_artist_chart(app.config)["status"], "updated")
+            self.assertEqual(lastfm.call_count, 1)
+            self.assertEqual(charts.prewarm_artist_chart(app.config)["status"], "idle")
+            self.assertTrue(all(row.lease_until == 0 for row in ArtistChart.select()))
+
+    def test_daemon_expiry_retries_preserve_previous_chart_and_recover_abandoned_claim(self):
+        track = self.track("A")
+        config = SimpleNamespace(ALBUM_DISCOVERY={}, LASTFM={})
+        with patch.object(charts, "_resolve_artist", return_value="123"), \
+                patch.object(charts, "_public_hits", return_value=[charts.Hit("A")]) as read, \
+                patch.object(charts, "time") as clock:
+            clock.time.return_value = 10000000
+            ArtistChart.create(artist=self.artist, lease_until=10000001)
+            self.assertEqual(charts.prewarm_artist_chart(config)["status"], "idle")
+            clock.time.return_value += 5
+            self.assertEqual(charts.prewarm_artist_chart(config)["status"], "updated")
+            self.assertEqual(read.call_count, 2)
+            clock.time.return_value += 7 * 86400
+            read.side_effect = CatalogError("unavailable")
+            charts.prewarm_artist_chart(config)
+            self.assertEqual(read.call_count, 3)
+            self.assertEqual(read.call_args.args[-1], "apple")
+            self.assertEqual(charts.prewarm_artist_chart(config)["status"], "idle")
+            row = ArtistChart.get_by_id(self.artist.id)
+            self.assertEqual(json.loads(row.payload)["apple"]["scores"], {str(track.id): 1})
+            self.assertEqual(row.next_refresh, clock.time.return_value + 3600)
 
     def test_upgrade_rechecks_fresh_legacy_scores_and_keeps_them_if_offline(self):
         track = self.track("浮誇")

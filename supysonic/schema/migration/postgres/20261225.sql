@@ -1,0 +1,9 @@
+CREATE TABLE IF NOT EXISTS artist_chart (
+    artist_id UUID PRIMARY KEY,
+    artist_name VARCHAR(256) NOT NULL,
+    track_count INTEGER NOT NULL DEFAULT 0,
+    payload TEXT NOT NULL,
+    next_refresh BIGINT NOT NULL DEFAULT 0,
+    lease_until BIGINT NOT NULL DEFAULT 0,
+    FOREIGN KEY (artist_id) REFERENCES artist(id) ON DELETE CASCADE
+);

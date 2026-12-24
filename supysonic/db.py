@@ -49,6 +49,7 @@ from .db_layer.library import (
     Album,
     AlbumArtist,
     Artist,
+    ArtistChart,
     Folder,
     Image,
     Track,

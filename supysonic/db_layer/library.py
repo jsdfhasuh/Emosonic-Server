@@ -3,6 +3,7 @@ import os
 
 from peewee import (
     AutoField,
+    BigIntegerField,
     BlobField,
     BooleanField,
     CharField,
@@ -361,6 +362,17 @@ class Track(PathMixin, _Model):
 
     def sort_key(self):
         return f"{self.album.artist.get_artist_name()}{self.album.name}{self.disc:02}{self.number:02}{self.title}".lower()
+
+
+class ArtistChart(_Model):
+    """Shared catalog metadata and refresh state, without account preferences."""
+
+    artist = ForeignKeyField(Artist, primary_key=True, on_delete="CASCADE")
+    artist_name = CharField(max_length=256, default="")
+    track_count = IntegerField(default=0)
+    payload = TextField(default="{}")
+    next_refresh = BigIntegerField(default=0)
+    lease_until = BigIntegerField(default=0)
 
 
 class TrackArtist(_Model):

@@ -153,6 +153,11 @@ socket = /var/run/supysonic.sock
 ; Defines if the file watcher should be started. Default: yes
 run_watcher = yes
 
+# Refresh one credited artist at a time, independently of daily playlists.
+# Only catalog metadata is requested. Set to no for on-demand refresh only.
+artist_chart_prewarm = yes
+artist_chart_interval = 30
+
 ; Delay in seconds before triggering scanning operation after a change have been
 ; detected.
 ; This prevents running too many scans when multiple changes are detected for a

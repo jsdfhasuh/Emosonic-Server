@@ -19,6 +19,16 @@ CREATE TABLE IF NOT EXISTS artist (
     real_artist_id CHAR(36) REFERENCES artist
 );
 
+CREATE TABLE IF NOT EXISTS artist_chart (
+    artist_id CHAR(36) PRIMARY KEY,
+    artist_name VARCHAR(256) NOT NULL,
+    track_count INTEGER NOT NULL DEFAULT 0,
+    payload TEXT NOT NULL,
+    next_refresh BIGINT NOT NULL DEFAULT 0,
+    lease_until BIGINT NOT NULL DEFAULT 0,
+    FOREIGN KEY (artist_id) REFERENCES artist(id) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS album (
     id CHAR(36) PRIMARY KEY,
     name VARCHAR(256) NOT NULL COLLATE NOCASE,

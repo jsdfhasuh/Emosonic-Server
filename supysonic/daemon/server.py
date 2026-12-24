@@ -13,6 +13,7 @@ from threading import Thread, Event
 
 from .client import DaemonCommand
 from ..album_discovery_service import AlbumDiscoveryError, AlbumDiscoveryService
+from ..artist_charts import prewarm_artist_chart
 from ..album_discovery_settings import (
     AlbumDiscoverySettingsError,
     album_discovery_target_user,
@@ -237,6 +238,14 @@ class Daemon:
         self.__scheduler.register(
             "daily-profile-avatar", self.__rotate_daily_avatar, 300,
             enabled=bool(getattr(self.__config, "RECOMMENDATION_AGENT", {}).get("daily_avatar_username")),
+        )
+        self.__scheduler.register(
+            "artist-chart-prewarm",
+            lambda: prewarm_artist_chart(self.__config),
+            max(15, int(self.__config.DAEMON.get("artist_chart_interval", 30))),
+            enabled=self.__config.DAEMON.get("artist_chart_prewarm", True),
+            run_immediately=False,
+            initial_delay=60,
         )
         discovery_configured = bool(album_discovery_target_user(self.__config))
         self.__scheduler.register(
