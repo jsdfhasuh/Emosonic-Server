@@ -139,6 +139,7 @@ def smoke() -> None:
             "type": "device", "action": "device.register", "requestId": "test-register",
             "payload": {
                 "clientId": "test-smoke-player", "deviceSessionId": "test-smoke-session",
+                "protocolVersion": "2.11.0",
                 "deviceName": "Isolated TEST player", "roles": ["player"],
                 "capabilities": requested,
             },

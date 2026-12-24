@@ -728,21 +728,19 @@ test('closed clears subscriptions while player validates late release before rem
   assert.equal(client.subscriptions.has('ctx-released'), true);
 });
 
-test('restore opt-in requires a paired 2.10.0 ACK, player role and actual negotiated capabilities', () => {
+test('restore opt-in requires a paired 2.11.0 ACK, player role and actual negotiated capabilities', () => {
   const registration = { clientId: 'web-player-1', deviceSessionId: 'web-player-device:1',
     roles: ['player'], handoffRestoreVersion: 1, capabilities: HANDOFF_CAPABILITIES };
   const client = new StrictV2Client({ registration });
   const ack = { action: 'system.ack', connectionNonce: 'nonce-1', connectionEpoch: 1,
     payload: { action: 'device.register', clientId: registration.clientId,
       deviceSessionId: registration.deviceSessionId, negotiatedCapabilities: HANDOFF_CAPABILITIES,
-      handoffRestoreVersion: 1, strictV2: { protocolVersion: '2.10.0', serverBuildCommit: BUILD_COMMIT,
+      handoffRestoreVersion: 1, strictV2: { protocolVersion: '2.11.0', serverBuildCommit: BUILD_COMMIT,
         connectionNonce: 'nonce-1', connectionEpoch: 1 } } };
   client._acceptRegistration(ack);
   assert.equal(client.handoffRestoreVersion, 1);
   for (const change of [
     (payload) => { payload.handoffRestoreVersion = true; },
-    (payload) => { delete payload.handoffRestoreVersion; },
-    (payload) => { payload.strictV2.protocolVersion = '2.9.0'; },
     (payload) => { payload.negotiatedCapabilities.playbackPrepare = false; },
     (payload) => { payload.negotiatedCapabilities.effectiveAtPlayback = false; },
   ]) {
@@ -754,12 +752,15 @@ test('restore opt-in requires a paired 2.10.0 ACK, player role and actual negoti
   assert.throws(() => client._acceptRegistration(ack, { ...registration, handoffRestoreVersion: undefined }), /restore negotiation/);
   const fallback = structuredClone(ack);
   delete fallback.payload.handoffRestoreVersion;
-  fallback.payload.strictV2.protocolVersion = '2.9.0';
   client._acceptRegistration(fallback);
   assert.equal(client.handoffRestoreVersion, null);
+  for (const version of ['2.9.0', '2.10.0', '2.12.0']) {
+    fallback.payload.strictV2.protocolVersion = version;
+    assert.throws(() => client._acceptRegistration(fallback), /Unsupported strict-v2/);
+  }
 });
 
-test('registration metadata uses 2.9 and treats schemaHash as optional observation', () => {
+test('registration metadata uses r21 and treats schemaHash as optional observation', () => {
   const client = new StrictV2Client({
     registration: {
       clientId: 'web-player-1',
@@ -775,7 +776,7 @@ test('registration metadata uses 2.9 and treats schemaHash as optional observati
       deviceSessionId: 'web-player-device:1',
       negotiatedCapabilities: HANDOFF_CAPABILITIES,
       strictV2: {
-        protocolVersion: '2.9.0',
+        protocolVersion: '2.11.0',
         schemaHash: SCHEMA_HASH,
         serverBuildCommit: BUILD_COMMIT,
         connectionNonce: 'nonce-1',
@@ -833,7 +834,7 @@ test('registration requires the fixed remote volume capability field', () => {
       deviceSessionId: 'web-player-device:1',
       negotiatedCapabilities: REMOTE_VOLUME_CAPABILITIES,
       strictV2: {
-        protocolVersion: '2.9.0',
+        protocolVersion: '2.11.0',
         schemaHash: SCHEMA_HASH,
         serverBuildCommit: BUILD_COMMIT,
         connectionNonce: 'nonce-1',
@@ -859,7 +860,7 @@ test('registration requires the fixed remote volume capability field', () => {
   );
 });
 
-test('legacy registration retries bad_request once without the extension and validates the actual retry', async () => {
+test('r21 registration does not retry bad_request without the extension', async () => {
   const socket = new FakeSocket();
   const client = new StrictV2Client({ ioFactory: () => socket,
     fetchFn: async () => ({ ok: true, json: async () => ({ userName: 'alice', oneTimePassword: 'browser-otp:test' }) }),
@@ -873,17 +874,11 @@ test('legacy registration retries bad_request once without the extension and val
   assert.equal(socket.sent[1].payload.handoffRestoreVersion, 1);
   client._onMessage({ action: 'system.error', requestId: socket.sent[1].requestId,
     payload: { action: 'device.register', code: 'bad_request' } });
-  await waitFor(() => socket.sent.length === 3, 'fallback registration');
-  assert.equal(Object.hasOwn(socket.sent[2].payload, 'handoffRestoreVersion'), false);
+  await waitFor(() => client.state !== 'registering', 'registration failed');
+  assert.equal(socket.sent[1].payload.protocolVersion, '2.11.0');
   assert.equal(client.registration.handoffRestoreVersion, 1);
-  client._onMessage({ action: 'system.ack', requestId: socket.sent[2].requestId,
-    payload: { action: 'device.register', clientId: 'web-player-1', deviceSessionId: 'web-player-device:1',
-      negotiatedCapabilities: HANDOFF_CAPABILITIES, handoffRestoreVersion: 1,
-      strictV2: { protocolVersion: '2.10.0', serverBuildCommit: BUILD_COMMIT, connectionNonce: 'nonce-1', connectionEpoch: 1 } },
-    connectionNonce: 'nonce-1', connectionEpoch: 1 });
-  await waitFor(() => client.state === 'protocol_error', 'rejected unsolicited extension');
   assert.equal(client.handoffRestoreVersion, null);
-  assert.equal(socket.sent.length, 3);
+  assert.equal(socket.sent.length, 2);
 });
 
 async function verifyBootstrapReconnect(reconnect) {
@@ -946,7 +941,7 @@ async function verifyBootstrapReconnect(reconnect) {
       deviceSessionId: 'web-player-device:1',
       negotiatedCapabilities: PLAYER_CAPABILITIES,
       strictV2: {
-        protocolVersion: '2.9.0',
+        protocolVersion: '2.11.0',
         schemaHash: SCHEMA_HASH,
         serverBuildCommit: BUILD_COMMIT,
         connectionNonce: 'nonce-1',
@@ -1037,7 +1032,7 @@ async function verifyBootstrapReconnect(reconnect) {
       deviceSessionId: 'web-player-device:1',
       negotiatedCapabilities: PLAYER_CAPABILITIES,
       strictV2: {
-        protocolVersion: '2.9.0',
+        protocolVersion: '2.11.0',
         schemaHash: 'c'.repeat(64),
         serverBuildCommit: 'd'.repeat(40),
         connectionNonce: 'nonce-2',

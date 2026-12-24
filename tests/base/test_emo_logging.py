@@ -72,7 +72,7 @@ class EmoLoggingTestCase(unittest.TestCase):
         })
         self.assertEqual(auth[0]["action"], "system.ack")
         replies = self.request(client, "device", "device.register", "register-" + client_id, {
-            "clientId": client_id, "deviceName": client_id, "roles": list(roles),
+            "clientId": client_id, "protocolVersion": "2.11.0", "deviceName": client_id, "roles": list(roles),
             "deviceSessionId": "device:" + client_id,
             "capabilities": STRICT_V2_CAPABILITIES,
         })

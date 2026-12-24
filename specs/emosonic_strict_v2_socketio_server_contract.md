@@ -1,18 +1,15 @@
 # EmoSonic strict-v2 Socket.IO 服务端契约
 
-> 文档状态：Approved r19 authoritative contract
-> 契约冻结状态：Frozen
-> 实现状态：Contract defined / implementation pending
-> 文档修订：2026-09-04-r19
-> 协议版本：`2.9.0`
+> 当前修订为 [2026-12-24-r21](emosonic_strict_v2_r21.md)，协议版本固定为 `2.11.0`。
+> 注册、暂停交接、目标恢复能力和相应验收条款以 r21 为准。下列历史版本号只标识基础分卷的冻结时间。
 > 读者：EmoSonic 服务端与 Flutter 工程师
 > 范围：PlaybackContext v2 strict-v2。定义客户端与服务端应发送、应接受的协议契约；不保留 `2.3.x` 客户端 shape 或旧 `sessionId` 协议兼容，也不授予 production rollout 权限。
 
 ## 权威性与阅读规则
 
-本路径是 r19 契约的唯一当前权威入口。服务端实现、注册 metadata、测试和变更说明必须以本入口及
-下方全部分卷为准。`2026-09-04-r19 / 2.9.0` 已 Contract Frozen，但契约冻结不表示服务端或 Flutter
-已经完成实现，也不表示任何 optional profile ready；具体 capability 仍须按本文 readiness 条件开放。
+当前实现遵守 r21 及下列分卷中未被替代的规定。版本号不赋予设备能力，实验室验证和生产就绪仍独立判断。
+
+## 历史基础分卷索引
 
 完整 r19 规范按文件编号 `01` 至 `14`（含 `06a`—`06d`、`11a`—`11c`）由下方 19 个分卷共同组成；分卷只是为了
 按任务读取、降低上下文消耗，不改变 action、字段、错误码、状态机、章节编号或优先级。单个分卷不能

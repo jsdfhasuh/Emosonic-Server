@@ -123,18 +123,13 @@ class ProtocolClient:
             if auth["payload"].get("authenticated") is not True:
                 raise ProtocolError("authentication_failed")
             fields = {
+                "protocolVersion": "2.11.0",
                 "clientId": self.client_id, "deviceSessionId": self.device_session_id,
                 "deviceName": self.device_name, "roles": ["player", "controller"],
                 "capabilities": dict(CAPABILITIES),
             }
             offer = dict(fields, handoffRestoreVersion=1) if self.offer_handoff_restore else fields
-            try:
-                registration = await self.request("device.register", offer, type="device")
-            except ProtocolError as error:
-                if not self.offer_handoff_restore or str(error) != "bad_request":
-                    raise
-                # r19 deliberately rejects unknown registration fields.
-                registration = await self.request("device.register", fields, type="device")
+            registration = await self.request("device.register", offer, type="device")
             # The receive path sets provenance before any following events arrive.
             self._validate_registration(registration)
             for _ in range(3):
@@ -186,7 +181,7 @@ class ProtocolClient:
             raise ProtocolError("registration_mismatch")
         if (p.get("action") != "device.register" or p.get("clientId") != self.client_id
                 or p.get("deviceSessionId") != self.device_session_id
-                or metadata.get("protocolVersion") != ("2.10.0" if restored else "2.9.0")
+                or metadata.get("protocolVersion") != "2.11.0"
                 or type(metadata.get("connectionEpoch")) is not int
                 or metadata["connectionEpoch"] != 1
                 or not isinstance(metadata.get("connectionNonce"), str)
@@ -195,7 +190,8 @@ class ProtocolClient:
         caps = p.get("negotiatedCapabilities")
         if (not isinstance(caps, dict) or set(caps) != set(CAPABILITIES)
                 or any(type(v) is not bool for v in caps.values())
-                or not all(caps[k] for k in CORE_CAPABILITIES)):
+                or not all(caps[k] for k in CORE_CAPABILITIES)
+                or (restored and not (caps["playbackPrepare"] and caps["effectiveAtPlayback"]))):
             raise ProtocolError("capability_mismatch")
         nonce = metadata["connectionNonce"]
         if message.get("connectionNonce", nonce) != nonce or message.get("connectionEpoch", 1) != 1:

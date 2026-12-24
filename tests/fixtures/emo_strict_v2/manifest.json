@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "protocolVersion": "2.9.0",
-  "contractSha256": "eb29368b2ba618e4b43da37b9f12b230772682d233314f927f3ee51c0eb730a1",
+  "protocolVersion": "2.11.0",
+  "contractSha256": "fd425dfe556585e30ff5f654a5370394ac500d0fd3cef635b880ba0b0b59c910",
   "sharedErrorConditionFields": [
     "playbackContextId",
     "currentControlVersion",
@@ -26,7 +26,7 @@
       "profile": "core",
       "type": "device",
       "contractSection": "3.3",
-      "payloadSchema": {"closed": true, "required": ["clientId:string", "deviceSessionId:string", "deviceName:string", "roles:player|controller[]", "capabilities:exactly-10-bool-object"], "optional": ["alias:string"]},
+      "payloadSchema": {"closed": true, "required": ["protocolVersion:string", "clientId:string", "deviceSessionId:string", "deviceName:string", "roles:player|controller[]", "capabilities:exactly-10-bool-object"], "optional": ["alias:string", "handoffRestoreVersion:1"]},
       "settlement": "correlated_ack",
       "serverPushes": [],
       "roleCapabilityGate": "authenticated; Core must be ready",

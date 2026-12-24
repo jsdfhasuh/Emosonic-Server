@@ -2004,7 +2004,7 @@ def _strict_registration_ack_fields(client: dict, session_info: dict) -> dict:
     fields = {
         "negotiatedCapabilities": dict(client["capabilities"]),
         "strictV2": get_strict_v2_registration_metadata(
-            (session_info or {}).get("connectionNonce"), handoff_restore=restore
+            (session_info or {}).get("connectionNonce")
         ),
     }
     if restore:
@@ -8054,6 +8054,26 @@ def _locked_source_broadcast(
         yield current
 
 
+def _publish_source_handoff_settlement(action, request_id, settlement):
+    if settlement is None:
+        return
+    state.update_playback_handoff(
+        settlement["handoffId"],
+        status=settlement["status"],
+        error_code=settlement.get("errorCode"),
+        error_message=settlement.get("errorMessage"),
+    )
+    _run_post_commit_push(
+        action, request_id,
+        lambda: _broadcast_handoff_cancel(
+            settlement, settlement.get("errorCode") or "source_changed",
+        ),
+    )
+    _run_post_commit_push(
+        action, request_id, lambda: _broadcast_handoff_status(settlement),
+    )
+
+
 def _handle_queue_context_sync(current_user_name, current_client, payload, request_id):
     if current_client is None:
         raise PermissionError("Register the device before syncing context queue")
@@ -8206,11 +8226,13 @@ def _handle_queue_context_sync(current_user_name, current_client, payload, reque
                     "positionSampledAtServerMs"
                 ],
                 connection_nonce=connection_nonce,
+                connection_epoch=session_info.get("connectionEpoch"),
                 post_mutation_hook=projection_hook if persisted_broadcast else None,
                 waiting_broadcast=waiting,
             )
             if updated_context is not None:
                 broadcast_mutation = updated_context.pop("_broadcastMutation", None)
+                handoff_settlement = updated_context.pop("_handoffSettlement", None)
                 state.restore_playback_context(playback_context_id, updated_context)
     except (
         BroadcastNotFoundError,
@@ -8221,6 +8243,7 @@ def _handle_queue_context_sync(current_user_name, current_client, payload, reque
     if updated_context is None:
         raise LookupError("Playback context not found")
 
+    _publish_source_handoff_settlement("queue.context.sync", request_id, handoff_settlement)
     # An explicit queue clear can settle a stale playing source without a
     # subsequent playback.update. Recheck its socket after the queue lock.
     if not queue_song_ids:
@@ -8421,27 +8444,7 @@ def _handle_strict_v2_playback_update(
         raise LookupError("Playback context not found")
     broadcast_mutation = result.pop("_broadcastMutation", None)
     playback_context = result["playbackContext"]
-    handoff_settlement = result.get("handoffSettlement")
-    if handoff_settlement is not None:
-        state.update_playback_handoff(
-            handoff_settlement["handoffId"],
-            status=handoff_settlement["status"],
-            error_code=handoff_settlement.get("errorCode"),
-            error_message=handoff_settlement.get("errorMessage"),
-        )
-        _run_post_commit_push(
-            "playback.update",
-            request_id,
-            lambda: _broadcast_handoff_cancel(
-                handoff_settlement,
-                handoff_settlement.get("errorCode") or "source_changed",
-            ),
-        )
-        _run_post_commit_push(
-            "playback.update",
-            request_id,
-            lambda: _broadcast_handoff_status(handoff_settlement),
-        )
+    _publish_source_handoff_settlement("playback.update", request_id, result.get("handoffSettlement"))
     for command_control_version in result.get(
         "terminalControlVersions",
         (),
@@ -9277,6 +9280,7 @@ def _handle_handoff_start(
             context,
             source_fact,
             now_ms=_server_time_ms(),
+            require_playing=False,
             has_unsettled_controls=bool(
                 listPendingPlaybackControlTransactions(
                     playback_context_id,
@@ -9290,6 +9294,15 @@ def _handle_handoff_start(
         raise context_conflict(str(exc)) from exc
     if source_fact.get("_connectionNonce") != source_generation["connectionNonce"]:
         raise context_conflict("Handoff source playback belongs to an earlier connection")
+    if source_fact["state"] in {"paused", "stopped"}:
+        # Queue sync may project a new track and position onto the device row
+        # while retaining the last clientSeq. Only actual feedback confirms it.
+        confirmed = source_fact.get("_canonicalUpdate")
+        if not isinstance(confirmed, dict) or any(
+            confirmed.get(field) != source_fact.get(field)
+            for field in ("clientSeq", "appliedControlVersion", "trackId", "state", "positionMs")
+        ):
+            raise context_conflict("Handoff requires confirmed stationary playback")
 
     requested_target_device_session_id = payload.get("targetDeviceSessionId")
     if (

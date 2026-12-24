@@ -131,6 +131,7 @@ class StrictV2CoreTestCase(unittest.TestCase):
         return {
             "clientId": client_id,
             "deviceSessionId": device_session_id,
+            "protocolVersion": "2.11.0",
             "deviceName": "Phone",
             "roles": roles or ["player"],
             "capabilities": capabilities,
@@ -934,6 +935,34 @@ class StrictV2CoreTestCase(unittest.TestCase):
             "device:bob",
         )
         self.assertIsNone(get_state().get_client("phone-1"))
+
+    def test_r21_rejects_invalid_or_old_registrations_before_replacing_device(self):
+        active = self.connect()
+        self.authenticate(active)
+        with self.enable_all_profiles():
+            result = self.register(active, "current", self.strict_registration_payload(
+                device_session_id="device:current"
+            ))
+            self.assertEqual(result[0]["payload"]["strictV2"]["protocolVersion"], "2.11.0")
+            for index, (version, code) in enumerate((
+                (None, "bad_request"), (211, "bad_request"), ("2.11", "bad_request"),
+                ("2.9.0", "not_supported"), ("2.10.0", "not_supported"),
+                ("2.12.0", "not_supported"),
+            )):
+                with self.subTest(version=version):
+                    peer = self.connect()
+                    self.authenticate(peer)
+                    payload = self.strict_registration_payload(device_session_id="device:other")
+                    if version is None:
+                        del payload["protocolVersion"]
+                    else:
+                        payload["protocolVersion"] = version
+                    reply = self.register(peer, f"wrong-{index}", payload)
+                    self.assertEqual(reply[0]["payload"]["code"], code)
+                    self.assertEqual(
+                        get_state().get_client("phone-1", user_name="alice")["deviceSessionId"],
+                        "device:current",
+                    )
 
     def test_register_repeated_100_times_replays_without_second_mutation(self):
         client = self.connect()

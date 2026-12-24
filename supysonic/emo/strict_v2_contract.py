@@ -3,7 +3,7 @@ import math
 import re
 from typing import Dict, NamedTuple, Optional, Set, Tuple
 
-from .protocol_metadata import HANDOFF_RESTORE_PROTOCOL_VERSION
+from .protocol_metadata import get_strict_v2_protocol_version
 
 
 MAX_ID_BYTES = 128
@@ -50,7 +50,7 @@ ACTION_SCHEMAS = {
     "auth.login": ActionSchema("auth", ("u", "p")),
     "device.register": ActionSchema(
         "device",
-        ("clientId", "deviceSessionId", "deviceName", "roles", "capabilities"),
+        ("protocolVersion", "clientId", "deviceSessionId", "deviceName", "roles", "capabilities"),
         ("alias", "handoffRestoreVersion"),
     ),
     "device.list": ActionSchema("state", ()),
@@ -432,6 +432,15 @@ def _validate_field(
         payload[field_name] = list(_validate_roles(value))
     elif field_name == "capabilities":
         payload[field_name] = _validate_capabilities(value)
+    elif field_name == "protocolVersion":
+        if not isinstance(value, str) or not re.fullmatch(
+            r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", value
+        ):
+            raise StrictRequestValidationError("protocolVersion must be major.minor.patch")
+        if value != get_strict_v2_protocol_version():
+            raise StrictRequestValidationError(
+                "Unsupported strict-v2 protocol version", code="not_supported"
+            )
     elif field_name == "handoffRestoreVersion":
         if not _is_int(value) or value != 1:
             raise StrictRequestValidationError("handoffRestoreVersion must be integer 1")
@@ -455,6 +464,9 @@ def _validate_field(
 
 
 def _validate_action_combinations(action: str, payload: Dict[str, object]) -> None:
+    if (action == "device.register" and "handoffRestoreVersion" in payload
+            and "player" not in payload["roles"]):
+        raise StrictRequestValidationError("Only a player may offer handoffRestoreVersion")
     if action == "queue.playItem" and "queueSongIds" in payload:
         if payload["queueIndex"] >= len(payload["queueSongIds"]):
             raise StrictRequestValidationError("queueIndex is outside queueSongIds")
@@ -1214,6 +1226,11 @@ def _validate_registration_ack(payload: Dict[str, object]) -> None:
         ack["negotiatedCapabilities"],
         "system.ack payload.negotiatedCapabilities",
     )
+    if "handoffRestoreVersion" in ack and not all(
+        ack["negotiatedCapabilities"][key]
+        for key in ("playbackPrepare", "effectiveAtPlayback")
+    ):
+        _output_error("Handoff restore requires preparation and scheduled playback")
     metadata_value = ack["strictV2"]
     if not isinstance(metadata_value, dict):
         _output_error("system.ack payload.strictV2 must be an object")
@@ -1241,8 +1258,8 @@ def _validate_registration_ack(payload: Dict[str, object]) -> None:
         "system.ack payload.strictV2",
     )
     _output_string(metadata["protocolVersion"], "strictV2.protocolVersion")
-    if ("handoffRestoreVersion" in ack) != (metadata["protocolVersion"] == HANDOFF_RESTORE_PROTOCOL_VERSION):
-        _output_error("strictV2.protocolVersion and handoffRestoreVersion must match")
+    if metadata["protocolVersion"] != get_strict_v2_protocol_version():
+        _output_error("Unsupported strictV2.protocolVersion")
     _output_string(metadata["serverBuildCommit"], "strictV2.serverBuildCommit")
     _output_string(metadata["connectionNonce"], "strictV2.connectionNonce")
     if metadata["connectionEpoch"] != 1 or isinstance(metadata["connectionEpoch"], bool):

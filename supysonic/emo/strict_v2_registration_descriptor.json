@@ -1,6 +1,6 @@
 {
   "protocolName": "emosonic-playback-context-v2-registration",
-  "protocolVersion": "2.9.0",
+  "protocolVersion": "2.11.0",
   "coveredActions": {
     "clientToServer": [
       "device.register"
@@ -94,6 +94,7 @@
       "strictRegistrationPayload": {
         "type": "object",
         "properties": {
+          "protocolVersion": {"type": "string", "const": "2.11.0"},
           "clientId": {
             "$ref": "#/$defs/nonEmptyString"
           },
@@ -115,12 +116,15 @@
           }
         },
         "required": [
+          "protocolVersion",
           "clientId",
           "deviceSessionId",
           "deviceName",
           "roles",
           "capabilities"
         ],
+        "if": {"required": ["handoffRestoreVersion"]},
+        "then": {"properties": {"roles": {"contains": {"const": "player"}}}},
         "additionalProperties": false
       },
       "strictClient": {
@@ -172,7 +176,8 @@
         "type": "object",
         "properties": {
           "protocolVersion": {
-            "$ref": "#/$defs/nonEmptyString"
+            "type": "string",
+            "const": "2.11.0"
           },
           "schemaHash": {
             "description": "Optional deployment observation; never used for negotiation"
@@ -274,8 +279,16 @@
               "strictV2"
             ],
             "if": {"required": ["handoffRestoreVersion"]},
-            "then": {"properties": {"strictV2": {"properties": {"protocolVersion": {"const": "2.10.0"}}}}},
-            "else": {"properties": {"strictV2": {"properties": {"protocolVersion": {"not": {"const": "2.10.0"}}}}}},
+            "then": {
+              "properties": {
+                "negotiatedCapabilities": {
+                  "properties": {
+                    "playbackPrepare": {"const": true},
+                    "effectiveAtPlayback": {"const": true}
+                  }
+                }
+              }
+            },
             "additionalProperties": false
           }
         },

@@ -22,6 +22,7 @@ class StrictV2ContractTestCase(unittest.TestCase):
             "payload": {
                 "clientId": "phone-1",
                 "deviceSessionId": "device:phone-1",
+                "protocolVersion": "2.11.0",
                 "deviceName": "Phone",
                 "roles": ["player"],
                 "capabilities": {
@@ -1142,7 +1143,7 @@ class StrictV2ContractTestCase(unittest.TestCase):
 
     def test_registration_schema_hash_is_optional_and_non_gating(self):
         metadata = {
-            "protocolVersion": "2.9.0",
+            "protocolVersion": "2.11.0",
             "serverBuildCommit": "unknown",
             "connectionNonce": "nonce-1",
             "connectionEpoch": 1,

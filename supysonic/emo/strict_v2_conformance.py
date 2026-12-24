@@ -8,7 +8,7 @@ from typing import Dict, Mapping, Tuple
 logger = logging.getLogger(__name__)
 
 STRICT_V2_CONTRACT_SHA256 = (
-    "eb29368b2ba618e4b43da37b9f12b230772682d233314f927f3ee51c0eb730a1"
+    "fd425dfe556585e30ff5f654a5370394ac500d0fd3cef635b880ba0b0b59c910"
 )
 STRICT_V2_PROFILES = ("core", "follow", "handoff", "broadcast")  # type: Tuple[str, ...]
 

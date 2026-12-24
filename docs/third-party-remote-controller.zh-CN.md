@@ -1,13 +1,13 @@
 # 把第三方客户端注册为 EmoSonic 遥控器
 
-一个家庭自动化程序、网页或桌面工具可以用同一个音乐账号注册独立遥控器，选择该账号的在线播放器，调节音量、切歌，或把播放从电脑交给音箱。以下示例使用 strict-v2 2.9，依据服务端 `9420b3a`。设备列表、会话、能力和播放版本都应在连接后读取。
+一个家庭自动化程序、网页或桌面工具可以用同一个音乐账号注册独立遥控器，选择该账号的在线播放器，调节音量、切歌，或把播放从电脑交给音箱。以下示例使用 [strict-v2 r21](../specs/emosonic_strict_v2_r21.md)。设备列表、会话、能力和播放版本都应在连接后读取。
 
 ## 第一次连接
 
 1. 使用 Socket.IO 客户端连接服务器的 HTTP(S) origin，Engine.IO 路径设为 `/emo/ws`，Socket.IO namespace 设为 `/emo`。业务消息都发到该 namespace 的 `message` 事件。跨网络时用 HTTPS。
 2. 先发 `auth.login`，字段是 `u` 和 `p`。服务程序可以使用该音乐账号的凭据。内置网页用已登录的网页会话领取一次性口令。凭据从密钥存储读取，不进 URL 和日志。
 3. 收到登录成功后发 `device.register`，角色为 `["controller"]`。为这个安装实例生成自己的 `clientId` 和 `deviceSessionId`，保存供重连使用。两个同时运行的遥控器要使用不同的标识。音箱、手机已有的标识留给各自的播放器。
-4. 注册应答的 `payload.clientId`、`deviceSessionId` 要与请求相同。`strictV2.protocolVersion` 的主版本须为 2、次版本至少为 9。检查完整的十项 `negotiatedCapabilities` 布尔值以及 `playbackContextV2`，后续按协商结果启用操作。应答外层和 `payload.strictV2` 的 `connectionNonce`、`connectionEpoch` 要一致。它们识别这次连接；部署的提交号和 schema 哈希仅供诊断。
+4. 注册请求 `payload.protocolVersion` 和应答 `payload.strictV2.protocolVersion` 必须均为 `2.11.0`。核验请求和应答中的 `clientId`、`deviceSessionId` 相同，检查完整的十项 `negotiatedCapabilities` 布尔值以及 `playbackContextV2`。应答外层和 `payload.strictV2` 的 `connectionNonce`、`connectionEpoch` 要一致。它们识别这次连接。提交号和 schema 哈希仅供诊断。
 5. 发送 `device.list`，在 `payload.devices` 中找含 `player` 角色的设备。保留选定设备的 `clientId` 与 `deviceSessionId`，显示名可能重复。
 
 ### 可直接运行的只读例子
@@ -58,15 +58,15 @@ client.connect(os.environ["EMOSONIC_URL"], namespaces=[namespace], socketio_path
 try:
     request("auth", "auth.login", {"u": os.environ["EMOSONIC_USER"], "p": password})
     ack = request("device", "device.register", {
+        "protocolVersion": "2.11.0",
         "clientId": client_id, "deviceSessionId": device_id,
         "deviceName": "My Remote", "roles": ["controller"], "capabilities": capabilities,
     })
     p = ack["payload"]
     meta = p["strictV2"]
-    version = tuple(int(part) for part in meta["protocolVersion"].split("."))
     negotiated = p["negotiatedCapabilities"]
     binding = (meta["connectionNonce"], meta["connectionEpoch"])
-    if not (len(version) == 3 and version[0] == 2 and version[1] >= 9
+    if not (meta["protocolVersion"] == "2.11.0" and "handoffRestoreVersion" not in p
             and (p["clientId"], p["deviceSessionId"]) == (client_id, device_id)
             and set(negotiated) == set(capabilities)
             and all(type(v) is bool and (not v or capabilities[k]) for k, v in negotiated.items())
@@ -100,6 +100,8 @@ finally:
 | 一台播放器跟听另一台 | 由跟听端自己发 `follow.start` / `follow.stop` | Follow 需要 `player` 身份并由跟听设备执行音频。独立遥控器可用群播组织多台设备同步播放。 |
 
 ### Handoff 请求示例
+
+当前连接已经确认真实设备反馈时，正在播放、已暂停或已停止且有有效队列的 A 都可以交接。后两种状态下 B 将从已确认的静止进度开始播放。独立遥控器仅代发请求，不上报 A 的反馈，也不声明 `handoffRestoreVersion`。
 
 假设 A 的任务为 `ctx-A`，查询得到当前控制版本 17；B 的在线会话为 `speaker-B` / `device-B`。订阅 A 的任务后发送以下对象。设备名和版本来自本次查询，示例值需要替换。
 
