@@ -122,9 +122,16 @@ class AlbumDiscoveryEvidence:
     supporting_seed_track_id: str = ""
     supporting_seed_title: str = ""
     supporting_seed_artist: str = ""
+    source_url: str = ""
+    listening: Optional[dict] = None
 
     def to_payload(self) -> Dict[str, object]:
-        return asdict(self)
+        payload = asdict(self)
+        if not self.listening:
+            del payload["listening"]
+        if not self.source_url:
+            del payload["source_url"]
+        return payload
 
 
 @dataclass(frozen=True)
@@ -149,7 +156,7 @@ class AlbumDiscoveryCandidate:
         evidence = tuple(AlbumDiscoveryEvidence(**item) for item in payload["evidence"])
         song_ids = {track.song_id for track in album.tracks}
         if representative not in song_ids or any(item.song_id not in song_ids for item in evidence):
-            raise ValueError("Album discovery evidence is outside the CN release")
+            raise ValueError("Album discovery evidence is outside the verified release")
         return cls(album, representative, evidence, tuple(payload.get("genres", ())))
 
 
@@ -540,6 +547,8 @@ def album_discovery_candidate_allowed(user: User, candidate: AlbumDiscoveryCandi
 
 
 def _evidence_allowed(item: AlbumDiscoveryEvidence, allowed_seeds: Set[str]) -> bool:
+    if item.relation == "bilibili":
+        return bool(item.source_song_title or item.source_url)
     return item.seed_track_id in allowed_seeds and (
         item.relation != "style" or item.supporting_seed_track_id in allowed_seeds
     )

@@ -64,7 +64,7 @@ class RegionalPreviewTest(unittest.TestCase):
             hidden_songs=[{"title": "Song 2", "artist": "Artist 1"}],
             hidden_albums=[{"title": "Album 3", "artist": "Artist 1"}],
             hidden_genres=["舞曲"], hidden_artists=["Artist 2"],
-            historical=[{"artist": "Artist 1", "title": "Album 5 - EP", "album_id": "222"}],
+            historical=[{"artist": "Artist 1", "title": "Album 5 - EP", "album_id": "222", "storefront": "tr"}],
         )
         self.bili["songs"] = [song(1), song(22, "Artist 2")]
         rows = [
@@ -95,8 +95,15 @@ class RegionalPreviewTest(unittest.TestCase):
             self.assertEqual(json.loads(messages[1]["content"])["storefront"], "tr")
             self.assertEqual(checked_selection(pool, [1]), pool)
             submit.assert_not_called()
+        catalog["jp"] = [song(3), song(4)]
+        self.listens["historical"] = [
+            {"album_id": "1003", "artist": "Artist 1", "title": "Album 3", "storefront": "cn"},
+            {"album_id": "1004", "artist": "Artist 1", "title": "Album 4", "storefront": "jp"},
+        ]
+        jp, _ = build_pool(self.listens, self.bili, catalog, storefront="jp")
+        self.assertEqual([row["track_id"] for row in jp], ["3"])
         with self.assertRaises(ValueError):
-            build_pool(self.listens, self.bili, catalog, storefront="xx")
+            build_pool(self.listens, self.bili, catalog, storefront="JP")
         catalog["artist_names"].append({"artist": "A", "artist_id": "99"})
         self.assertFalse(build_pool(self.listens, self.bili, catalog)[0])
 

@@ -1,20 +1,28 @@
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier
 from typing import List, Optional, Sequence
 import unittest
+from uuid import uuid4
+
+from peewee import IntegrityError
 
 from supysonic import db
 from supysonic.album_discovery_quota import (
     AlbumReservationResult,
     associate_album_download,
+    get_album_download_order,
     get_album_download_quota,
     mark_album_download_submitted,
+    record_album_discovery_reuse,
     release_album_download_reservation,
     reserve_album_download,
+    update_album_download_task,
 )
+from supysonic.db_layer.schema import execute_sql_resource_script
 
 
 class AlbumDiscoveryQuotaTestCase(unittest.TestCase):
@@ -36,10 +44,11 @@ class AlbumDiscoveryQuotaTestCase(unittest.TestCase):
         when: Optional[datetime] = None,
         library: str = "main",
         allow_new: bool = True,
+        storefront: str = "cn",
     ) -> AlbumReservationResult:
         return reserve_album_download(
             library, album_id, lambda: (limit, allow_new),
-            now=when or self.before_midnight,
+            storefront=storefront, now=when or self.before_midnight,
         )
 
     def run_concurrently(self, album_ids: Sequence[str]) -> List[AlbumReservationResult]:
@@ -155,6 +164,112 @@ class AlbumDiscoveryQuotaTestCase(unittest.TestCase):
         self.assertEqual(db.Meta["schema_version"].value, db.SCHEMA_VERSION)
         self.assertEqual(db.Meta["quota_test_marker"].value, "keep")
         self.assertEqual(self.reserve("101").status, "reserved")
+
+    def test_20261219_upgrade_preserves_identity_references_and_shared_quota(self) -> None:
+        db.db.drop_tables([
+            db.BilibiliDiscoveryCandidate, db.AlbumDiscoveryPlacement,
+            db.AlbumDiscoverySelection, db.AlbumDiscoveryPreview,
+            db.AlbumDiscoveryRelease, db.AlbumDiscoveryOrder,
+        ])
+        for version in ("20261126", "20261127", "20261128"):
+            execute_sql_resource_script(f"schema/migration/sqlite/{version}.sql")
+        execute_sql_resource_script("schema/migration/sqlite/_20261219.sql")
+        db.Meta.update(value="20261219").where(db.Meta.key == "schema_version").execute()
+        user = db.User.create(name="legacy", password="test", salt="test")
+        old_preview = uuid4()
+        old_release = uuid4()
+        day = date(2026, 11, 26)
+        db.db.execute_sql(
+            "INSERT INTO album_discovery_preview (id, user_id, library_key, day, payload, created_at) "
+            "VALUES (?, ?, 'main', ?, '[]', CURRENT_TIMESTAMP)",
+            (old_preview.hex, user.id.hex, day),
+        )
+        db.db.execute_sql(
+            "INSERT INTO album_discovery_release (id, library_key, album_id, album_url, title, artist, "
+            "expected_tracks, reconciliation, oracle_status, oracle_detail, created_at) "
+            "VALUES (?, 'main', '101', 'https://music.apple.com/cn/album/101', 'Legacy', 'Artist', "
+            "'[]', '{}', 'submitted', '', CURRENT_TIMESTAMP)",
+            (old_release.hex,),
+        )
+        selection = db.AlbumDiscoverySelection.create(
+            release=old_release, user=user, representative_song_id="201", evidence="[]", priority=1,
+        )
+        placement = db.AlbumDiscoveryPlacement.create(
+            selection=selection, user=user, playlist_id=uuid4(), day=day, track_id=uuid4(), position=0,
+        )
+        bilibili_run = db.BilibiliDiscoveryRun.create(user=user, source_day=day)
+        bilibili = db.BilibiliDiscoveryCandidate.create(
+            run=bilibili_run, identity_key="legacy", title="Song", artist="Artist", version="studio",
+            release=old_release,
+        )
+        cn = self.reserve("101").order
+        self.assertTrue(mark_album_download_submitted(cn, "cn-task"))
+        db.release_database()
+        db.init_database(self.uri)
+
+        self.assertEqual(db.Meta["schema_version"].value, db.SCHEMA_VERSION)
+        self.assertEqual(db.db.pragma("foreign_keys"), 1)
+        self.assertEqual(db.AlbumDiscoveryPreview[old_preview].storefront, "cn")
+        self.assertEqual(db.AlbumDiscoveryPreview[old_preview].payload, "[]")
+        self.assertEqual(db.AlbumDiscoveryRelease[old_release].storefront, "cn")
+        self.assertEqual(db.AlbumDiscoveryRelease[old_release].title, "Legacy")
+        self.assertEqual(db.AlbumDiscoverySelection[selection.id].release_id, old_release)
+        self.assertEqual(db.AlbumDiscoveryPlacement[placement.id].selection_id, selection.id)
+        self.assertEqual(db.BilibiliDiscoveryCandidate[bilibili.id].release_id, old_release)
+        self.assertEqual(get_album_download_order("main", "101").id, cn.id)
+        self.assertIsNone(get_album_download_order("main", "101", storefront="tr"))
+
+        for storefront in ("tr", "jp"):
+            fields = dict(
+                library_key="main", storefront=storefront, album_id="101", title="New",
+                album_url=f"https://music.apple.com/{storefront}/album/101", artist="A",
+                expected_tracks="[]",
+            )
+            db.AlbumDiscoveryRelease.create(**fields)
+            db.AlbumDiscoveryPreview.create(
+                user=user, library_key="main", storefront=storefront, day=day, payload="[]",
+            )
+            with self.assertRaises(IntegrityError):
+                db.AlbumDiscoveryRelease.create(**fields)
+            with self.assertRaises(IntegrityError):
+                db.AlbumDiscoveryPreview.create(
+                    user=user, library_key="main", storefront=storefront, day=day, payload="[]",
+                )
+        tr = self.reserve("101", 2, storefront="tr").order
+        self.assertEqual(tr.storefront, "tr")
+        self.assertFalse(release_album_download_reservation(replace(tr, storefront="cn")))
+        self.assertFalse(mark_album_download_submitted(replace(tr, storefront="cn"), "wrong-task"))
+        jp = self.reserve("101", 2, storefront="jp")
+        self.assertEqual(jp.status, "limit_reached")
+        self.assertEqual((jp.quota.reserved, jp.quota.submitted), (1, 1))
+        self.assertTrue(mark_album_download_submitted(tr, "tr-task"))
+        reused = record_album_discovery_reuse(
+            "main", "101", lambda: None, storefront="jp", oracle_task_id="jp-task",
+            now=self.before_midnight,
+        )
+        self.assertEqual((reused.storefront, reused.status), ("jp", "associated"))
+        self.assertTrue(update_album_download_task(reused, "jp-retry"))
+        self.assertEqual(self.reserve("102", 2, storefront="jp").status, "limit_reached")
+        self.assertEqual(
+            self.reserve("102", 2, storefront="jp", when=self.after_midnight).status, "reserved",
+        )
+
+        # Early regional deployments already have storefront keys but still
+        # report the previous image's schema version.
+        db.Meta.update(value="20261219").where(db.Meta.key == "schema_version").execute()
+        db.release_database()
+        db.init_database(self.uri)
+        self.assertEqual(db.Meta["schema_version"].value, db.SCHEMA_VERSION)
+        self.assertEqual(get_album_download_order("main", "101", storefront="cn").id, cn.id)
+        self.assertEqual(get_album_download_order("main", "101", storefront="tr").id, tr.id)
+        self.assertEqual(db.AlbumDiscoveryPreview.select().where(
+            db.AlbumDiscoveryPreview.storefront == "tr",
+        ).count(), 1)
+        self.assertEqual(get_album_download_order("main", "101", storefront="jp").id, reused.id)
+        db.AlbumDiscoveryRelease[old_release].delete_instance()
+        self.assertFalse(db.AlbumDiscoverySelection.get_or_none(id=selection.id))
+        self.assertFalse(db.AlbumDiscoveryPlacement.get_or_none(id=placement.id))
+        self.assertIsNone(db.BilibiliDiscoveryCandidate[bilibili.id].release_id)
 
     def test_input_validation_does_not_create_an_order(self) -> None:
         for album_id in ("101 ", "０１", "cn/album/101", "001", ""):

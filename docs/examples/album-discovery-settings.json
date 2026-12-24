@@ -1,8 +1,29 @@
 {
   "aiDiscovery": {
+    "storefront": "cn",
     "maxAlbumsPerDay": 1,
     "dailyDiscoveryPercent": 20,
     "dailyDiscoveryLimit": 6,
-    "autoSubmit": false
+    "autoSubmit": false,
+    "interestWeights": {
+      "today": 50,
+      "last7Days": 25,
+      "last30Days": 15,
+      "last90Days": 10
+    },
+    "albumAllocation": {
+      "today": 5,
+      "last7Days": 3,
+      "longTerm": 2,
+      "bilibili": 2,
+      "exploration": 1
+    },
+    "behaviorWeights": {
+      "play": 4,
+      "revisit": 10,
+      "starredToday": 14,
+      "artistExploration": 9,
+      "artistDeepExploration": 14
+    }
   }
 }

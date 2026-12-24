@@ -1,4 +1,4 @@
-"""Persistent quota for new China storefront album orders."""
+"""Persistent quota shared by a library's Apple Music storefronts."""
 
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -8,10 +8,11 @@ from uuid import UUID
 
 from peewee import MySQLDatabase, SqliteDatabase, fn
 
+from .album_discovery_storefront import DEFAULT_STOREFRONT, validate_storefront
 from .db import AlbumDiscoveryOrder, AlbumDiscoveryQuotaLock, connection_scope, db
 
 
-STOREFRONT = "cn"
+STOREFRONT = DEFAULT_STOREFRONT
 SHANGHAI = timezone(timedelta(hours=8), "Asia/Shanghai")
 RESERVED = "reserved"
 SUBMITTED = "submitted"
@@ -39,6 +40,7 @@ class AlbumDownloadOrder:
     quota_date: date
     status: str
     oracle_task_id: Optional[str]
+    storefront: str = STOREFRONT
 
 
 @dataclass(frozen=True)
@@ -131,6 +133,7 @@ def _order_from_row(row: AlbumDiscoveryOrder) -> AlbumDownloadOrder:
         row.quota_date,
         row.status,
         row.oracle_task_id,
+        row.storefront,
     )
 
 
@@ -141,11 +144,14 @@ def _validate_release(library_key: str, album_id: str) -> None:
         raise ValueError("album_id must be a canonical Apple Music album ID")
 
 
-def get_album_download_order(library_key: str, album_id: str) -> Optional[AlbumDownloadOrder]:
+def get_album_download_order(
+    library_key: str, album_id: str, *, storefront: str = STOREFRONT
+) -> Optional[AlbumDownloadOrder]:
+    validate_storefront(storefront)
     with connection_scope():
         row = AlbumDiscoveryOrder.get_or_none(
             (AlbumDiscoveryOrder.library_key == library_key)
-            & (AlbumDiscoveryOrder.storefront == STOREFRONT)
+            & (AlbumDiscoveryOrder.storefront == storefront)
             & (AlbumDiscoveryOrder.album_id == album_id)
         )
         return _order_from_row(row) if row is not None else None
@@ -156,11 +162,13 @@ def reserve_album_download(
     album_id: str,
     load_policy: Callable[[], Tuple[int, bool]],
     *,
+    storefront: str = STOREFRONT,
     now: Optional[datetime] = None,
     persist_selection: Optional[Callable[[], None]] = None,
 ) -> AlbumReservationResult:
     """Reserve a slot before dispatch. Only a new reservation permits dispatch."""
     _validate_release(library_key, album_id)
+    validate_storefront(storefront)
 
     with _write_transaction(library_key):
         max_albums_per_day, allow_new = load_policy()
@@ -169,7 +177,7 @@ def reserve_album_download(
             raise ValueError("allow_new must be a boolean")
         quota_date = _shanghai_date(now)
         quota = _get_quota(library_key, quota_date, max_albums_per_day)
-        existing = get_album_download_order(library_key, album_id)
+        existing = get_album_download_order(library_key, album_id, storefront=storefront)
         if existing is not None:
             if persist_selection is not None:
                 persist_selection()
@@ -181,7 +189,7 @@ def reserve_album_download(
 
         order = AlbumDiscoveryOrder.create(
             library_key=library_key,
-            storefront=STOREFRONT,
+            storefront=storefront,
             album_id=album_id,
             quota_date=quota_date,
             status=RESERVED,
@@ -206,19 +214,21 @@ def record_album_discovery_reuse(
     album_id: str,
     persist_selection: Callable[[], None],
     *,
+    storefront: str = STOREFRONT,
     oracle_task_id: Optional[str] = None,
     now: Optional[datetime] = None,
 ) -> Optional[AlbumDownloadOrder]:
     """Record a local complete album or an independently accepted Oracle task."""
     _validate_release(library_key, album_id)
+    validate_storefront(storefront)
     if oracle_task_id is not None:
         _validate_text(oracle_task_id, "oracle_task_id", 128)
     with _write_transaction(library_key):
-        order = get_album_download_order(library_key, album_id)
+        order = get_album_download_order(library_key, album_id, storefront=storefront)
         if order is None and oracle_task_id is not None:
             order = _order_from_row(AlbumDiscoveryOrder.create(
                 library_key=library_key,
-                storefront=STOREFRONT,
+                storefront=storefront,
                 album_id=album_id,
                 quota_date=_shanghai_date(now),
                 status=ASSOCIATED,
@@ -239,6 +249,7 @@ def update_album_download_task(
             .where(
                 (AlbumDiscoveryOrder.id == order.id)
                 & (AlbumDiscoveryOrder.library_key == order.library_key)
+                & (AlbumDiscoveryOrder.storefront == order.storefront)
                 & (AlbumDiscoveryOrder.status == order.status)
                 & (AlbumDiscoveryOrder.oracle_task_id == order.oracle_task_id)
                 & AlbumDiscoveryOrder.status.in_((SUBMITTED, ASSOCIATED))
@@ -255,6 +266,7 @@ def _finish_reservation(
         row = AlbumDiscoveryOrder.get_or_none(
             (AlbumDiscoveryOrder.id == order.id)
             & (AlbumDiscoveryOrder.library_key == order.library_key)
+            & (AlbumDiscoveryOrder.storefront == order.storefront)
         )
         if row is None:
             return False
@@ -286,6 +298,7 @@ def release_album_download_reservation(order: AlbumDownloadOrder) -> bool:
             .where(
                 (AlbumDiscoveryOrder.id == order.id)
                 & (AlbumDiscoveryOrder.library_key == order.library_key)
+                & (AlbumDiscoveryOrder.storefront == order.storefront)
                 & (AlbumDiscoveryOrder.status == RESERVED)
             )
             .execute()

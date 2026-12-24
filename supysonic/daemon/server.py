@@ -246,6 +246,12 @@ class Daemon:
             enabled=discovery_configured,
         )
         self.__scheduler.register(
+            "album-discovery-regional-preview",
+            self.__run_regional_preview,
+            self.__get_recommend_refresh_interval(),
+            enabled=discovery_configured,
+        )
+        self.__scheduler.register(
             "album-discovery-reconcile",
             self.__reconcile_album_discovery,
             self.__get_recommend_refresh_interval(),
@@ -262,7 +268,7 @@ class Daemon:
         from ..bilibili_discovery.service import run_bilibili_discovery
 
         try:
-            if load_album_discovery_settings(self.__config).storefront == "tr":
+            if load_album_discovery_settings(self.__config).storefront != "cn":
                 return {"status": "paused"}
             return run_bilibili_discovery(self.__config)
         except (BilibiliDiscoverySettingsError, AlbumDiscoverySettingsError):
@@ -272,21 +278,25 @@ class Daemon:
     def __run_album_discovery(self) -> dict:
         try:
             settings = load_album_discovery_settings(self.__config)
-            if settings.storefront == "tr":
-                from ..regional_discovery import run_requested_preview
-                return run_requested_preview(self.__config)
             if not settings.auto_submit:
                 return {"status": "paused"}
-            return AlbumDiscoveryService.from_config(self.__config).run_nightly()
+            return AlbumDiscoveryService.from_config(self.__config, with_catalog=False).run_nightly()
         except (AlbumDiscoveryError, AlbumDiscoverySettingsError) as exc:
             logger.warning("Album discovery scheduling unavailable: %s", exc)
             return {"status": "unavailable"}
 
+    def __run_regional_preview(self) -> dict:
+        from ..regional_discovery import run_requested_preview
+
+        try:
+            return run_requested_preview(self.__config)
+        except (AlbumDiscoveryError, AlbumDiscoverySettingsError) as exc:
+            logger.warning("Regional preview scheduling unavailable: %s", exc)
+            return {"status": "unavailable"}
+
     def __reconcile_album_discovery(self) -> dict:
         try:
-            # Reconciliation can retry a pending submission, even with zero new slots.
-            if load_album_discovery_settings(self.__config).storefront == "tr":
-                return {"status": "paused"}
+            # The service reconciles existing orders even if new dispatch is unavailable.
             return AlbumDiscoveryService.from_config(
                 self.__config, with_catalog=False
             ).reconcile_orders()

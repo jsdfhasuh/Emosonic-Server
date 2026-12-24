@@ -8,6 +8,7 @@ from peewee import (
     UUIDField,
 )
 
+from ..album_discovery_storefront import DEFAULT_STOREFRONT
 from .core import PrimaryKeyField, _Model, now
 from .library import Track
 from .users import User
@@ -38,17 +39,19 @@ class AlbumDiscoveryPreview(_Model):
     id = PrimaryKeyField()
     user = ForeignKeyField(User, backref="+", on_delete="CASCADE")
     library_key = CharField(max_length=128)
+    storefront = CharField(max_length=2, default=DEFAULT_STOREFRONT)
     day = DateField()
     payload = TextField()
     created_at = DateTimeField(default=now)
 
     class Meta:
-        indexes = ((("user", "library_key", "day"), True),)
+        indexes = ((("user", "library_key", "storefront", "day"), True),)
 
 
 class AlbumDiscoveryRelease(_Model):
     id = PrimaryKeyField()
     library_key = CharField(max_length=128)
+    storefront = CharField(max_length=2, default=DEFAULT_STOREFRONT)
     album_id = CharField(max_length=64)
     album_url = TextField()
     title = TextField()
@@ -63,7 +66,7 @@ class AlbumDiscoveryRelease(_Model):
     created_at = DateTimeField(default=now)
 
     class Meta:
-        indexes = ((("library_key", "album_id"), True),)
+        indexes = ((("library_key", "storefront", "album_id"), True),)
 
 
 class AlbumDiscoverySelection(_Model):

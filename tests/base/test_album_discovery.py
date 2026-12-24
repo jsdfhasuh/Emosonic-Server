@@ -90,6 +90,40 @@ class AlbumDiscoveryTestCase(unittest.TestCase):
         self.assertEqual(resumed.status, "reserved")
         self.assertEqual((resumed.quota.submitted, resumed.quota.remaining), (1, 0))
 
+    def test_storefront_switch_fences_existing_order_and_new_reservations(self) -> None:
+        self.write_settings(storefront="tr", maxAlbumsPerDay=3, autoSubmit=False)
+        disabled = reserve_discovered_album(
+            self.daemon_config, "main", "100", storefront="tr", automatic=True, now=self.now,
+        )
+        self.assertEqual(disabled.status, "submission_disabled")
+        original = reserve_discovered_album(
+            self.web_config, "main", "100", storefront="tr", automatic=False, now=self.now,
+        )
+        self.assertEqual(original.status, "reserved")
+        self.assertEqual(original.order.storefront, "tr")
+
+        self.write_settings(storefront="jp", maxAlbumsPerDay=3, autoSubmit=True)
+        for album_id in ("100", "200"):
+            with self.subTest(album_id=album_id), self.assertRaisesRegex(
+                AlbumDiscoverySettingsError, "storefront changed"
+            ):
+                reserve_discovered_album(
+                    self.web_config, "main", album_id, storefront="tr", automatic=False,
+                    now=self.now, persist_selection=lambda: self.fail("stale selection persisted"),
+                )
+        self.settings_file.unlink()
+        with self.assertRaisesRegex(AlbumDiscoverySettingsError, "Cannot read"):
+            reserve_discovered_album(self.web_config, "main", "200", automatic=False, now=self.now)
+        self.assertEqual(db.AlbumDiscoveryOrder.select().count(), 1)
+
+        self.write_settings(storefront="jp", maxAlbumsPerDay=3, autoSubmit=True)
+        second = reserve_discovered_album(
+            self.daemon_config, "main", "100", storefront="jp", automatic=True, now=self.now,
+        )
+        self.assertEqual(second.status, "reserved")
+        self.assertNotEqual(second.order.id, original.order.id)
+        self.assertEqual(second.quota.remaining, 1)
+
     def test_manual_and_automatic_share_the_last_slot(self) -> None:
         self.write_settings(maxAlbumsPerDay=1, autoSubmit=True)
         for library, automatic_id, second_status in (

@@ -93,9 +93,11 @@ class BilibiliDiscoveryOrderTestCase(unittest.TestCase):
             catalog=self.catalog, oracle=self.oracle,
         )
 
-    def write_policy(self, limit: int, legacy_auto_submit: bool) -> None:
+    def write_policy(self, limit: int, legacy_auto_submit: bool, *, storefront: str = "cn") -> None:
         self.settings_file.write_text(json.dumps({
-            "aiDiscovery": {"maxAlbumsPerDay": limit, "autoSubmit": legacy_auto_submit},
+            "aiDiscovery": {
+                "maxAlbumsPerDay": limit, "autoSubmit": legacy_auto_submit, "storefront": storefront,
+            },
         }), encoding="utf-8")
 
     def discovery(self, album, track, key: str = ""):
@@ -265,6 +267,19 @@ class BilibiliDiscoveryOrderTestCase(unittest.TestCase):
         self.assertEqual(self.oracle.attempts[0][-1], str(original.id))
         self.assertEqual(self.target_allowed.call_count, 2)
         self.assertEqual(get_album_download_order("main", self.first.album.album_id).status, "submitted")
+
+    def test_storefront_switch_blocks_legacy_bilibili_orders_and_replay(self) -> None:
+        first = self.discovery(self.first.album, self.first.album.tracks[0])
+        second = self.discovery(self.second.album, self.second.album.tracks[0])
+        with patch.object(self.oracle, "submit", side_effect=RuntimeError("fixture interruption")):
+            with self.assertRaises(RuntimeError):
+                self.confirm_bilibili(first)
+        self.write_policy(13, True, storefront="fr")
+        result = self.confirm_bilibili(second, self.second.album, self.second.representative_song_id)
+        self.assertEqual(result.status, "submission_disabled")
+        self.assertIsNone(get_album_download_order("main", self.second.album.album_id))
+        self.service.reconcile_orders(now=self.now)
+        self.assertFalse(self.oracle.attempts)
 
     def test_invalid_catalog_or_target_cannot_dispatch(self) -> None:
         album = self.first.album

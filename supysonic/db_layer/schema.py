@@ -2,7 +2,7 @@ import sys
 
 from .core import db
 
-SCHEMA_VERSION = "20261219"
+SCHEMA_VERSION = "20261224"
 RESOURCE_PACKAGE = "supysonic"
 
 

@@ -4,8 +4,9 @@ import json
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Mapping, Optional, Tuple, Union
+from typing import Mapping, NamedTuple, Optional, Tuple, Union
 
+from .album_discovery_storefront import DEFAULT_STOREFRONT, validate_storefront
 from .config import DefaultConfig
 
 
@@ -16,11 +17,49 @@ class AlbumDiscoverySettingsError(ValueError):
     """The settings for new album submissions could not be loaded."""
 
 
+class InterestWeights(NamedTuple):
+    today: int = 40
+    last7Days: int = 25
+    last30Days: int = 20
+    last90Days: int = 15
+
+
+class AlbumAllocation(NamedTuple):
+    today: int = 5
+    last7Days: int = 3
+    longTerm: int = 2
+    bilibili: int = 2
+    exploration: int = 1
+
+
+class BehaviorWeights(NamedTuple):
+    play: int = 4
+    revisit: int = 10
+    starredToday: int = 14
+    artistExploration: int = 9
+    artistDeepExploration: int = 14
+
+
+def _weights(discovery, key, defaults):
+    values = discovery.get(key, {})
+    if not isinstance(values, dict) or values.keys() - defaults._fields:
+        raise AlbumDiscoverySettingsError(f"aiDiscovery.{key} must contain only known weight fields.")
+    if any(type(value) is not int or not 0 <= value <= 10000 for value in values.values()):
+        raise AlbumDiscoverySettingsError(f"aiDiscovery.{key} requires integers from 0 to 10000.")
+    weights = defaults._replace(**values)
+    if not any(weights) and key != "behaviorWeights":
+        raise AlbumDiscoverySettingsError(f"aiDiscovery.{key} requires at least one positive weight.")
+    return weights
+
+
 @dataclass(frozen=True)
 class AlbumDiscoverySettings:
     max_albums_per_day: int = 1
     auto_submit: bool = False
-    storefront: str = "cn"
+    storefront: str = DEFAULT_STOREFRONT
+    interest_weights: InterestWeights = InterestWeights()
+    album_allocation: AlbumAllocation = AlbumAllocation()
+    behavior_weights: BehaviorWeights = BehaviorWeights()
     daily_discovery_percent: int = 20
     daily_discovery_limit: int = 6
 
@@ -166,10 +205,14 @@ def load_album_discovery_settings(
     auto_submit = discovery.get("autoSubmit", defaults.auto_submit)
     if not isinstance(auto_submit, bool):
         raise AlbumDiscoverySettingsError("aiDiscovery.autoSubmit must be a boolean.")
-    storefront = discovery.get("storefront", "cn")
-    if storefront not in ("cn", "tr"):
-        raise AlbumDiscoverySettingsError("aiDiscovery.storefront must be cn or tr.")
-    if storefront == "tr":
-        # Turkish discovery is a preview. Even stale CN submission flags cannot reserve a slot.
-        return AlbumDiscoverySettings(0, False, storefront, percent, limit)
-    return AlbumDiscoverySettings(max_albums, auto_submit, storefront, percent, limit)
+    try:
+        storefront = validate_storefront(discovery.get("storefront", defaults.storefront))
+    except ValueError as exc:
+        raise AlbumDiscoverySettingsError(f"aiDiscovery.{exc}") from None
+    return AlbumDiscoverySettings(
+        max_albums, auto_submit, storefront,
+        _weights(discovery, "interestWeights", defaults.interest_weights),
+        _weights(discovery, "albumAllocation", defaults.album_allocation),
+        _weights(discovery, "behaviorWeights", defaults.behavior_weights),
+        percent, limit,
+    )

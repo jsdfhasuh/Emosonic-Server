@@ -61,6 +61,34 @@ class AlbumDiscoverySettingsTestCase(unittest.TestCase):
                 load_album_discovery_settings(config), AlbumDiscoverySettings(3, True)
             )
 
+    def test_invalid_weight_groups_fail_closed(self):
+        for key, values in (("interestWeights", dict(today=0, last7Days=0, last30Days=0, last90Days=0)),
+                            ("albumAllocation", dict(today=0, last7Days=0, longTerm=0, bilibili=0, exploration=0)),
+                            ("behaviorWeights", {"unknown": 1}), ("interestWeights", None),
+                            ("albumAllocation", []), ("behaviorWeights", {"play": True}),
+                            ("interestWeights", {"today": -1}), ("interestWeights", {"today": 1.5}),
+                            ("albumAllocation", {"today": 10001})):
+            with self.subTest(key=key, values=values):
+                self.write_settings({"aiDiscovery": {key: values, "autoSubmit": True}})
+                with self.assertRaisesRegex(AlbumDiscoverySettingsError, key):
+                    load_album_discovery_settings(self.config)
+
+    def test_normalized_scores_and_behavior_overrides(self):
+        from datetime import date
+        from supysonic.regional_listening import _score_interest
+
+        for scale in (1, 10):
+            self.write_settings({"aiDiscovery": {
+                "interestWeights": dict(today=3*scale, last7Days=scale, last30Days=0, last90Days=0),
+                "behaviorWeights": {"revisit": 12},
+            }})
+            settings = load_album_discovery_settings(self.config)
+            self.assertEqual(settings.behavior_weights.play, 4)
+            row = dict(artist="Artist", plays_today=2, returns_today=1, starred_today=False,
+                       days7=1, days=1, days90=1, starred=False)
+            _score_interest({1: row}, date(2026, 12, 13), settings)
+            self.assertEqual(row["interest"], 42.5)
+
     def test_daily_discovery_bounds_are_independent_of_album_quota(self) -> None:
         for key, bad in (("dailyDiscoveryPercent", 101), ("dailyDiscoveryLimit", 7)):
             for value in (bad, -1, 0.1, "2", True, None):
@@ -101,6 +129,24 @@ class AlbumDiscoverySettingsTestCase(unittest.TestCase):
             with self.subTest(root=root):
                 self.write_settings(root)
                 with self.assertRaisesRegex(AlbumDiscoverySettingsError, "JSON object"):
+                    load_album_discovery_settings(self.config)
+
+    def test_generic_storefront_preserves_dispatch_settings(self) -> None:
+        for storefront in ("cn", "tr", "jp"):
+            with self.subTest(storefront=storefront):
+                self.write_settings({"aiDiscovery": {
+                    "storefront": storefront, "maxAlbumsPerDay": 13, "autoSubmit": True,
+                }})
+                self.assertEqual(
+                    load_album_discovery_settings(self.config),
+                    AlbumDiscoverySettings(13, True, storefront),
+                )
+
+    def test_invalid_storefront_raises_instead_of_falling_back(self) -> None:
+        for storefront in ("TR", " tr", "cn ", "ｃｎ", "123", "", None, True, []):
+            with self.subTest(storefront=storefront):
+                self.write_settings({"aiDiscovery": {"storefront": storefront}})
+                with self.assertRaisesRegex(AlbumDiscoverySettingsError, "aiDiscovery.storefront"):
                     load_album_discovery_settings(self.config)
 
     def test_configured_unreadable_path_raises(self) -> None:

@@ -99,6 +99,8 @@ class AlbumDiscoveryDailyTestCase(TestBase):
         album_tracks: Optional[List[Track]] = None,
         ready_at: Optional[datetime] = READY_AT,
         seed_titles: Tuple[str, ...] = (),
+        storefront: str = "cn",
+        library_key: str = LIBRARY,
     ) -> AlbumDiscoverySelection:
         song_id = album_id + "1"
         song_tracks = [
@@ -106,9 +108,10 @@ class AlbumDiscoveryDailyTestCase(TestBase):
             for index, item in enumerate(album_tracks or [track])
         ]
         release = AlbumDiscoveryRelease.create(
-            library_key=self.LIBRARY,
+            library_key=library_key,
+            storefront=storefront,
             album_id=album_id,
-            album_url=f"https://music.apple.com/cn/album/fixture/{album_id}",
+            album_url=f"https://music.apple.com/{storefront}/album/fixture/{album_id}",
             title=track.album.name,
             artist=track.artist.name,
             expected_tracks=json.dumps({"tracks": [
@@ -285,6 +288,53 @@ class AlbumDiscoveryDailyTestCase(TestBase):
         unrelated = buildRecommendationReasonMap(self.user, [representative], playlist=existing)
         self.assertNotIn("Seed title", unrelated[str(representative.id)])
 
+    def test_today_revisits_breadth_and_stars(self):
+        from supysonic.album_discovery_context import _local_naive
+        from supysonic.album_discovery_quota import SHANGHAI
+        from supysonic.regional_listening import _listening_windows, _rank_seeds
+
+        start = datetime(2026, 11, 26, tzinfo=SHANGHAI)
+        album = self._album("少女时代", "Sample")
+        songs = [self._track(f"Song {i}", album, i + 1) for i in range(9)]
+        loop = self._track("Loop")
+        hidden = self._track("Hidden", album, 10)
+        set_recommendation_feedback(self.user, str(hidden.id), "dislike_song")
+        for minute, track in enumerate([songs[0], songs[1], songs[0], *songs[1:], songs[0], hidden] + [loop]*30):
+            User_Play_Activity.create(user=self.user, track=track, time=_local_naive(start + timedelta(minutes=minute)))
+        for i in (0, 1):
+            StarredTrack.create(user=self.user, starred=songs[i], date=_local_naive(start + timedelta(minutes=5)))
+        before = _local_naive(start - timedelta(seconds=1))
+        User_Play_Activity.create(user=self.user, track=loop, time=before)
+        StarredTrack.create(user=self.user, starred=loop, date=before)
+        User_Play_Activity.create(user=self.other, track=songs[0], time=_local_naive(start))
+        rows, _ = _listening_windows(self.user, start + timedelta(hours=1))
+        best, other = _rank_seeds(rows, [loop.id])
+        self.assertEqual((best["title"], best["plays_today"], best["artist_tracks_today"]), ("Song 0", 3, 9))
+        self.assertEqual((best["returns_today"], best["starred_today"]), (2, True))
+        self.assertEqual((other["returns_today"], other["starred_today"], other["days7"]), (0, False, 2))
+        self.assertEqual(other["interest"], 31)
+        self.assertNotIn(hidden.id, rows)
+
+    def test_yesterdays_interest_beats_priority_zero_backlog(self):
+        ordinary = self._ordinary(5)
+        settings = Path(self.root.path) / "settings.json"
+        settings.write_text(json.dumps({"aiDiscovery": {"storefront": "tr"}}))
+        self.config.ALBUM_DISCOVERY = {"settings_file": str(settings), "target_user": self.user.name,
+                                       "library_key": self.LIBRARY}
+        User_Play_Activity.create(user=self.user, track=self._track("Seed"))
+        self._store_ready_selection("101", self._track("Backlog"), storefront="tr", priority=0)
+        track = self._track("Fresh")
+        fresh = self._store_ready_selection("102", track, storefront="tr", priority=5)
+        fresh.evidence = json.dumps([dict(selected=True, song_id=fresh.representative_song_id,
+            relation="listening", seed_title="Genie", seed_artist="少女时代",
+            listening=dict(interest_day="2026-11-26", interest=51, plays_today=3, artist_tracks_today=9))])
+        fresh.save()
+        self.assertEqual(self._create_daily(self.FIRST_DAY, ordinary), 1)
+        playlist = getRecommendedPlaylistForDay(self.user, self.FIRST_DAY)
+        self.assertEqual(playlist.get_tracks()[3], track)
+        reason = buildRecommendationReasonMap(self.user, [track], playlist=playlist)[str(track.id)]
+        self.assertIn("昨天你听了少女时代的 9 首歌，其中《Genie》播放了 3 次", reason)
+
     def test_daily_style_explanation_uses_both_listened_songs(self) -> None:
         representative = self._track("New recording")
         selection = self._store_ready_selection("401", representative, seed_titles=("Song A",))
@@ -300,6 +350,58 @@ class AlbumDiscoveryDailyTestCase(TestBase):
         reasons = buildRecommendationReasonMap(self.user, [representative], playlist=playlist)
         self.assertIn("《Song A》和《Song B》", reasons[str(representative.id)])
         self.assertIn("K-Pop编辑精选", reasons[str(representative.id)])
+
+    def test_daily_places_active_storefronts_same_id_release_in_target_library(self) -> None:
+        ordinary = self._ordinary(5)
+        settings_file = Path(self.root.path) / "settings.json"
+        self.config.ALBUM_DISCOVERY = {
+            "settings_file": str(settings_file), "target_user": self.user.name,
+            "library_key": self.LIBRARY,
+        }
+        self._store_ready_selection("408", self._track("China release"), priority=0)
+        User_Play_Activity.create(user=self.user, track=self._track("Played seed"))
+        for storefront, day, relation in (
+            ("tr", self.FIRST_DAY, "bilibili"), ("fr", "2026-11-28", "listening"),
+        ):
+            with self.subTest(storefront=storefront):
+                settings_file.write_text(json.dumps({"aiDiscovery": {"storefront": storefront}}), encoding="utf-8")
+                self._store_ready_selection(
+                    "408", self._track("Wrong library"), storefront=storefront, library_key="other", priority=0,
+                )
+                representative = self._track(f"Playable {storefront} release")
+                selection = self._store_ready_selection("408", representative, storefront=storefront, priority=1)
+                selection.evidence = json.dumps([{
+                    "song_id": selection.representative_song_id, "selected": True, "relation": relation,
+                    "source_song_title": "Watched song", "seed_title": "Listened song",
+                }])
+                selection.save()
+                self.assertEqual(self._create_daily(day, ordinary), 1)
+                playlist = getRecommendedPlaylistForDay(self.user, day)
+                self.assertEqual(playlist.get_tracks(), ordinary[:3] + [representative, ordinary[3]])
+                placement = AlbumDiscoveryPlacement.get(AlbumDiscoveryPlacement.playlist_id == playlist.id)
+                self.assertEqual((placement.position, placement.selection_id), (4, selection.id))
+                reasons = buildRecommendationReasonMap(self.user, [representative], playlist=playlist)
+                reason = reasons[str(representative.id)]
+                self.assertIn(f"{storefront.upper()} 区", reason)
+                self.assertIn("B 站看过《Watched song》" if relation == "bilibili" else "常听的《Listened song》", reason)
+                self.assertNotIn("编辑精选", reason)
+                AlbumDiscoveryOrder.create(
+                    library_key=self.LIBRARY, album_id="408", storefront=storefront,
+                    quota_date=self.READY_AT.date(), status="submitted",
+                )
+                metrics = album_discovery_metrics(
+                    self.user, self.LIBRARY, storefront=storefront, now=self.READY_AT + timedelta(days=3),
+                )
+                self.assertEqual((metrics["readyAlbums"], metrics["submittedAlbums"]), (1, 1))
+
+    def test_unreadable_settings_skip_discovery_and_keep_ordinary_playlists(self) -> None:
+        ordinary = self._ordinary(4)
+        self._store_ready_selection("408", self._track("China release"))
+        self.config.ALBUM_DISCOVERY = {"settings_file": str(Path(self.root.path) / "missing.json")}
+        User_Play_Activity.create(user=self.user, track=self._track("Played seed"))
+        self.assertEqual(self._create_daily(self.FIRST_DAY, ordinary), 1)
+        self.assertEqual(getRecommendedPlaylistForDay(self.user, self.FIRST_DAY).get_tracks(), ordinary)
+        self.assertFalse(AlbumDiscoveryPlacement.select().exists())
 
     def test_skips_played_disliked_recent_and_not_ready_representatives(self) -> None:
         ordinary = self._ordinary(3)

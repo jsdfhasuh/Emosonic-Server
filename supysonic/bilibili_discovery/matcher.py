@@ -19,6 +19,7 @@ from ..album_discovery_catalog import (
     catalog_identifier,
     normalize_music_name,
 )
+from ..album_discovery_storefront import album_url_identity
 from ..db import Album, Artist, Track, TrackArtist, User, User_Play_Activity, connection_scope
 from ..recommendation_feedback import track_matches_negative_recommendation_feedback
 
@@ -320,7 +321,8 @@ def _verified_release(
     except (TypeError, ValueError, KeyError):
         return None
     if (
-        verified_album.album_id not in song.album_ids
+        album_url_identity(verified_album.url) != ("cn", verified_album.album_id)
+        or verified_album.album_id not in song.album_ids
         or (album_hint and normalize_music_name(verified_album.title) != normalize_music_name(album_hint))
     ):
         return None

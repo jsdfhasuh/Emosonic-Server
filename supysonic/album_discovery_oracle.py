@@ -1,4 +1,4 @@
-"""Oracle control and delivery manifest client for verified CN releases."""
+"""Oracle control and delivery manifest client for verified releases."""
 
 import hashlib
 import hmac
@@ -6,15 +6,15 @@ import json
 import re
 from dataclasses import dataclass
 from pathlib import PurePosixPath
-from typing import Mapping, Optional, Tuple
+from typing import Optional, Tuple
 from urllib.parse import unquote, urlsplit
 
 import requests
 
 from .album_discovery_catalog import CatalogArtist, catalog_identifier, normalize_music_name
+from .album_discovery_storefront import DEFAULT_STOREFRONT, album_url_identity
 
 
-_ALBUM_ID = re.compile(r"[1-9][0-9]{0,63}")
 _TASK_ID = re.compile(r"[A-Za-z0-9_-]{1,100}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _STATES = {"absent", "submitted", "associated", "unknown", "rejected"}
@@ -46,25 +46,8 @@ def _subscription_artist(row: dict) -> CatalogArtist:
 
 
 def cn_album_id(url: object) -> Optional[str]:
-    """Return the ID of a whole CN release URL, with no single-track query."""
-    if not isinstance(url, str) or url != url.strip() or any(ord(c) < 32 for c in url):
-        return None
-    try:
-        parsed = urlsplit(url)
-    except ValueError:
-        return None
-    if parsed.scheme != "https" or parsed.netloc.lower() != "music.apple.com":
-        return None
-    if "?" in url or "#" in url:
-        return None
-    parts = parsed.path.strip("/").split("/")
-    if len(parts) not in (3, 4) or parts[:2] != ["cn", "album"]:
-        return None
-    if len(parts) == 4:
-        slug = unquote(parts[2])
-        if slug in ("", ".", "..") or "/" in slug or "\\" in slug:
-            return None
-    return parts[-1] if _ALBUM_ID.fullmatch(parts[-1]) else None
+    identity = album_url_identity(url)
+    return identity[1] if identity and identity[0] == DEFAULT_STOREFRONT else None
 
 
 def parse_delivery_path(path: object) -> Optional[PurePosixPath]:
@@ -93,14 +76,14 @@ class DeliveryManifest:
 
     @classmethod
     def from_payload(
-        cls, payload: object, batch_id: str, album_id: str
+        cls, payload: object, batch_id: str, album_id: str, *, storefront: str = DEFAULT_STOREFRONT,
     ) -> "DeliveryManifest":
         if not isinstance(payload, dict) or payload.get("id") != batch_id:
             raise ValueError("delivery batch ID mismatch")
         url, state, files, digest = (
             payload.get(key) for key in ("url", "state", "files", "manifestSha256")
         )
-        if cn_album_id(url) != album_id:
+        if album_url_identity(url) != (storefront, album_id):
             raise ValueError("delivery batch album mismatch")
         if state not in ("ready", "acknowledged", "cleaned"):
             raise ValueError("invalid delivery batch state")
@@ -247,7 +230,7 @@ class OracleAlbumClient:
 
     def _state(
         self, response: Optional[Tuple[int, object]], album_id: str,
-        order_id: Optional[str],
+        order_id: Optional[str], storefront: str,
     ) -> OracleAlbumState:
         if response is None:
             return OracleAlbumState("unknown", detail="oracle_unavailable")
@@ -259,6 +242,7 @@ class OracleAlbumClient:
         )
         if (
             payload.get("albumId") != album_id or payload.get("orderId") != order_id
+            or payload.get("storefront", DEFAULT_STOREFRONT) != storefront
             or not isinstance(status, str) or status not in _STATES
             or not isinstance(batch_ids, list)
             or (task_id is not None and (
@@ -277,7 +261,8 @@ class OracleAlbumClient:
         ):
             return OracleAlbumState("unknown", detail="oracle_response_invalid")
         manifests = []
-        detail = ""
+        reason = payload.get("reason")
+        detail = reason if reason in ("worker_storefront_mismatch", "worker_storefront_unconfigured") else ""
         seen = set()
         for batch_id in batch_ids:
             if not isinstance(batch_id, str) or not _TASK_ID.fullmatch(batch_id):
@@ -293,7 +278,9 @@ class OracleAlbumClient:
                 detail = "delivery_manifest_unavailable"
                 continue
             try:
-                manifests.append(DeliveryManifest.from_payload(manifest[1], batch_id, album_id))
+                manifests.append(DeliveryManifest.from_payload(
+                    manifest[1], batch_id, album_id, storefront=storefront,
+                ))
             except ValueError:
                 detail = "delivery_manifest_invalid"
         return OracleAlbumState(status, task_id, tuple(manifests), detail, task_status)
@@ -302,9 +289,11 @@ class OracleAlbumClient:
         self, album_id: str, album_url: str, task_id: Optional[str] = None,
         order_id: Optional[str] = None,
     ) -> OracleAlbumState:
-        if cn_album_id(album_url) != album_id:
-            return OracleAlbumState("unknown", detail="invalid_cn_release_url")
-        params = {}
+        identity = album_url_identity(album_url)
+        if identity is None or identity[1] != album_id:
+            return OracleAlbumState("unknown", detail="invalid_release_url")
+        storefront = identity[0]
+        params = {"storefront": storefront}
         if order_id is not None:
             params["orderId"] = order_id
         if task_id is not None:
@@ -312,7 +301,7 @@ class OracleAlbumClient:
         response = self._request(
             "GET", "/api/discovery/albums/" + album_id, self._token, params=params
         )
-        return self._state(response, album_id, order_id)
+        return self._state(response, album_id, order_id, storefront)
 
     def submit(self, album_id: str, album_url: str, order_id: str) -> OracleAlbumState:
         return self._post_order(album_id, album_url, order_id, "")
@@ -327,10 +316,13 @@ class OracleAlbumClient:
     def _post_order(
         self, album_id: str, album_url: str, order_id: str, suffix: str,
     ) -> OracleAlbumState:
-        if cn_album_id(album_url) != album_id or not isinstance(order_id, str) or not _TASK_ID.fullmatch(order_id):
-            return OracleAlbumState("unknown", detail="invalid_cn_release_or_order")
-        payload: Mapping[str, str] = {"url": album_url, "orderId": order_id}
+        identity = album_url_identity(album_url)
+        if (identity is None or identity[1] != album_id
+                or not isinstance(order_id, str) or not _TASK_ID.fullmatch(order_id)):
+            return OracleAlbumState("unknown", detail="invalid_release_or_order")
+        storefront = identity[0]
+        payload = {"url": album_url, "orderId": order_id, "storefront": storefront}
         response = self._request(
             "POST", "/api/discovery/albums/" + album_id + suffix, self._token, json=payload
         )
-        return self._state(response, album_id, order_id)
+        return self._state(response, album_id, order_id, storefront)

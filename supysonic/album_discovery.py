@@ -13,6 +13,7 @@ from .album_discovery_settings import (
     AlbumDiscoverySettingsError,
     load_album_discovery_settings,
 )
+from .album_discovery_storefront import DEFAULT_STOREFRONT, validate_storefront
 
 
 @dataclass(frozen=True)
@@ -44,18 +45,24 @@ def reserve_discovered_album(
     album_id: str,
     *,
     automatic: bool,
+    storefront: str = DEFAULT_STOREFRONT,
     now: Optional[datetime] = None,
     persist_selection: Optional[Callable[[], None]] = None,
 ) -> AlbumReservationResult:
     """Reload settings and reserve a slot before submitting a verified album.
 
     Only a result with status ``reserved`` permits a new Oracle request.
-    Invalid settings raise ``AlbumDiscoverySettingsError`` and leave the quota intact.
+    Invalid settings or a storefront change leave the quota intact.
     """
+    validate_storefront(storefront)
+
     def load_policy() -> Tuple[int, bool]:
         settings = load_album_discovery_settings(config)
+        if settings.storefront != storefront:
+            raise AlbumDiscoverySettingsError("Album discovery storefront changed.")
         return settings.max_albums_per_day, not automatic or settings.auto_submit
 
     return reserve_album_download(
-        library_key, album_id, load_policy, now=now, persist_selection=persist_selection
+        library_key, album_id, load_policy, storefront=storefront, now=now,
+        persist_selection=persist_selection,
     )

@@ -13,6 +13,7 @@ from ..album_discovery_settings import (
     AlbumDiscoverySettingsError,
     album_discovery_target_user,
     load_album_discovery_runtime,
+    load_album_discovery_settings,
 )
 from ..db import AlbumDiscoveryRelease, Track, User
 from ..recommendation_feedback import track_matches_negative_recommendation_feedback
@@ -80,6 +81,8 @@ def load_bilibili_ready_recordings(
     try:
         if album_discovery_target_user(config) != user.name:
             return ()
+        if load_album_discovery_settings(config).storefront != "cn":
+            return ()
         runtime = load_album_discovery_runtime(config)
     except AlbumDiscoverySettingsError:
         logger.warning("Bilibili daily source skipped because album discovery settings are invalid")
@@ -100,6 +103,7 @@ def load_bilibili_ready_recordings(
         .join(AlbumDiscoveryRelease, JOIN.LEFT_OUTER)
         .where(
             BilibiliDiscoveryRun.user == user,
+            BilibiliDiscoveryCandidate.release.is_null(True) | (AlbumDiscoveryRelease.storefront == "cn"),
             BilibiliDiscoveryCandidate.status == "ready",
             BilibiliDiscoveryCandidate.ready_at <= current,
             BilibiliDiscoveryCandidate.ready_at > current - READY_WINDOW,

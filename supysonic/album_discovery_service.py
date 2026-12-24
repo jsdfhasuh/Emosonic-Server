@@ -7,7 +7,7 @@ from datetime import date, datetime, timezone
 from typing import Callable, Dict, Optional, Tuple, Union
 from uuid import UUID
 
-from peewee import DatabaseError, SqliteDatabase
+from peewee import DatabaseError, JOIN, SqliteDatabase
 
 from .album_discovery import (
     AlbumDiscoveryAvailability,
@@ -22,12 +22,11 @@ from .album_discovery_candidates import (
 )
 from .album_discovery_catalog import AppleMusicCatalog, CatalogAlbum, CatalogError
 from .album_discovery_delivery import AlbumReconciliation, reconcile_album
-from .album_discovery_oracle import OracleAlbumClient, OracleAlbumState, cn_album_id
+from .album_discovery_oracle import OracleAlbumClient, OracleAlbumState
 from .album_discovery_public_catalog import PublicAppleMusicCatalog
 from .album_discovery_quota import (
     RESERVED,
     SHANGHAI,
-    STOREFRONT,
     AlbumDownloadOrder,
     AlbumReservationResult,
     associate_album_download,
@@ -46,6 +45,7 @@ from .album_discovery_settings import (
     load_album_discovery_runtime,
     load_album_discovery_settings,
 )
+from .album_discovery_storefront import DEFAULT_STOREFRONT, album_url_identity
 from .db import (
     AlbumDiscoveryOrder,
     AlbumDiscoveryPlacement,
@@ -56,7 +56,11 @@ from .db import (
     User,
     connection_scope,
     db,
+    now as database_now,
 )
+from .openai_recommendations import OpenAIRecommendationError, recommendation_lease
+from .regional_catalog import lookup_release
+from .regional_discovery import discover_regional_candidates
 
 
 logger = logging.getLogger(__name__)
@@ -122,13 +126,16 @@ def _current_time(now: Optional[datetime]) -> datetime:
 
 
 def _release_album(release: AlbumDiscoveryRelease) -> CatalogAlbum:
-    return CatalogAlbum.from_payload({
+    album = CatalogAlbum.from_payload({
+        **json.loads(release.expected_tracks),
         "album_id": release.album_id,
         "title": release.title,
         "artist": release.artist,
         "url": release.album_url,
-        **json.loads(release.expected_tracks),
     })
+    if album.storefront != release.storefront:
+        raise ValueError("Stored release URL does not match its storefront")
+    return album
 
 
 def _catalog_for_config(
@@ -176,10 +183,26 @@ class AlbumDiscoveryService:
         if user.name != self.runtime.target_user:
             raise AlbumDiscoveryError("This account is not configured for album discovery.")
 
-    def _get_release(self, album_id: str) -> Optional[AlbumDiscoveryRelease]:
+    def _get_release(
+        self, album_id: str, storefront: str = DEFAULT_STOREFRONT,
+    ) -> Optional[AlbumDiscoveryRelease]:
         return AlbumDiscoveryRelease.get_or_none(
             AlbumDiscoveryRelease.library_key == self.library_key,
+            AlbumDiscoveryRelease.storefront == storefront,
             AlbumDiscoveryRelease.album_id == album_id,
+        )
+
+    def _dispatch_key(self, storefront: str, album_id: str) -> str:
+        return f"album-discovery-order/{self.library_key}/{storefront}/{album_id}"
+
+    def _dispatch_enabled(self, storefront: str, *, automatic: bool = False) -> bool:
+        try:
+            settings = load_album_discovery_settings(self.config)
+        except AlbumDiscoverySettingsError:
+            return False
+        return (
+            settings.storefront == storefront and settings.max_albums_per_day > 0
+            and (not automatic or settings.auto_submit)
         )
 
     def _save_release(
@@ -190,6 +213,7 @@ class AlbumDiscoveryService:
             del catalog_payload[field]
         release, _ = AlbumDiscoveryRelease.get_or_create(
             library_key=self.library_key,
+            storefront=album.storefront,
             album_id=album.album_id,
             defaults={
                 "album_url": album.url, "title": album.title, "artist": album.artist,
@@ -198,7 +222,7 @@ class AlbumDiscoveryService:
             },
         )
         if json.loads(release.expected_tracks)["tracks"] != catalog_payload["tracks"]:
-            raise AlbumDiscoveryError("The confirmed China release track list has changed.")
+            raise AlbumDiscoveryError("The confirmed release track list has changed.")
         return release
 
     def _previous_tracks(self, release: Optional[AlbumDiscoveryRelease]) -> tuple:
@@ -207,7 +231,10 @@ class AlbumDiscoveryService:
     def _read_oracle(
         self, album: CatalogAlbum, order: Optional[AlbumDownloadOrder]
     ) -> Optional[OracleAlbumState]:
-        if self.oracle is None or cn_album_id(album.url) != album.album_id:
+        identity = album_url_identity(album.url)
+        if self.oracle is None or identity is None or identity[1] != album.album_id:
+            return None
+        if order is not None and (order.storefront, order.album_id) != identity:
             return None
         return self.oracle.inspect(
             album.album_id, album.url,
@@ -237,8 +264,8 @@ class AlbumDiscoveryService:
         self, album: CatalogAlbum, song_id: str
     ) -> _ReleaseAssessment:
         with connection_scope():
-            release = self._get_release(album.album_id)
-        order = get_album_download_order(self.library_key, album.album_id)
+            release = self._get_release(album.album_id, album.storefront)
+        order = get_album_download_order(self.library_key, album.album_id, storefront=album.storefront)
         remote = self._read_oracle(album, order) if order else None
         inventory = self._inventory(
             album, song_id, release, remote,
@@ -267,39 +294,97 @@ class AlbumDiscoveryService:
             candidate, assessed.action, assessed.reconciliation, assessed.remote,
         )
 
+    @staticmethod
+    def _preview_candidates(row: AlbumDiscoveryPreview, *, nightly=False) -> AlbumDiscoveryCandidates:
+        payload = json.loads(row.payload)
+        discovery = AlbumDiscoveryCandidates.from_payload(payload["nightly"] if nightly else payload)
+        if any(item.album.storefront != row.storefront for item in discovery.candidates):
+            raise AlbumDiscoveryError("The preview contains a release from another storefront.")
+        return discovery
+
     def _load_preview(
-        self, user: User, current: datetime, *, generate: bool
+        self, user: User, current: datetime, *, generate: bool, storefront: str, nightly: bool = False,
     ) -> Tuple[Optional[AlbumDiscoveryPreview], Optional[AlbumDiscoveryCandidates]]:
+        regional = storefront != DEFAULT_STOREFRONT
+        evening = regional and current.hour >= self.runtime.auto_submit_hour
+
+        def cached(row):
+            if row is None:
+                return None
+            if nightly and regional:
+                payload = json.loads(row.payload)
+                if "nightly" in payload:
+                    return self._preview_candidates(row, nightly=True)
+                if "evening" not in payload:
+                    # Pre-upgrade snapshots have no marker. Keep them stable unless
+                    # their recorded listening cutoff proves they were daytime previews.
+                    end = (payload.get("diagnostics") or {}).get("listening", {}).get("end")
+                    if not end:
+                        return self._preview_candidates(row)
+                    if datetime.fromisoformat(end).astimezone(SHANGHAI).hour < self.runtime.auto_submit_hour:
+                        return None
+                elif not payload["evening"]:
+                    return None
+            return self._preview_candidates(row)
+
         selection_key = {
             "user": user,
             "library_key": self.library_key,
+            "storefront": storefront,
             "day": current.date(),
         }
         with connection_scope():
             row = AlbumDiscoveryPreview.get_or_none(**selection_key)
-        if row is not None:
-            return row, AlbumDiscoveryCandidates.from_payload(json.loads(row.payload))
+        saved = cached(row)
+        if saved is not None:
+            return row, saved
         if not generate:
             return None, None
-        if self.catalog is None:
-            raise AlbumDiscoveryError("Apple Music developer token is required for discovery.")
-        discovery = discover_album_candidates(self.config, user, self.catalog, now=current)
-        if discovery.reason not in _STABLE_PREVIEW:
-            return None, discovery
-        with connection_scope():
-            row, created = AlbumDiscoveryPreview.get_or_create(
-                **selection_key, defaults={"payload": _json(discovery.to_payload())}
-            )
-        if not created:
-            discovery = AlbumDiscoveryCandidates.from_payload(json.loads(row.payload))
-        return row, discovery
+        key = f"album-discovery-preview/{user.id}/{self.library_key}/{storefront}/{current.date()}"
+        try:
+            with connection_scope(), recommendation_lease(key, ttl_seconds=3600) as acquired:
+                if not acquired:
+                    return None, AlbumDiscoveryCandidates(reason="preview_busy")
+                row = AlbumDiscoveryPreview.get_or_none(**selection_key)
+                saved = cached(row)
+                if saved is not None:
+                    return row, saved
+                if load_album_discovery_settings(self.config).storefront != storefront:
+                    raise AlbumDiscoveryError("The storefront changed. Run a new preview.")
+                if storefront == DEFAULT_STOREFRONT:
+                    if self.catalog is None:
+                        self.catalog = _catalog_for_config(self.config)
+                    discovery = discover_album_candidates(self.config, user, self.catalog, now=current)
+                else:
+                    discovery = discover_regional_candidates(self.config, user, storefront, now=current)
+                if discovery.reason not in _STABLE_PREVIEW:
+                    return None, discovery
+                if any(item.album.storefront != storefront for item in discovery.candidates):
+                    raise AlbumDiscoveryError("The preview contains a release from another storefront.")
+                payload = discovery.to_payload()
+                if row is not None:
+                    # Preserve the original manual preview and its confirmation ID.
+                    original = json.loads(row.payload)
+                    original["nightly"] = payload
+                    row.payload = _json(original)
+                    row.save(only=[AlbumDiscoveryPreview.payload])
+                    return row, discovery
+                if regional:
+                    payload["evening"] = evening
+                row, created = AlbumDiscoveryPreview.get_or_create(
+                    **selection_key, defaults={"payload": _json(payload)},
+                )
+                return row, discovery if created else self._preview_candidates(row)
+        except OpenAIRecommendationError as exc:
+            raise AlbumDiscoveryError(str(exc)) from exc
 
     def preview(
         self, user: User, *, generate: bool = False, now: Optional[datetime] = None
     ) -> AlbumDiscoveryPreviewView:
         self._check_user(user)
         current = _current_time(now)
-        row, discovery = self._load_preview(user, current, generate=generate)
+        storefront = load_album_discovery_settings(self.config).storefront
+        row, discovery = self._load_preview(user, current, generate=generate, storefront=storefront)
         assessments = tuple(self._assess(item) for item in discovery.candidates) if discovery else ()
         return AlbumDiscoveryPreviewView(
             row.id if row else None, current.date(), discovery, assessments,
@@ -351,7 +436,7 @@ class AlbumDiscoveryService:
             for track in payload["tracks"]
             if inventory.ready and track.get("track_id")
         }
-        checked = datetime.now()
+        checked = database_now()
         with connection_scope(), db.atomic():
             updated = AlbumDiscoveryRelease.update(
                 reconciliation=_json(payload),
@@ -395,20 +480,20 @@ class AlbumDiscoveryService:
             ).where(AlbumDiscoveryRelease.id == release.id).execute()
 
     def _recheck(self, user: User, candidate: AlbumDiscoveryCandidate) -> AlbumDiscoveryCandidate:
-        if self.catalog is None:
-            raise AlbumDiscoveryError("Apple Music developer token is required for confirmation.")
+        album_id, storefront = candidate.album.album_id, candidate.album.storefront
         try:
-            live = self.catalog.get_release(candidate.album.album_id, refresh=True)
+            if storefront == DEFAULT_STOREFRONT:
+                if self.catalog is None:
+                    self.catalog = _catalog_for_config(self.config)
+                live = self.catalog.get_release(album_id, refresh=True)
+            else:
+                live = lookup_release(album_id, storefront)
         except CatalogError as exc:
-            raise AlbumDiscoveryError("China Apple Music catalog is temporarily unavailable.") from exc
+            raise AlbumDiscoveryError("The Apple Music storefront is temporarily unavailable.") from exc
         song_ids = {track.song_id for track in live.tracks} if live else set()
-        if (
-            live is None
-            or live.album_id != candidate.album.album_id
-            or cn_album_id(live.url) != live.album_id
-            or candidate.representative_song_id not in song_ids
-        ):
-            raise AlbumDiscoveryError("The selected representative is unavailable on this China release.")
+        if (live is None or live.album_id != album_id or album_url_identity(live.url) != (storefront, album_id)
+                or candidate.representative_song_id not in song_ids):
+            raise AlbumDiscoveryError("The selected representative is unavailable on this release.")
         verified = replace(
             candidate, album=live,
             evidence=tuple(item for item in candidate.evidence if item.song_id in song_ids),
@@ -423,20 +508,24 @@ class AlbumDiscoveryService:
         priority: int, *, automatic: bool, preview_day: date, now: Optional[datetime],
     ) -> AlbumDiscoveryConfirmation:
         verified = self._recheck(user, candidate)
+        storefront = verified.album.storefront
 
         def persist(inventory: AlbumReconciliation) -> None:
             if _current_time(now).date() != preview_day:
                 raise AlbumDiscoveryError("The Shanghai date changed. Run a new preview.")
+            if load_album_discovery_settings(self.config).storefront != storefront:
+                raise AlbumDiscoveryError("The storefront changed. Run a new preview.")
             self._save_selection(user, verified, priority, inventory)
 
         def reserve(persist_release: Callable[[], None]) -> AlbumReservationResult:
             return reserve_discovered_album(
                 self.config, self.library_key, verified.album.album_id, automatic=automatic,
-                now=now, persist_selection=persist_release,
+                storefront=storefront, now=now, persist_selection=persist_release,
             )
 
         return self._confirm_release(
-            verified.album, verified.representative_song_id, persist, reserve, now=now,
+            verified.album, verified.representative_song_id, persist, reserve,
+            now=now, automatic=automatic,
         )
 
     def _confirm_release(
@@ -446,48 +535,58 @@ class AlbumDiscoveryService:
         *,
         now: Optional[datetime],
         can_submit: Optional[Callable[[], bool]] = None,
+        dispatch_allowed: Optional[Callable[[], bool]] = None,
+        automatic: bool = False,
     ) -> AlbumDiscoveryConfirmation:
-        assessment = self._assess_release(album, song_id)
+        storefront, album_id = album.storefront, album.album_id
+        key = self._dispatch_key(storefront, album_id)
+        with connection_scope(), recommendation_lease(key) as acquired:
+            if not acquired:
+                return AlbumDiscoveryConfirmation(album_id, "pending")
+            assessment = self._assess_release(album, song_id)
 
-        def persist_assessment() -> None:
-            persist(assessment.reconciliation)
+            def persist_assessment() -> None:
+                persist(assessment.reconciliation)
 
-        order = get_album_download_order(self.library_key, album.album_id)
-        remote = assessment.remote
-        if order or assessment.action in ("reuse_local", "reuse_oracle"):
-            task_id = remote.task_id if remote and remote.status in _REUSABLE_REMOTE else None
-            order = record_album_discovery_reuse(
-                self.library_key, album.album_id, persist_assessment, oracle_task_id=task_id, now=now
+            order = get_album_download_order(self.library_key, album_id, storefront=storefront)
+            remote = assessment.remote
+            if order or assessment.action in ("reuse_local", "reuse_oracle"):
+                task_id = remote.task_id if remote and remote.status in _REUSABLE_REMOTE else None
+                order = record_album_discovery_reuse(
+                    self.library_key, album_id, persist_assessment, storefront=storefront,
+                    oracle_task_id=task_id, now=now,
+                )
+            elif assessment.action == "new_order":
+                if can_submit is not None and not can_submit():
+                    return AlbumDiscoveryConfirmation(album_id, "submission_disabled")
+                reservation = reserve(persist_assessment)
+                order = reservation.order
+                if order is None:
+                    return AlbumDiscoveryConfirmation(album_id, reservation.status)
+                if reservation.status == RESERVED and self.oracle is not None:
+                    if (
+                        (dispatch_allowed is None or dispatch_allowed())
+                        and self._dispatch_enabled(storefront, automatic=automatic)
+                    ):
+                        remote = self.oracle.submit(album_id, album.url, str(order.id))
+                    else:
+                        remote = self.oracle.close_if_unaccepted(album_id, album.url, str(order.id))
+            else:
+                return AlbumDiscoveryConfirmation(
+                    album_id, "wait_oracle", detail=remote.detail if remote else "",
+                )
+            release = self._get_release(album_id, storefront)
+            if remote is not None:
+                self._save_remote_state(release, remote, order)
+            inventory = self._inventory(
+                album, song_id, release, remote, require_receipts=order is not None,
             )
-        elif assessment.action == "new_order":
-            if can_submit is not None and not can_submit():
-                return AlbumDiscoveryConfirmation(album.album_id, "submission_disabled")
-            reservation = reserve(persist_assessment)
-            order = reservation.order
-            if order is None:
-                return AlbumDiscoveryConfirmation(album.album_id, reservation.status)
-            if reservation.status == RESERVED and self.oracle is not None:
-                remote = self.oracle.submit(album.album_id, album.url, str(order.id))
-        else:
-            return AlbumDiscoveryConfirmation(
-                album.album_id, "wait_oracle", detail=(remote.detail or "") if remote else "",
-            )
-        with connection_scope():
-            release = self._get_release(album.album_id)
-        if remote is not None:
-            self._save_remote_state(release, remote, order)
-        inventory = self._inventory(
-            album, song_id, release, remote,
-            require_receipts=order is not None,
-        )
-        self._save_inventory(release, inventory)
-        status = "ready" if inventory.ready else (remote.status if remote else "pending")
-        if status == "absent":
-            status = "pending"
-        return AlbumDiscoveryConfirmation(
-            album.album_id, status, order.id if order else None,
-            (remote.detail or "") if remote else "",
-        )
+            self._save_inventory(release, inventory)
+            status = "ready" if inventory.ready else (remote.status if remote else "pending")
+            if status == "absent":
+                status = "pending"
+            return AlbumDiscoveryConfirmation(album_id, status, order.id if order else None,
+                                              remote.detail if remote else "")
 
     def confirm(
         self, user: User, preview_id: UUID, album_id: str, *,
@@ -495,16 +594,18 @@ class AlbumDiscoveryService:
     ) -> AlbumDiscoveryConfirmation:
         self._check_user(user)
         current = _current_time(now)
+        storefront = load_album_discovery_settings(self.config).storefront
         with connection_scope():
             row = AlbumDiscoveryPreview.get_or_none(
                 AlbumDiscoveryPreview.id == preview_id,
                 AlbumDiscoveryPreview.user == user,
                 AlbumDiscoveryPreview.library_key == self.library_key,
+                AlbumDiscoveryPreview.storefront == storefront,
                 AlbumDiscoveryPreview.day == current.date(),
             )
         if row is None:
-            raise AlbumDiscoveryError("Run a new preview for this account and date.")
-        discovery = AlbumDiscoveryCandidates.from_payload(json.loads(row.payload))
+            raise AlbumDiscoveryError("Run a new preview for this account, storefront and date.")
+        discovery = self._preview_candidates(row)
         for priority, candidate in enumerate(discovery.candidates):
             if candidate.album.album_id == album_id:
                 chosen = representative_song_id or candidate.representative_song_id
@@ -515,21 +616,23 @@ class AlbumDiscoveryService:
                 return self._confirm_one(
                     user, candidate, priority, automatic=False, preview_day=current.date(), now=now,
                 )
-        raise AlbumDiscoveryError("The selected China release is not in this preview.")
+        raise AlbumDiscoveryError("The selected release is not in this preview.")
 
     def tracked_releases(self, user: User) -> Tuple[AlbumDiscoveryTrackedRelease, ...]:
         self._check_user(user)
+        storefront = load_album_discovery_settings(self.config).storefront
         with connection_scope():
             releases = list(
                 AlbumDiscoveryRelease.select().join(AlbumDiscoverySelection).where(
                     AlbumDiscoverySelection.user == user,
                     AlbumDiscoveryRelease.library_key == self.library_key,
+                    AlbumDiscoveryRelease.storefront == storefront,
                 ).order_by(AlbumDiscoverySelection.created_at.desc()).limit(30)
             )
         return tuple(
             AlbumDiscoveryTrackedRelease(
                 _release_album(release),
-                get_album_download_order(self.library_key, release.album_id),
+                get_album_download_order(self.library_key, release.album_id, storefront=storefront),
                 "ready" if release.ready_at else release.oracle_status or "pending",
                 release.oracle_detail,
                 AlbumReconciliation.from_payload(json.loads(release.reconciliation))
@@ -549,22 +652,28 @@ class AlbumDiscoveryService:
             user = User.get_or_none(User.name == self.runtime.target_user)
         if user is None:
             return {"status": "target_user_missing"}
-        _, discovery = self._load_preview(user, current, generate=True)
+        storefront = settings.storefront
+        _, discovery = self._load_preview(user, current, generate=True, storefront=storefront, nightly=True)
         if not discovery or not discovery.candidates:
             return {"status": discovery.reason if discovery else "no_candidates"}
         counts: Dict[str, int] = {}
         for priority, candidate in enumerate(discovery.candidates):
-            if _current_time(now).date() != current.date():
+            policy = load_album_discovery_settings(self.config)
+            if (_current_time(now).date() != current.date() or policy.storefront != storefront
+                    or not policy.auto_submit):
                 break
             with connection_scope():
                 selected_release = (AlbumDiscoveryRelease.select().join(AlbumDiscoverySelection)
                     .where(
                         AlbumDiscoverySelection.user == user,
                         AlbumDiscoveryRelease.library_key == self.library_key,
+                        AlbumDiscoveryRelease.storefront == storefront,
                         AlbumDiscoveryRelease.album_id == candidate.album.album_id,
                     ).first())
             if selected_release is not None:
-                order = get_album_download_order(self.library_key, candidate.album.album_id)
+                order = get_album_download_order(
+                    self.library_key, candidate.album.album_id, storefront=storefront,
+                )
                 if (
                     order is not None or selected_release.ready_at is not None
                     or selected_release.oracle_day == current.date()
@@ -583,15 +692,24 @@ class AlbumDiscoveryService:
                 break
         return {"status": "complete", **counts}
 
-    def reconcile_orders(self, *, now: Optional[datetime] = None) -> dict:
-        from .bilibili_discovery.orders import bilibili_recovery_allowed
+    def _reconciliation_storefront(self) -> Optional[str]:
+        try:
+            return load_album_discovery_settings(self.config).storefront
+        except AlbumDiscoverySettingsError:
+            return None
 
+    def reconcile_orders(self, *, now: Optional[datetime] = None) -> dict:
+        storefront = self._reconciliation_storefront()
+        if storefront is None:
+            return {"checked": 0, "ready": 0}
         with connection_scope():
-            orders = AlbumDiscoveryOrder.select(AlbumDiscoveryOrder.album_id).where(
-                AlbumDiscoveryOrder.library_key == self.library_key,
-                AlbumDiscoveryOrder.storefront == STOREFRONT,
+            release_model = AlbumDiscoveryRelease
+            order_model = AlbumDiscoveryOrder
+            same_release = (
+                (order_model.library_key == release_model.library_key)
+                & (order_model.storefront == release_model.storefront)
+                & (order_model.album_id == release_model.album_id)
             )
-            reserved = orders.where(AlbumDiscoveryOrder.status == RESERVED)
             selections = AlbumDiscoverySelection.select(AlbumDiscoverySelection.release)
             bilibili = BilibiliDiscoveryCandidate.select(BilibiliDiscoveryCandidate.release).where(
                 BilibiliDiscoveryCandidate.release.is_null(False),
@@ -599,14 +717,14 @@ class AlbumDiscoveryService:
                 BilibiliDiscoveryCandidate.status.in_(("waiting_album", "ready")),
             )
             releases = list(
-                AlbumDiscoveryRelease.select()
+                release_model.select()
+                .join(order_model, JOIN.LEFT_OUTER, on=same_release)
                 .where(
-                    AlbumDiscoveryRelease.library_key == self.library_key,
-                    AlbumDiscoveryRelease.ready_at.is_null(True)
-                    | AlbumDiscoveryRelease.album_id.in_(reserved),
-                    AlbumDiscoveryRelease.id.in_(selections)
-                    | AlbumDiscoveryRelease.id.in_(bilibili)
-                    | AlbumDiscoveryRelease.album_id.in_(orders),
+                    release_model.library_key == self.library_key,
+                    release_model.storefront == storefront,
+                    release_model.ready_at.is_null(True) | (order_model.status == RESERVED),
+                    order_model.id.is_null(False) | release_model.id.in_(selections)
+                    | release_model.id.in_(bilibili),
                 )
                 .order_by(
                     AlbumDiscoveryRelease.checked_at.is_null(True).desc(),
@@ -617,52 +735,17 @@ class AlbumDiscoveryService:
         checked = ready = 0
         newly_ready = []
         for release in releases:
-            album = _release_album(release)
-            song_ids = {track.song_id for track in album.tracks}
-            with connection_scope():
-                selection = (AlbumDiscoverySelection.select()
-                             .where(AlbumDiscoverySelection.release == release)
-                             .order_by(AlbumDiscoverySelection.created_at).first())
-                linked = [] if selection else list(
-                    BilibiliDiscoveryCandidate.select().where(
-                        BilibiliDiscoveryCandidate.release == release,
-                        BilibiliDiscoveryCandidate.apple_song_id.in_(song_ids),
-                    ).order_by(BilibiliDiscoveryCandidate.created_at, BilibiliDiscoveryCandidate.id)
-                )
-            order = get_album_download_order(self.library_key, album.album_id)
-            if not (selection or linked or order):
-                continue
-            remote = self._read_oracle(album, order) if order else None
-            if order and order.status == RESERVED and remote and remote.status == "absent":
-                if release.oracle_status == "unknown":
-                    remote = self.oracle.close_if_unaccepted(album.album_id, album.url, str(order.id))
-                elif selection:
-                    # Recover a reservation interrupted before an outcome was recorded.
-                    remote = self.oracle.submit(album.album_id, album.url, str(order.id))
-                else:
-                    recovery_allowed = bilibili_recovery_allowed(self, album, linked, now=now)
-                    if recovery_allowed is True:
-                        remote = self.oracle.submit(album.album_id, album.url, str(order.id))
-                    elif recovery_allowed is False:
-                        remote = self.oracle.close_if_unaccepted(
-                            album.album_id, album.url, str(order.id),
-                        )
-                    # A temporary verification failure retains this reservation.
-            if remote:
-                self._save_remote_state(release, remote, order)
-            representative = (
-                selection.representative_song_id if selection else
-                linked[0].apple_song_id if linked else album.tracks[0].song_id
-            )
-            inventory = self._inventory(
-                album, representative, release, remote,
-                require_receipts=order is not None,
-            )
-            checked += 1
-            result = self._save_inventory(release, inventory) and inventory.ready
-            ready += int(result)
-            if result and not release.ready_at and getattr(release, "storefront", "cn") != "cn":
-                newly_ready.append(release.id)
+            key = self._dispatch_key(release.storefront, release.album_id)
+            with connection_scope(), recommendation_lease(key) as acquired:
+                if not acquired:
+                    continue
+                current = AlbumDiscoveryRelease.get_or_none(AlbumDiscoveryRelease.id == release.id)
+                result = self._reconcile_release(current, now) if current else None
+            if result is not None:
+                checked += 1
+                ready += int(result)
+                if result and not release.ready_at and release.storefront != "cn":
+                    newly_ready.append(release.id)
         if newly_ready:
             from .album_discovery_credits import normalize_ready_artists
 
@@ -671,3 +754,61 @@ class AlbumDiscoveryService:
             except (KeyError, TypeError, ValueError, DatabaseError) as exc:
                 logger.warning("Artist localization skipped: %s", type(exc).__name__)
         return {"checked": checked, "ready": ready}
+
+    def _reconcile_release(
+        self, release: AlbumDiscoveryRelease, now: Optional[datetime],
+    ) -> Optional[bool]:
+        from .bilibili_discovery.orders import bilibili_recovery_allowed
+
+        if release.storefront != self._reconciliation_storefront():
+            return None
+        try:
+            album = _release_album(release)
+        except (KeyError, TypeError, ValueError):
+            logger.warning("Skipping invalid stored release %s/%s", release.storefront, release.album_id)
+            AlbumDiscoveryRelease.update(checked_at=datetime.now()).where(
+                AlbumDiscoveryRelease.id == release.id,
+            ).execute()
+            return None
+        storefront, album_id = release.storefront, album.album_id
+        selection = (AlbumDiscoverySelection.select().where(AlbumDiscoverySelection.release == release)
+                     .order_by(AlbumDiscoverySelection.created_at).first())
+        linked = [] if selection or storefront != DEFAULT_STOREFRONT else list(
+            BilibiliDiscoveryCandidate.select().where(
+                BilibiliDiscoveryCandidate.release == release,
+                BilibiliDiscoveryCandidate.apple_song_id.in_([track.song_id for track in album.tracks]),
+            ).order_by(BilibiliDiscoveryCandidate.created_at, BilibiliDiscoveryCandidate.id)
+        )
+        order = get_album_download_order(self.library_key, album_id, storefront=storefront)
+        if not (selection or linked or order) or (release.ready_at and (not order or order.status != RESERVED)):
+            return None
+
+        remote = self._read_oracle(album, order) if order else None
+        if storefront != self._reconciliation_storefront():
+            return None
+        if order and order.status == RESERVED and remote and remote.status == "absent":
+            if release.oracle_status == "unknown" or not self._dispatch_enabled(storefront):
+                recovery_allowed = False
+            elif selection:
+                recovery_allowed = (
+                    order.quota_date == _current_time(now).date()
+                    and self._dispatch_enabled(storefront, automatic=True)
+                )
+            else:
+                recovery_allowed = bilibili_recovery_allowed(self, album, linked, now=now)
+            if recovery_allowed is True and self._dispatch_enabled(storefront, automatic=bool(selection)):
+                remote = self.oracle.submit(album_id, album.url, str(order.id))
+            elif recovery_allowed is not None and storefront == self._reconciliation_storefront():
+                remote = self.oracle.close_if_unaccepted(album_id, album.url, str(order.id))
+        if storefront != self._reconciliation_storefront():
+            return None
+        if remote:
+            self._save_remote_state(release, remote, order)
+        representative = (
+            selection.representative_song_id if selection else
+            linked[0].apple_song_id if linked else album.tracks[0].song_id
+        )
+        inventory = self._inventory(album, representative, release, remote, require_receipts=order is not None)
+        if storefront != self._reconciliation_storefront():
+            return None
+        return self._save_inventory(release, inventory) and inventory.ready

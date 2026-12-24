@@ -919,7 +919,7 @@ CREATE TABLE IF NOT EXISTS album_discovery_quota_lock (
 CREATE TABLE IF NOT EXISTS album_discovery_order (
     id CHAR(32) PRIMARY KEY,
     library_key VARCHAR(128) NOT NULL,
-    storefront VARCHAR(2) NOT NULL CHECK (storefront = 'cn'),
+    storefront VARCHAR(2) NOT NULL,
     album_id VARCHAR(64) NOT NULL,
     quota_date DATE NOT NULL,
     status VARCHAR(16) NOT NULL CHECK (status IN ('reserved', 'submitted', 'associated')),
@@ -933,16 +933,18 @@ CREATE TABLE IF NOT EXISTS album_discovery_preview (
     id CHAR(32) PRIMARY KEY,
     user_id CHAR(32) NOT NULL,
     library_key VARCHAR(128) COLLATE utf8mb4_bin NOT NULL,
+    storefront VARCHAR(2) COLLATE utf8mb4_bin NOT NULL DEFAULT 'cn',
     day DATE NOT NULL,
     payload MEDIUMTEXT NOT NULL,
     created_at DATETIME NOT NULL,
-    UNIQUE(user_id, library_key, day),
+    UNIQUE KEY idx_album_discovery_preview_storefront (user_id, library_key, storefront, day),
     FOREIGN KEY (user_id) REFERENCES user(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS album_discovery_release (
     id CHAR(32) PRIMARY KEY,
     library_key VARCHAR(128) COLLATE utf8mb4_bin NOT NULL,
+    storefront VARCHAR(2) COLLATE utf8mb4_bin NOT NULL DEFAULT 'cn',
     album_id VARCHAR(64) NOT NULL,
     album_url TEXT NOT NULL,
     title TEXT NOT NULL,
@@ -955,7 +957,7 @@ CREATE TABLE IF NOT EXISTS album_discovery_release (
     oracle_day DATE,
     oracle_detail TEXT NOT NULL,
     created_at DATETIME NOT NULL,
-    UNIQUE(library_key, album_id)
+    UNIQUE KEY idx_album_discovery_release_storefront (library_key, storefront, album_id)
 ) ENGINE=InnoDB DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS album_discovery_selection (

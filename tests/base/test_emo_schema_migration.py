@@ -515,21 +515,21 @@ class EmoSchemaMigrationTestCase(unittest.TestCase):
         now = datetime(2026, 11, 26, tzinfo=timezone.utc)
         start = Barrier(2, timeout=5)
 
-        def reserve(album_id: str) -> AlbumReservationResult:
+        def reserve(storefront: str) -> AlbumReservationResult:
             start.wait()
             return reserve_album_download(
-                "migration-test", album_id, lambda: (1, True), now=now
+                "migration-test", "101", lambda: (1, True), storefront=storefront, now=now,
             )
 
         with ThreadPoolExecutor(max_workers=2) as pool:
-            results = list(pool.map(reserve, ("101", "102")))
+            results = list(pool.map(reserve, ("cn", "tr")))
         self.assertCountEqual(
             [result.status for result in results], ["reserved", "limit_reached"]
         )
         order = next(result.order for result in results if result.order is not None)
         self.assertTrue(mark_album_download_submitted(order, "oracle-test"))
         repeat = reserve_album_download(
-            "migration-test", order.album_id, lambda: (0, True), now=now
+            "migration-test", order.album_id, lambda: (0, True), storefront=order.storefront, now=now,
         )
         self.assertEqual(repeat.status, "existing")
         self.assertEqual(repeat.order.id, order.id)
@@ -537,13 +537,25 @@ class EmoSchemaMigrationTestCase(unittest.TestCase):
         self.assertEqual(
             (snapshot.reserved, snapshot.submitted, snapshot.remaining), (0, 1, 0)
         )
+        other = "tr" if order.storefront == "cn" else "cn"
+        self.assertEqual(reserve_album_download(
+            "migration-test", order.album_id, lambda: (2, True), storefront=other, now=now,
+        ).status, "reserved")
         user = db.User.create(name="album-discovery-ci", password="test", salt="test")
         preview = db.AlbumDiscoveryPreview.create(
             user=user, library_key="migration-test", day=now.date(), payload="{}",
         )
+        db.AlbumDiscoveryPreview.create(
+            user=user, library_key="migration-test", storefront="tr", day=now.date(), payload="{}",
+        )
         release = db.AlbumDiscoveryRelease.create(
             library_key="migration-test", album_id=order.album_id,
             album_url="https://music.apple.com/cn/album/" + order.album_id,
+            title="Test release", artist="Test artist", expected_tracks='{"tracks":[]}',
+        )
+        db.AlbumDiscoveryRelease.create(
+            library_key="migration-test", album_id=order.album_id, storefront="tr",
+            album_url="https://music.apple.com/tr/album/" + order.album_id,
             title="Test release", artist="Test artist", expected_tracks='{"tracks":[]}',
         )
         selection = db.AlbumDiscoverySelection.create(

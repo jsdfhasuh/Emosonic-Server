@@ -107,7 +107,7 @@ def _indexed_tracks(user, ids):
     query = (Track.select(
         Track.id, Track.title, Track.artist, Track.album, Track.genre, Track.duration,
         Artist.id, Artist.name, Artist.real_artist, canonical.id, canonical.name,
-        Album.id, Album.name, StarredTrack.user, StarredTrack.starred,
+        Album.id, Album.name, StarredTrack.user, StarredTrack.starred, StarredTrack.date,
     ).join(Artist).join(canonical, JOIN.LEFT_OUTER, on=(Artist.real_artist == canonical.id), attr="real_artist")
         .switch(Track).join(Album).switch(Track)
         .join(StarredTrack, JOIN.LEFT_OUTER, on=((StarredTrack.starred == Track.id)
@@ -239,6 +239,7 @@ def _receipt_checks(user, reference, albums, library_key):
                                           AlbumDiscoveryRelease.reconciliation)
              .join(AlbumDiscoverySelection).where((AlbumDiscoverySelection.user == user)
                     & (AlbumDiscoveryRelease.library_key == library_key)
+                    & (AlbumDiscoveryRelease.storefront == "cn")
                     & AlbumDiscoveryRelease.album_id.in_(list(albums))
                     & (AlbumDiscoveryRelease.checked_at <= _local_naive(reference))))
     for key, checked, payload in query.tuples():

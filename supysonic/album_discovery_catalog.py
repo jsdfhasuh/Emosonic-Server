@@ -8,6 +8,8 @@ from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 import requests
 
+from .album_discovery_storefront import album_url_identity, validate_storefront
+
 CATALOG_HOST = "https://api.music.apple.com"
 CATALOG_PREFIX = "/v1/catalog/cn/"
 _CATALOG_ID = re.compile(r"[1-9][0-9]{0,63}")
@@ -21,7 +23,7 @@ _SPECIAL_EDITION = re.compile(
 
 
 class CatalogError(RuntimeError):
-    """An Apple response could not establish the requested CN catalog data."""
+    """An Apple response could not establish the requested catalog data."""
 
 
 def catalog_identifier(value: object) -> Optional[str]:
@@ -71,27 +73,17 @@ def discovery_style_curator_url(style: str) -> Optional[str]:
     return "https://music.apple.com/cn/curator/" + quote(_STYLE_CURATORS[canonical][0])
 
 
+def normalize_storefront_album_url(url: str, album_id: str, storefront: str) -> str:
+    """Verify the storefront and release ID before removing song parameters."""
+    storefront = validate_storefront(storefront)
+    if album_url_identity(url, allow_query=True) != (storefront, album_id):
+        raise ValueError("Invalid Apple Music storefront album URL")
+    return urlunsplit(("https", "music.apple.com", urlsplit(url).path.rstrip("/"), "", ""))
+
+
 def normalize_cn_album_url(value: str, album_id: str) -> str:
-    """Validate a catalog-provided share URL and remove all single-song parameters."""
-    if not isinstance(value, str) or not catalog_identifier(album_id):
-        raise ValueError("Invalid Chinese Apple Music album URL")
-    url = urlsplit(value)
-    parts = url.path.rstrip("/").split("/")
-    if (
-        url.scheme != "https"
-        or url.netloc != "music.apple.com"
-        or parts[:3] != ["", "cn", "album"]
-        or len(parts) not in (4, 5)
-        or parts[-1] != album_id
-        or any(
-            not unquote(part) or unquote(part) in (".", "..")
-            or "/" in unquote(part) or "\\" in unquote(part)
-            for part in parts[3:-1]
-        )
-        or any(ord(character) <= 32 for character in value)
-    ):
-        raise ValueError("Invalid Chinese Apple Music album URL")
-    return urlunsplit(("https", url.netloc, url.path.rstrip("/"), "", ""))
+    """Normalize a share URL from the mainland storefront."""
+    return normalize_storefront_album_url(value, album_id, "cn")
 
 
 @dataclass(frozen=True)
@@ -133,10 +125,20 @@ class CatalogAlbum:
     release_date: str = ""
     is_compilation: bool = False
     is_single: bool = False
+    track_album_title: str = ""
+
+    @property
+    def storefront(self) -> str:
+        identity = album_url_identity(self.url)
+        if identity is None or identity[1] != self.album_id:
+            raise ValueError("Invalid catalog release URL")
+        return identity[0]
 
     def to_payload(self) -> Dict[str, object]:
         payload = asdict(self)
         payload["tracks"] = [track.to_payload() for track in self.tracks]
+        if not self.track_album_title:
+            del payload["track_album_title"]
         return payload
 
     @classmethod
@@ -145,9 +147,11 @@ class CatalogAlbum:
         fields["tracks"] = tuple(CatalogTrack.from_payload(track) for track in fields["tracks"])
         album = cls(**fields)
         if (
-            normalize_cn_album_url(album.url, album.album_id) != album.url
+            normalize_storefront_album_url(album.url, album.album_id, album.storefront) != album.url
             or not _text(album.title)
             or not _text(album.artist)
+            or not isinstance(album.track_album_title, str)
+            or (album.track_album_title and not _text(album.track_album_title))
             or not _valid_track_sequence(album.tracks)
         ):
             raise ValueError("Invalid catalog release")

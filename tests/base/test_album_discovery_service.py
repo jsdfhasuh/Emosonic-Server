@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from threading import Barrier
+from threading import Barrier, Event
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -63,6 +63,7 @@ class FakeOracle:
         self.reject = set()
         self.return_rejection = set()
         self.manifests = {}
+        self.closed = []
 
     def inspect(self, album_id, album_url, *, task_id=None, order_id=None) -> OracleAlbumState:
         if order_id and order_id in self.accepted:
@@ -83,6 +84,11 @@ class FakeOracle:
         if album_id in self.timeout:
             return OracleAlbumState("unknown", detail="oracle_unavailable")
         return OracleAlbumState("submitted", task)
+
+    def close_if_unaccepted(self, album_id, album_url, order_id) -> OracleAlbumState:
+        self.closed.append((album_id, album_url, order_id))
+        state = self.inspect(album_id, album_url, order_id=order_id)
+        return OracleAlbumState("rejected") if state.status == "absent" else state
 
 
 class AlbumDiscoveryServiceTestCase(unittest.TestCase):
@@ -120,8 +126,10 @@ class AlbumDiscoveryServiceTestCase(unittest.TestCase):
             catalog=self.catalog, oracle=self.oracle,
         )
 
-    def write_policy(self, max_albums: int, auto_submit: bool) -> None:
-        payload = {"aiDiscovery": {"maxAlbumsPerDay": max_albums, "autoSubmit": auto_submit}}
+    def write_policy(self, max_albums: int, auto_submit: bool, storefront: str = "cn") -> None:
+        payload = {"aiDiscovery": {
+            "maxAlbumsPerDay": max_albums, "autoSubmit": auto_submit, "storefront": storefront,
+        }}
         self.settings_file.write_text(json.dumps(payload), encoding="utf-8")
 
     def preview(self):
@@ -337,6 +345,128 @@ class AlbumDiscoveryServiceTestCase(unittest.TestCase):
         self.assertEqual(settled.oracle_task_id, "oracle-101")
         self.assertEqual(get_album_download_quota("main", 0, now=next_day).submitted, 0)
         self.assertEqual(len(self.oracle.attempts), 1)
+
+    def test_pre_upgrade_evening_preview_is_not_regenerated(self):
+        self.write_policy(13, True, "tr")
+        existing = AlbumDiscoveryCandidates(reason="no_selection", diagnostics={
+            "listening": {"end": "2026-11-26T20:01:21+08:00"}})
+        db.AlbumDiscoveryPreview.create(user=self.user, library_key="main", storefront="tr",
+            day=self.now.date(), payload=json.dumps(existing.to_payload()))
+        with patch("supysonic.album_discovery_service.discover_regional_candidates") as discover:
+            self.assertEqual(self.service.run_nightly(now=self.now), {"status": "no_selection"})
+            discover.assert_not_called()
+
+    def test_early_manual_preview_survives_one_evening_refresh(self):
+        self.write_policy(3, True, "tr")
+        early = AlbumDiscoveryCandidates(reason="no_candidates")
+        late = AlbumDiscoveryCandidates(reason="no_selection")
+        with patch("supysonic.album_discovery_service.discover_regional_candidates",
+                   side_effect=[early, late]) as discover:
+            view = self.service.preview(self.user, generate=True, now=self.now - timedelta(hours=4))
+            for _ in range(2):
+                self.assertEqual(self.service.run_nightly(now=self.now), {"status": "no_selection"})
+            self.assertEqual(discover.call_count, 2)
+            row = db.AlbumDiscoveryPreview.get_by_id(view.preview_id)
+            self.assertEqual(self.service._preview_candidates(row), early)
+
+    def test_storefront_switch_keeps_independent_previews_and_orders_for_a_shared_id(self) -> None:
+        cn = self.preview()
+        self.assertEqual(self.confirm(cn, "101").status, "submitted")
+        original = get_album_download_order("main", "101")
+        item = self.candidates[0]
+        for storefront in ("tr", "jp"):
+            self.write_policy(3, True, storefront)
+            audio = replace(item.album.tracks[0], title=f"{storefront} recording")
+            album = replace(item.album, url=item.album.url.replace("/cn/", f"/{storefront}/"), tracks=(audio,))
+            discovery = AlbumDiscoveryCandidates(candidates=(replace(item, album=album),))
+            with patch(
+                "supysonic.album_discovery_service.discover_regional_candidates", return_value=discovery,
+            ) as discover, patch("supysonic.album_discovery_service.lookup_release", return_value=album) as lookup:
+                with self.assertRaisesRegex(AlbumDiscoveryError, "new preview"):
+                    self.confirm(cn, album.album_id)
+                self.assertEqual(self.service.run_nightly(now=self.now), {"status": "complete", "submitted": 1})
+                discover.assert_called_once()
+                self.assertEqual(discover.call_args.args[2], storefront)
+                lookup.assert_called_once_with(album.album_id, storefront)
+            tracked, = self.service.tracked_releases(self.user)
+            self.assertEqual(tracked.album, album)
+            self.assertEqual(tracked.order.storefront, storefront)
+            self.assertNotEqual(tracked.order.id, original.id)
+        self.assertEqual(get_album_download_order("main", "101"), original)
+        self.assertEqual(db.AlbumDiscoveryPreview.select().count(), 3)
+        self.assertEqual(db.AlbumDiscoveryRelease.select().count(), 3)
+        self.assertEqual(get_album_download_quota("main", 3, now=self.now).remaining, 0)
+
+    def test_reconcile_does_not_close_a_manual_confirmation_in_progress(self) -> None:
+        preview = self.preview()
+        entered, resume = Event(), Event()
+        original_submit = self.oracle.submit
+
+        def submit(*args):
+            entered.set()
+            if not resume.wait(timeout=6):
+                raise AssertionError("confirmation did not resume")
+            return original_submit(*args)
+
+        with ThreadPoolExecutor(max_workers=1) as pool, patch.object(self.oracle, "submit", side_effect=submit):
+            confirmation = pool.submit(self.confirm, preview, "101")
+            try:
+                self.assertTrue(entered.wait(timeout=5))
+                self.assertEqual(self.service.reconcile_orders(now=self.now), {"checked": 0, "ready": 0})
+                self.assertFalse(self.oracle.closed)
+            finally:
+                resume.set()
+            self.assertEqual(confirmation.result().status, "submitted")
+
+    def test_pause_fences_an_interrupted_unaccepted_order(self) -> None:
+        preview = self.preview()
+        with patch.object(self.oracle, "submit", side_effect=RuntimeError("interrupted")):
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                self.confirm(preview, "101")
+        order = get_album_download_order("main", "101")
+        self.write_policy(0, True)
+        self.service.reconcile_orders(now=self.now)
+        self.assertEqual(self.oracle.closed[-1][-1], str(order.id))
+        self.assertIsNone(get_album_download_order("main", "101"))
+        self.assertEqual(get_album_download_quota("main", 1, now=self.now).remaining, 1)
+        self.assertFalse(self.oracle.attempts)
+
+    def test_reconciliation_preserves_inactive_storefront_orders_and_releases(self) -> None:
+        preview = self.preview()
+        self.assertEqual(self.confirm(preview, "101").status, "submitted")
+        with patch.object(self.oracle, "submit", side_effect=RuntimeError("interrupted")):
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                self.confirm(preview, "102")
+        orders = list(db.AlbumDiscoveryOrder.select().order_by(db.AlbumDiscoveryOrder.id).dicts())
+        releases = list(db.AlbumDiscoveryRelease.select().order_by(db.AlbumDiscoveryRelease.id).dicts())
+
+        self.write_policy(3, True, "tr")
+        with patch.object(self.oracle, "inspect", wraps=self.oracle.inspect) as inspect:
+            self.assertEqual(self.service.reconcile_orders(now=self.now), {"checked": 0, "ready": 0})
+            inspect.assert_not_called()
+        self.assertFalse(self.oracle.closed)
+        self.assertEqual([call[0] for call in self.oracle.attempts], ["101"])
+        self.assertEqual(list(db.AlbumDiscoveryOrder.select().order_by(db.AlbumDiscoveryOrder.id).dicts()), orders)
+        self.assertEqual(list(db.AlbumDiscoveryRelease.select().order_by(db.AlbumDiscoveryRelease.id).dicts()), releases)
+        self.assertEqual(get_album_download_quota("main", 3, now=self.now).remaining, 1)
+
+    def test_reconciliation_stops_if_storefront_changes_during_inspection(self) -> None:
+        preview = self.preview()
+        with patch.object(self.oracle, "submit", side_effect=RuntimeError("interrupted")):
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                self.confirm(preview, "101")
+        order = get_album_download_order("main", "101")
+
+        def switch_storefront(*args, **kwargs):
+            self.write_policy(3, True, "tr")
+            return OracleAlbumState("absent")
+
+        with patch.object(self.oracle, "inspect", side_effect=switch_storefront) as inspect:
+            self.assertEqual(self.service.reconcile_orders(now=self.now), {"checked": 0, "ready": 0})
+            inspect.assert_called_once()
+        self.assertEqual(get_album_download_order("main", "101"), order)
+        self.assertFalse(self.oracle.closed)
+        self.assertFalse(self.oracle.attempts)
 
     def test_receipt_and_late_index_make_an_existing_order_ready_while_paused(self) -> None:
         source = Path(__file__).parents[1] / "assets" / "formats" / "silence.flac"

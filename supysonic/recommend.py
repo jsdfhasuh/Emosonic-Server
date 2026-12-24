@@ -20,6 +20,7 @@ from .album_discovery_daily import (
 from .album_discovery_settings import (
     AlbumDiscoverySettings,
     AlbumDiscoverySettingsError,
+    album_discovery_library_key,
     album_discovery_target_user,
     load_album_discovery_settings,
 )
@@ -963,12 +964,13 @@ def _save_new_recommended_playlist(
         if day is not None:
             try:
                 settings = load_album_discovery_settings(config) if config is not None else AlbumDiscoverySettings()
+                library_key = album_discovery_library_key(config) if config is not None else None
             except AlbumDiscoverySettingsError:
                 logger.warning("Daily album discovery skipped because its settings are invalid")
             else:
                 if settings.daily_discovery_percent and settings.daily_discovery_limit:
                     selections = get_ready_discovery_selections(
-                        user, day,
+                        user, day, storefront=settings.storefront, library_key=library_key,
                     )
         discovery = select_daily_discovery(
             user,

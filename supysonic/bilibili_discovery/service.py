@@ -16,6 +16,7 @@ from ..album_discovery_settings import (
     AlbumDiscoverySettingsError,
     album_discovery_target_user,
     load_album_discovery_runtime,
+    load_album_discovery_settings,
 )
 from ..db import (
     BilibiliDiscoveryCandidate as Candidate,
@@ -394,6 +395,8 @@ def run_bilibili_discovery(config: object, *, now: Optional[datetime] = None) ->
     settings = load_bilibili_discovery_settings(config)
     if not settings.enabled:
         return {"status": "disabled"}
+    if load_album_discovery_settings(config).storefront != "cn":
+        return {"status": "paused"}
     if now is not None and now.utcoffset() is None:
         raise ValueError("now must be timezone-aware")
     current = datetime.now(SHANGHAI) if now is None else now.astimezone(SHANGHAI)

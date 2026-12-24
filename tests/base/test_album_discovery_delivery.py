@@ -134,6 +134,46 @@ class AlbumDeliveryTestCase(unittest.TestCase):
         self.assertEqual(received.representative_track_id, local_id)
         self.assertTrue(received.ready)
 
+    def test_alternate_album_title_requires_a_matching_storefront_receipt(self) -> None:
+        track = self.expected[0]
+        url = ALBUM_URL.replace("/cn/", "/tr/")
+        alternate = "Localized Release"
+        album = CatalogAlbum("100", ALBUM_TITLE, ALBUM_ARTIST, url, (track,), track_album_title=alternate)
+        path = self.write_audio(f"Artist/{alternate}/1-01 First.flac", track, alternate)
+        indexed_album = db.Album.create(artist=self.artist, name=alternate)
+        indexed = self.add_index(path, track, indexed_album)
+        file = self.delivered(path)
+        foreign = self.manifest("foreign", file)
+        localized = DeliveryManifest("localized", url, "cleaned", (file,), "a" * 64)
+
+        self.assertFalse(reconcile_album(album, track.song_id, self.root, [foreign]).ready)
+        local_evidence = {"song_id": track.song_id, "path": file.path, "size": file.size, "sha256": file.sha256}
+        result = reconcile_album(album, track.song_id, self.root, previous_tracks=[local_evidence])
+        self.assertEqual(result.missing[0].reason, "waiting_for_receipt")
+
+        bad_file = DeliveryFile(file.path, file.size, "b" * 64)
+        corrupt = DeliveryManifest("corrupt", url, "cleaned", (bad_file,), "a" * 64)
+        self.assertEqual(reconcile_album(album, track.song_id, self.root, [corrupt]).missing[0].reason,
+                         "checksum_conflict")
+        ready = reconcile_album(album, track.song_id, self.root, [localized], require_receipts=True)
+        self.assertTrue(ready.ready)
+        self.assertEqual(ready.representative_track_id, str(indexed.id))
+        recorded = reconcile_album(album, track.song_id, self.root,
+                                   previous_tracks=ready.to_payload()["tracks"], require_receipts=True)
+        self.assertTrue(recorded.ready)
+
+        indexed.album = self.local_album
+        indexed.save(only=[db.Track.album])
+        self.assertEqual(reconcile_album(album, track.song_id, self.root, [localized]).missing[0].reason,
+                         "index_conflict")
+
+        media = MediaFile(str(path))
+        media.title = "Different Recording"
+        media.save()
+        wrong_track = DeliveryManifest("wrong-track", url, "cleaned", (self.delivered(path),), "a" * 64)
+        self.assertEqual(reconcile_album(album, track.song_id, self.root, [wrong_track]).missing[0].reason,
+                         "recording_conflict")
+
     def test_duplicate_track_and_other_edition_are_not_counted(self) -> None:
         track = self.expected[0]
         album = CatalogAlbum("100", ALBUM_TITLE, ALBUM_ARTIST, ALBUM_URL, (track,))
@@ -206,9 +246,11 @@ class OracleClientTestCase(unittest.TestCase):
         self.assertEqual(state.task_id, "new-task")
         self.assertEqual([batch.batch_id for batch in state.deliveries], ["older-task", "new-task"])
         post, lookup, old_batch, new_batch = self.session.request.call_args_list
-        self.assertEqual(post.kwargs["json"], {"url": ALBUM_URL, "orderId": "order"})
+        self.assertEqual(post.kwargs["json"], {"url": ALBUM_URL, "orderId": "order", "storefront": "cn"})
         self.assertFalse(post.kwargs["allow_redirects"])
-        self.assertEqual(lookup.kwargs["params"], {"orderId": "order", "taskId": "known-old-task"})
+        self.assertEqual(lookup.kwargs["params"], {
+            "orderId": "order", "taskId": "known-old-task", "storefront": "cn",
+        })
         self.assertEqual(lookup.kwargs["headers"]["Authorization"], "Bearer control")
         self.assertEqual(old_batch.kwargs["headers"]["Authorization"], "Bearer delivery")
         self.assertEqual(new_batch.kwargs["headers"]["Authorization"], "Bearer delivery")
@@ -217,11 +259,27 @@ class OracleClientTestCase(unittest.TestCase):
         self.session.request.return_value = self.response(404, {})
         self.assertEqual(self.client.inspect("100", ALBUM_URL).status, "unknown")
         self.session.request.reset_mock()
-        for url in (ALBUM_URL + "?i=101", ALBUM_URL.replace("/cn/", "/hk/")):
+        for url in (ALBUM_URL + "?i=101", ALBUM_URL.replace("/cn/", "/TR/")):
             self.assertEqual(self.client.submit("100", url, "order").status, "unknown")
         self.session.request.assert_not_called()
 
-    def test_batches_require_cn_edition_canonical_digest_and_safe_paths(self) -> None:
+    def test_response_and_batches_must_match_requested_storefront(self) -> None:
+        url = ALBUM_URL.replace("/cn/", "/tr/")
+        legacy = self.state("submitted", "task", ["cn-batch", "tr-batch"])
+        for storefront in ({}, {"storefront": "cn"}):
+            self.session.request.return_value = self.response(200, {**legacy, **storefront})
+            self.assertEqual(self.client.submit("100", url, "order").status, "unknown")
+        self.session.request.side_effect = (
+            self.response(200, {**legacy, "storefront": "tr"}),
+            self.response(200, self.batch("cn-batch")),
+            self.response(200, self.batch("tr-batch", url=url)),
+        )
+        result = self.client.inspect("100", url, order_id="order")
+        self.assertEqual(result.status, "submitted")
+        self.assertEqual([batch.batch_id for batch in result.deliveries], ["tr-batch"])
+        self.assertEqual(result.detail, "delivery_manifest_invalid")
+
+    def test_batches_require_matching_edition_canonical_digest_and_safe_paths(self) -> None:
         bad_digest = {**self.batch("digest"), "manifestSha256": "f" * 64}
         self.session.request.side_effect = (
             self.response(200, self.state("associated", "task", ["region", "digest", "path"])),

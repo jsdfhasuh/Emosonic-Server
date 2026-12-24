@@ -14,7 +14,7 @@ from . import frontend
 
 _OUTCOMES = {
     "ready": ("专辑已收齐。", "success"),
-    "submitted": ("已提交国区整专下载。", "success"),
+    "submitted": ("已提交整专下载。", "success"),
     "associated": ("已关联既有 Oracle 任务。", "success"),
     "unknown": ("Oracle 受理状态待核对，已保留原订单。", "warning"),
     "pending": ("已保留原订单，等待核对。", "info"),
@@ -51,26 +51,32 @@ def album_discovery_index():
     generate = request.method == "POST"
     if generate:
         _check_csrf()
-    preview = metrics = error = None
+    preview = metrics = error = report = None
+    storefront = None
     tracked = ()
     try:
-        if load_album_discovery_settings(current_app.config).storefront == "tr":
+        storefront = load_album_discovery_settings(current_app.config).storefront
+        if storefront != "cn":
             from ..regional_discovery import preview_status
-            report = preview_status(current_app.config, request.user, request_preview=generate)
-            response = current_app.make_response(render_template(
-                "regional_discovery.html", report=report, csrf_token=_csrf_token(),
-            ))
-            response.headers["Cache-Control"] = "no-store"
-            return response
-        service = AlbumDiscoveryService.from_config(current_app.config, with_catalog=generate)
-        preview = service.preview(request.user, generate=generate)
-        metrics = album_discovery_metrics(request.user, service.library_key)
+
+            try:
+                report = preview_status(
+                    current_app.config, request.user, request_preview=generate, storefront=storefront,
+                )
+            except AlbumDiscoverySettingsError:
+                raise
+            except ValueError as exc:
+                raise AlbumDiscoveryError("预演地区已变更，请刷新页面。") from exc
+        generate_inline = generate and storefront == "cn"
+        service = AlbumDiscoveryService.from_config(current_app.config, with_catalog=generate_inline)
+        preview = service.preview(request.user, generate=generate_inline)
+        metrics = album_discovery_metrics(request.user, service.library_key, storefront=storefront)
         tracked = service.tracked_releases(request.user)
     except (AlbumDiscoveryError, AlbumDiscoverySettingsError) as exc:
         error = str(exc)
     response = current_app.make_response(render_template(
         "album_discovery.html", preview=preview, tracked=tracked, metrics=metrics, error=error,
-        csrf_token=_csrf_token(),
+        report=report, storefront=storefront, csrf_token=_csrf_token(),
     ))
     response.headers["Cache-Control"] = "no-store"
     return response
@@ -84,9 +90,7 @@ def album_discovery_confirm(preview_id: UUID):
     if len(selected) != 1:
         abort(400)
     try:
-        if load_album_discovery_settings(current_app.config).storefront == "tr":
-            abort(409)
-        result = AlbumDiscoveryService.from_config(current_app.config).confirm(
+        result = AlbumDiscoveryService.from_config(current_app.config, with_catalog=False).confirm(
             request.user, preview_id, selected[0],
             representative_song_id=request.form.get("representative_song_id"),
         )

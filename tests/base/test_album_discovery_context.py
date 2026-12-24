@@ -140,6 +140,14 @@ class AlbumDiscoveryListeningContextTestCase(TestBase):
                                 "status": "verified" if t.track_number == 1 else "missing",
                                 "track_id": str(first.id) if t.track_number == 1 else None}
                                for t in release.tracks]}
+        other_storefront = AlbumDiscoveryRelease.create(
+            library_key="main", storefront="tr", album_id="200",
+            album_url=release.url.replace("/cn/", "/tr/"), title=release.title, artist=release.artist,
+            expected_tracks="{}", reconciliation=json.dumps(evidence), checked_at=checked,
+        )
+        AlbumDiscoverySelection.create(
+            release=other_storefront, user=self.user, representative_song_id="201", evidence="[]", priority=1,
+        )
         stored = AlbumDiscoveryRelease.create(library_key="main", album_id="200", album_url=release.url,
                                               title=release.title, artist=release.artist, expected_tracks="{}",
                                               reconciliation=json.dumps(evidence), checked_at=checked)

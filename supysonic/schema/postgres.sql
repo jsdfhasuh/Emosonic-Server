@@ -956,7 +956,7 @@ CREATE TABLE IF NOT EXISTS album_discovery_quota_lock (
 CREATE TABLE IF NOT EXISTS album_discovery_order (
     id UUID PRIMARY KEY,
     library_key VARCHAR(128) NOT NULL,
-    storefront VARCHAR(2) NOT NULL CHECK (storefront = 'cn'),
+    storefront VARCHAR(2) NOT NULL,
     album_id VARCHAR(64) NOT NULL,
     quota_date DATE NOT NULL,
     status VARCHAR(16) NOT NULL CHECK (status IN ('reserved', 'submitted', 'associated')),
@@ -971,16 +971,19 @@ CREATE TABLE IF NOT EXISTS album_discovery_preview (
     id UUID PRIMARY KEY,
     user_id UUID NOT NULL,
     library_key VARCHAR(128) NOT NULL,
+    storefront VARCHAR(2) NOT NULL DEFAULT 'cn',
     day DATE NOT NULL,
     payload TEXT NOT NULL,
     created_at TIMESTAMP NOT NULL,
-    UNIQUE(user_id, library_key, day),
     FOREIGN KEY (user_id) REFERENCES "user"(id) ON DELETE CASCADE
 );
+CREATE UNIQUE INDEX IF NOT EXISTS idx_album_discovery_preview_storefront
+    ON album_discovery_preview (user_id, library_key, storefront, day);
 
 CREATE TABLE IF NOT EXISTS album_discovery_release (
     id UUID PRIMARY KEY,
     library_key VARCHAR(128) NOT NULL,
+    storefront VARCHAR(2) NOT NULL DEFAULT 'cn',
     album_id VARCHAR(64) NOT NULL,
     album_url TEXT NOT NULL,
     title TEXT NOT NULL,
@@ -992,9 +995,10 @@ CREATE TABLE IF NOT EXISTS album_discovery_release (
     oracle_status VARCHAR(32) NOT NULL,
     oracle_day DATE,
     oracle_detail TEXT NOT NULL,
-    created_at TIMESTAMP NOT NULL,
-    UNIQUE(library_key, album_id)
+    created_at TIMESTAMP NOT NULL
 );
+CREATE UNIQUE INDEX IF NOT EXISTS idx_album_discovery_release_storefront
+    ON album_discovery_release (library_key, storefront, album_id);
 
 CREATE TABLE IF NOT EXISTS album_discovery_selection (
     id UUID PRIMARY KEY,

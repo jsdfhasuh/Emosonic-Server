@@ -11,7 +11,7 @@ from typing import Mapping, Optional, Tuple
 from uuid import uuid4
 
 import requests
-from peewee import DatabaseError
+from peewee import DatabaseError, SqliteDatabase
 
 from .db import Meta
 from .llm_client import LlmConfigError, _extract_upstream_error
@@ -116,8 +116,10 @@ def recommendation_lease(key: str, ttl_seconds: int = 600):
     token = uuid4().hex
     encoded = json.dumps({"t": token, "u": int(time.time()) + ttl_seconds}, separators=(",", ":"))
     acquired = False
+    database = Meta._meta.database
+    transaction = database.atomic("IMMEDIATE") if isinstance(database.obj, SqliteDatabase) else database.atomic()
     try:
-        with Meta._meta.database.atomic():
+        with transaction:
             row = Meta.get_or_none(Meta.key == storage_key)
             if row is None:
                 Meta.insert(key=storage_key, value=encoded).on_conflict_ignore().execute()

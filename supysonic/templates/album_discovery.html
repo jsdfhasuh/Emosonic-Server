@@ -1,15 +1,19 @@
 {% extends "layout.html" %}
-{% block title %}国区专辑发现 · Emosonic Server{% endblock %}
-{% block document_title_en %}China album discovery · Emosonic Server{% endblock %}
-{% block document_title_zh %}国区专辑发现 · Emosonic Server{% endblock %}
-{% block page_title %}<span data-i18n-en="China album discovery" data-i18n-zh="国区专辑发现">国区专辑发现</span>{% endblock %}
+{% set region_zh = {"cn": "国区", "tr": "土耳其区"}.get(storefront, (storefront|upper ~ " 区") if storefront else "") %}
+{% set region_en = {"cn": "China", "tr": "Türkiye"}.get(storefront, storefront|upper if storefront else "") %}
+{% set title_zh = region_zh ~ "专辑发现" %}
+{% set title_en = (region_en ~ " album discovery") if region_en else "Album discovery" %}
+{% block title %}{{ title_zh }} · Emosonic Server{% endblock %}
+{% block document_title_en %}{{ title_en }} · Emosonic Server{% endblock %}
+{% block document_title_zh %}{{ title_zh }} · Emosonic Server{% endblock %}
+{% block page_title %}<span data-i18n-en="{{ title_en }}" data-i18n-zh="{{ title_zh }}">{{ title_zh }}</span>{% endblock %}
 {% block body %}
 {% set reasons = {
   "no_seeds": "近 14 天暂时没有符合条件的复听记录。",
-  "no_catalog_seeds": "暂时无法在国区确认种子曲的录音版本。",
-  "no_candidates": "国区目录暂时没有核实通过的候选。",
+  "no_catalog_seeds": "暂时无法在" ~ region_zh ~ "确认种子曲的录音版本。",
+  "no_candidates": region_zh ~ "目录暂时没有核实通过的候选。",
   "no_selection": "本次没有选出合适的专辑。",
-  "catalog_unavailable": "国区目录暂时不可用。",
+  "catalog_unavailable": region_zh ~ "目录暂时不可用。",
   "ranking_pending": "正在生成候选，稍后可刷新。",
   "ranking_unavailable": "AI 排序暂时不可用。",
   "ranking_budget": "共享 AI 预算暂时不足。",
@@ -21,7 +25,7 @@
 {% set actions = {
   "reuse_local": "已收齐，可复用",
   "reuse_oracle": "有可跟踪的 Oracle 任务",
-  "new_order": "需要新的国区整专订单",
+  "new_order": "需要新的" ~ region_zh ~ "整专订单",
   "wait_oracle": "等待核实 Oracle"
 } %}
 {% set order_states = {
@@ -46,22 +50,35 @@
   "split_or_ambiguous_edition": "曲目分散在不同本地发行"
 } %}
 {% if error %}<p class="alert alert-warning" role="alert">{{ error }}</p>{% endif %}
-{% if preview %}
-{% set quota = preview.availability.quota %}
+{% if preview or report is not none %}
 <div class="card console-section-spacer">
   <div class="card-body">
+    {% if preview %}
+    {% set quota = preview.availability.quota %}
     <p>{{ quota.quota_date }} · 上海时间 · 曲库 {{ quota.library_key }}</p>
     <p>每日上限 {{ quota.limit }} 张，已提交 {{ quota.submitted }} 张，预留 {{ quota.reserved }} 张，剩余 {{ quota.remaining }} 张。自动提交{{ "已开启" if preview.availability.auto_submit else "已关闭" }}。</p>
     {% if preview.availability.settings_error %}
     <p class="text-warning">{{ preview.availability.settings_error }}</p>
     {% endif %}
+    {% endif %}
+    {% if report and report.status in ("pending", "running", "busy") %}
+    <a class="btn btn-outline-primary" href="{{ url_for('frontend.album_discovery_index') }}">刷新进度</a>
+    <a class="btn btn-outline-secondary" href="{{ url_for('frontend.recommendation_index') }}">返回推荐</a>
+    {% else %}
     <form method="post">
       <input type="hidden" name="csrf" value="{{ csrf_token }}">
       <button class="btn btn-primary" type="submit">生成今日预演</button>
       <a class="btn btn-outline-secondary" href="{{ url_for('frontend.recommendation_index') }}">返回推荐</a>
     </form>
+    {% endif %}
   </div>
 </div>
+{% endif %}
+{% if report is not none %}
+{% include "regional_discovery.html" %}
+{% endif %}
+{% if preview %}
+{% set quota = preview.availability.quota %}
 {% if preview.discovery and preview.discovery.seeds %}
 <div class="card console-section-spacer">
   <div class="card-header">近期复听依据</div>
@@ -99,12 +116,16 @@
     {% endfor %}
     <ul class="mb-2">
       {% for evidence in item.candidate.evidence %}
-      <li>《{{ evidence.seed_title }}》 · {{ evidence.seed_artist }} →
-        {% if evidence.relation == "style" %}与 {{ evidence.supporting_seed_artist }}《{{ evidence.supporting_seed_title }}》同属{{ evidence.style }}，来自
-        <a href="{{ evidence.style_source_url }}" rel="noreferrer">Apple Music 国区编辑精选</a> · {{ evidence.related_artist }}
+      <li>{% if evidence.relation == "bilibili" %}
+        来自 B 站观看记录{% if evidence.source_song_title %}《{{ evidence.source_song_title }}》{% endif %} → {{ evidence.related_artist }}
+        {% else %}《{{ evidence.seed_title }}》 · {{ evidence.seed_artist }} →
+        {% if evidence.relation == "style" %}与 {{ evidence.supporting_seed_artist }}《{{ evidence.supporting_seed_title }}》同属{{ evidence.style }}
+        {%- if evidence.style_source_url %}，来自
+        <a href="{{ evidence.style_source_url }}" rel="noreferrer">Apple Music {{ region_zh }}编辑精选</a>{% endif %} · {{ evidence.related_artist }}
         {% elif evidence.relation == "collaborator" %}合作艺人 {{ evidence.related_artist }}（共同署名录音
-        <a href="https://music.apple.com/cn/song/{{ evidence.source_song_id }}" rel="noreferrer">《{{ evidence.source_song_title }}》</a>）
-        {% else %}相似艺人 {{ evidence.related_artist }}{% endif %} · 《{{ evidence.song_title }}》</li>
+        <a href="https://music.apple.com/{{ storefront }}/song/{{ evidence.source_song_id }}" rel="noreferrer">《{{ evidence.source_song_title }}》</a>）
+        {% elif evidence.relation == "listening" %}来自近期听歌记录 · {{ evidence.related_artist }}
+        {% else %}相似艺人 {{ evidence.related_artist }}{% endif %}{% endif %} · 《{{ evidence.song_title }}》</li>
       {% endfor %}
     </ul>
     <p>已核实 {{ verified|length }}/{{ album.tracks|length }} 首 · {{ actions[item.action] }}</p>
@@ -140,6 +161,7 @@
   </div>
 </section>
 {% endfor %}
+{% endif %}
 {% if tracked %}
 <section class="card console-section-spacer">
   <div class="card-body">
@@ -177,6 +199,5 @@
     {% endif %}
   </div>
 </section>
-{% endif %}
 {% endif %}
 {% endblock %}

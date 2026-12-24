@@ -14,7 +14,8 @@ from mediafile import MediaFile, UnreadableFileError
 
 from .album_discovery_catalog import CatalogAlbum, CatalogTrack
 from .album_discovery_credits import matches_index
-from .album_discovery_oracle import DeliveryManifest, cn_album_id, parse_delivery_path
+from .album_discovery_oracle import DeliveryManifest, parse_delivery_path
+from .album_discovery_storefront import album_url_identity
 from .db import Album, Artist, Track, connection_scope
 
 
@@ -88,9 +89,11 @@ def _normalize(value: object) -> str:
     return " ".join(unicodedata.normalize("NFKC", str(value or "")).casefold().split())
 
 
-def _is_album(title: object, artist: object, album: CatalogAlbum) -> bool:
-    return _normalize(title) == _normalize(album.title) and _normalize(artist) == _normalize(
-        album.artist
+def _matches_album_label(title: object, artist: object, album: CatalogAlbum) -> bool:
+    name = _normalize(title)
+    return _normalize(artist) == _normalize(album.artist) and (
+        name == _normalize(album.title)
+        or (bool(album.track_album_title) and name == _normalize(album.track_album_title))
     )
 
 
@@ -109,7 +112,7 @@ def _delivery_paths(
 ) -> Dict[PurePosixPath, List[_Receipt]]:
     paths: Dict[PurePosixPath, List[_Receipt]] = {}
     for batch in deliveries:
-        if cn_album_id(batch.album_url) != album.album_id:
+        if album_url_identity(batch.album_url) != (album.storefront, album.album_id):
             continue
         for item in batch.files:
             path = parse_delivery_path(item.path)
@@ -254,8 +257,8 @@ def _inspect_path(
     require_receipts: bool,
     artist_matches: Dict[object, bool],
 ) -> Optional[ReconciledTrack]:
-    guessed = expected.get(_position_from_path(path)) if _is_album(
-        path.parts[1], path.parts[0], album
+    guessed = expected.get(_position_from_path(path)) if _matches_album_label(
+        path.parts[1], path.parts[0], album,
     ) else None
     expected_receipt = receipts[0] if receipts and len({
         (receipt.sha256, receipt.size) for receipt in receipts
@@ -274,7 +277,8 @@ def _inspect_path(
         media = MediaFile(str(file))
     except (UnreadableFileError, OSError, ValueError):
         return _result(guessed, "unreadable_audio", path) if guessed else None
-    if not _is_album(media.album, media.albumartist or media.artist, album):
+    album_artist = media.albumartist or media.artist
+    if not _matches_album_label(media.album, album_artist, album):
         return _result(guessed, "edition_conflict", path) if guessed else None
     track = expected.get((media.disc or 1, media.track))
     if track is None:
@@ -291,7 +295,12 @@ def _inspect_path(
     ):
         return _result(track, "recording_conflict", path)
 
-    if require_receipts and not receipts:
+    album_title = _normalize(media.album)
+    uses_track_album_title = album_title != _normalize(album.title)
+    if uses_track_album_title:
+        # A local checksum alone does not establish the storefront of these tags.
+        receipts = [entry for entry in receipts if entry.batch_id]
+    if (require_receipts or uses_track_album_title) and not receipts:
         return _result(track, "waiting_for_receipt", path)
     try:
         digest = _sha256(file)
@@ -315,7 +324,7 @@ def _inspect_path(
     if indexed.album_id not in artist_matches:
         artist_matches[indexed.album_id] = matches_index(indexed.album, album.artist)
     if (
-        _normalize(indexed.album.name) != _normalize(album.title)
+        _normalize(indexed.album.name) != album_title
         or not artist_matches[indexed.album_id]
         or indexed.disc != track.disc_number or indexed.number != track.track_number
         or _normalize(indexed.title) != _normalize(track.title)

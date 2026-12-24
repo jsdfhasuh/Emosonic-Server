@@ -9,7 +9,7 @@ from typing import Dict, List, Optional, Sequence, Set
 from uuid import UUID
 
 from .album_discovery_delivery import verified_file_is_current
-from .album_discovery_quota import SHANGHAI, STOREFRONT, SUBMITTED
+from .album_discovery_quota import SHANGHAI, SUBMITTED
 from .db import (
     AlbumDiscoveryOrder,
     AlbumDiscoveryPlacement,
@@ -41,8 +41,23 @@ class DailyDiscovery:
     tracks: List[Track]
 
 
+def _yesterday_score(selection, yesterday):
+    evidence = _read_json(selection.evidence)
+    if isinstance(evidence, list):
+        for item in evidence:
+            if (isinstance(item, dict) and item.get("selected") is True
+                    and item.get("song_id") == selection.representative_song_id
+                    and item.get("relation") == "listening"):
+                signal = item.get("listening")
+                if isinstance(signal, dict) and signal.get("interest_day") == yesterday:
+                    score = signal.get("interest")
+                    if type(score) in (int, float) and 0 < score <= 100:
+                        return score
+    return 0
+
+
 def get_ready_discovery_selections(
-    user: User, day: date
+    user: User, day: date, *, storefront: str = "cn", library_key: Optional[str] = None,
 ) -> List[AlbumDiscoverySelection]:
     if AlbumDiscoveryPlacement.select().where(
         (AlbumDiscoveryPlacement.user == user) & (AlbumDiscoveryPlacement.day == day)
@@ -53,14 +68,19 @@ def get_ready_discovery_selections(
     placed = AlbumDiscoveryPlacement.select(AlbumDiscoveryPlacement.selection).where(
         AlbumDiscoveryPlacement.user == user
     )
-    return list(
-        AlbumDiscoverySelection.select(AlbumDiscoverySelection, AlbumDiscoveryRelease, Track)
-        .join(AlbumDiscoveryRelease)
+    release = AlbumDiscoveryRelease
+    scope = release.storefront == storefront
+    if library_key is not None:
+        scope &= release.library_key == library_key
+    selections = list(
+        AlbumDiscoverySelection.select(AlbumDiscoverySelection, release, Track)
+        .join(release)
         .switch(AlbumDiscoverySelection)
         .join(Track, on=AlbumDiscoverySelection.representative_track)
         .where(
             (AlbumDiscoverySelection.user == user)
-            & (AlbumDiscoveryRelease.ready_at <= cutoff)
+            & scope
+            & (release.ready_at <= cutoff)
             & AlbumDiscoverySelection.id.not_in(placed)
         )
         .order_by(
@@ -69,6 +89,10 @@ def get_ready_discovery_selections(
             AlbumDiscoverySelection.id,
         )
     )
+    if storefront != "cn":
+        yesterday = (day - timedelta(days=1)).isoformat()
+        selections.sort(key=lambda row: -_yesterday_score(row, yesterday))
+    return selections
 
 
 def _mix_discoveries(
@@ -171,8 +195,9 @@ def get_playlist_discovery_reason(
     if user is None or playlist.user_id != user.id:
         return {}
     placements = (
-        AlbumDiscoveryPlacement.select(AlbumDiscoveryPlacement, AlbumDiscoverySelection)
+        AlbumDiscoveryPlacement.select(AlbumDiscoveryPlacement, AlbumDiscoverySelection, AlbumDiscoveryRelease)
         .join(AlbumDiscoverySelection)
+        .join(AlbumDiscoveryRelease)
         .where(
             (AlbumDiscoveryPlacement.user == user)
             & (AlbumDiscoveryPlacement.playlist_id == playlist.id)
@@ -188,33 +213,55 @@ def get_playlist_discovery_reason(
 
 def _discovery_reason(placement: AlbumDiscoveryPlacement) -> Dict[str, str]:
     selection = placement.selection
+    storefront = selection.release.storefront
+    region = "国区" if storefront == "cn" else f"{storefront.upper()} 区"
     evidence = _read_json(selection.evidence)
     titles = []
     if isinstance(evidence, list):
         for item in evidence:
             if (
-                isinstance(item, dict)
-                and item.get("selected") is True
-                and item.get("song_id") == selection.representative_song_id
-                and isinstance(item.get("seed_title"), str)
+                not isinstance(item, dict)
+                or item.get("selected") is not True
+                or item.get("song_id") != selection.representative_song_id
             ):
-                if (
-                    item.get("relation") == "style"
-                    and item.get("style") and item.get("supporting_seed_title")
-                ):
-                    reason = (
-                        f"「为你新发现」你最近常听《{item['seed_title']}》和《{item['supporting_seed_title']}》，"
-                        f"这首也收录在 Apple Music 国区的{item['style']}编辑精选中。"
-                    )
-                    return {str(placement.track_id): reason}
-                if item["seed_title"] not in titles:
-                    titles.append(item["seed_title"])
+                continue
+            relation = item.get("relation")
+            title = item.get("seed_title")
+            if relation == "bilibili":
+                watched_title = item.get("source_song_title")
+                watched = f"《{watched_title}》" if isinstance(watched_title, str) and watched_title else "的音乐内容"
+                reason = f"「为你新发现」根据你最近在 B 站看过{watched}，在{region}目录找到这张专辑。"
+                return {str(placement.track_id): reason}
+            if not isinstance(title, str) or not title:
+                continue
+            signal = item.get("listening")
+            if relation == "listening" and isinstance(signal, dict) and item.get("seed_artist"):
+                try:
+                    listened = date.fromisoformat(signal.get("interest_day"))
+                except (ValueError, TypeError):
+                    continue
+                plays, width = signal.get("plays_today"), signal.get("artist_tracks_today")
+                if type(plays) is int and plays > 0 and type(width) is int and width > 0:
+                    when = "昨天" if listened == placement.day - timedelta(days=1) else listened.isoformat()
+                    detail = f"{when}你听了{item['seed_artist']}的 {width} 首歌，其中《{title}》播放了 {plays} 次"
+                    if signal.get("starred_today") is True:
+                        detail += "，还收藏了这首歌"
+                    return {str(placement.track_id): f"「为你新发现」{detail}。在{region}目录为你找到这张专辑。"}
+            if relation == "style" and item.get("style") and item.get("supporting_seed_title"):
+                seeds = f"《{title}》和《{item['supporting_seed_title']}》"
+                if storefront == "cn":
+                    basis = f"这首也收录在 Apple Music {region}的{item['style']}编辑精选中。"
+                else:
+                    basis = f"因此在{region}目录中推荐同属{item['style']}的这首歌。"
+                return {str(placement.track_id): f"「为你新发现」你最近常听{seeds}，{basis}"}
+            if title not in titles:
+                titles.append(title)
 
     if titles:
         seeds = "和".join(f"《{title}》" for title in titles[:2])
-        reason = f"「为你新发现」从你最近常听的{seeds}出发，在国区目录找到这张专辑。"
+        reason = f"「为你新发现」从你最近常听的{seeds}出发，在{region}目录找到这张专辑。"
     else:
-        reason = "「为你新发现」这张专辑已核对国区发行和本地音轨，可以接着听整张。"
+        reason = f"「为你新发现」这张专辑已核对{region}发行和本地音轨，可以接着听整张。"
     return {str(placement.track_id): reason}
 
 
@@ -325,7 +372,8 @@ def _observe_listening(
 
 
 def album_discovery_metrics(
-    user: User, library_key: str, *, days: int = 21, now: Optional[datetime] = None,
+    user: User, library_key: str, *, storefront: str = "cn", days: int = 21,
+    now: Optional[datetime] = None,
 ) -> Dict[str, object]:
     """Report persisted discovery results and bounded observational play metrics."""
     if type(days) is not int or not 1 <= days <= 90:
@@ -342,6 +390,7 @@ def album_discovery_metrics(
         release.select().join(selection)
         .where(
             (release.library_key == library_key)
+            & (release.storefront == storefront)
             & (selection.user == user)
             & (release.ready_at >= from_time)
             & (release.ready_at <= observed_at)
@@ -352,11 +401,12 @@ def album_discovery_metrics(
         submitted.select().join(
             release,
             on=(submitted.library_key == release.library_key)
+            & (submitted.storefront == release.storefront)
             & (submitted.album_id == release.album_id),
         ).join(selection)
         .where(
             (submitted.library_key == library_key)
-            & (submitted.storefront == STOREFRONT)
+            & (submitted.storefront == storefront)
             & (submitted.status == SUBMITTED)
             & (submitted.quota_date >= local_day - timedelta(days=days - 1))
             & (submitted.quota_date <= local_day)
@@ -370,6 +420,7 @@ def album_discovery_metrics(
             (placement.user == user)
             & (selection.user == user)
             & (release.library_key == library_key)
+            & (release.storefront == storefront)
             & (placement.created_at >= from_time)
             & (placement.created_at <= observed_at)
         )

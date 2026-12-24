@@ -27,6 +27,7 @@ from ..album_discovery_settings import (
     AlbumDiscoverySettingsError,
     load_album_discovery_settings,
 )
+from ..album_discovery_storefront import album_url_identity
 from ..db import (
     AlbumDiscoveryRelease,
     BilibiliDiscoveryCandidate,
@@ -49,9 +50,10 @@ def _utc_naive(now: Optional[datetime]) -> datetime:
 def _switches_allow_submission(service: AlbumDiscoveryService) -> bool:
     try:
         settings = load_bilibili_discovery_settings(service.config)
-    except BilibiliDiscoverySettingsError:
+        dispatch = load_album_discovery_settings(service.config)
+    except (AlbumDiscoverySettingsError, BilibiliDiscoverySettingsError):
         return False
-    return settings.enabled and settings.auto_download
+    return dispatch.storefront == "cn" and settings.enabled and settings.auto_download
 
 
 def _fresh_source_day(source_day: date, today: date) -> bool:
@@ -91,7 +93,10 @@ def release_track_is_current(
 ) -> bool:
     """Check the downloaded target's mapping and file against verified inventory."""
     release = candidate.release
-    if not release or release.library_key != library_key or not candidate.apple_song_id:
+    if (
+        not release or release.storefront != "cn" or release.library_key != library_key
+        or not candidate.apple_song_id
+    ):
         return False
     match = _song_evidence(release, candidate.apple_song_id)
     return match is not None and (
@@ -133,16 +138,20 @@ def confirm_bilibili_album(
     from .matcher import bilibili_target_allowed
 
     service._check_user(user)
+    if load_album_discovery_settings(service.config).storefront != "cn":
+        return AlbumDiscoveryConfirmation(album.album_id, "submission_disabled")
     with connection_scope():
         run = candidate.run
         if run.user_id != user.id:
             raise AlbumDiscoveryError("The Bilibili target belongs to another account.")
-        release = service._get_release(album.album_id)
+        release = service._get_release(album.album_id, storefront="cn")
     # Recheck structural guarantees even when an adapter supplied a CatalogAlbum.
     try:
         album = CatalogAlbum.from_payload(album.to_payload())
     except ValueError as exc:
         raise AlbumDiscoveryError("The China release is invalid or incomplete.") from exc
+    if album_url_identity(album.url) != ("cn", album.album_id):
+        raise AlbumDiscoveryError("The Bilibili target must use the China storefront.")
     if song_id not in {track.song_id for track in album.tracks}:
         raise AlbumDiscoveryError("The Bilibili target is not on the confirmed China release.")
 
@@ -160,25 +169,28 @@ def confirm_bilibili_album(
 
         return reserve_album_download(
             service.library_key, album.album_id, load_policy,
-            now=now, persist_selection=persist_release,
+            storefront="cn", now=now, persist_selection=persist_release,
         )
 
     if release and _song_evidence(release, song_id):
         # A shared, ready release already carries the whole verified inventory.
         def reuse() -> None:
-            current = service._get_release(album.album_id)
+            current = service._get_release(album.album_id, storefront="cn")
             match = _song_evidence(current, song_id) if current else None
             if not match:
                 raise AlbumDiscoveryError("The China release requires reconciliation again.")
             inventory = AlbumReconciliation.from_payload(json.loads(current.reconciliation))
             persist(inventory)
 
-        order = record_album_discovery_reuse(service.library_key, album.album_id, reuse, now=now)
+        order = record_album_discovery_reuse(
+            service.library_key, album.album_id, reuse, storefront="cn", now=now,
+        )
         result = AlbumDiscoveryConfirmation(album.album_id, "pending", order.id if order else None)
     else:
         result = service._confirm_release(
             album, song_id, persist, reserve, now=now,
             can_submit=lambda: bilibili_target_allowed(service, user, candidate, album, song_id),
+            dispatch_allowed=lambda: _switches_allow_submission(service),
         )
 
     if refresh_bilibili_candidate(service, candidate, now=now):
@@ -198,7 +210,10 @@ def bilibili_recovery_allowed(
     """True permits replaying this reservation, None indicates a temporary failure."""
     from .matcher import bilibili_target_allowed
 
-    if not candidates or not _switches_allow_submission(service):
+    if (
+        not candidates or album_url_identity(frozen.url) != ("cn", frozen.album_id)
+        or not _switches_allow_submission(service)
+    ):
         return False
     today = _current_time(now).date()
     eligible = []
@@ -217,7 +232,10 @@ def bilibili_recovery_allowed(
         if service.catalog is None:
             service.catalog = _catalog_for_config(service.config)
         live = service.catalog.get_release(frozen.album_id, refresh=True)
-        if live is None or live.album_id != frozen.album_id or live.tracks != frozen.tracks:
+        if (
+            live is None or live.album_id != frozen.album_id or live.tracks != frozen.tracks
+            or album_url_identity(live.url) != ("cn", frozen.album_id)
+        ):
             return False
         CatalogAlbum.from_payload(live.to_payload())
         for candidate, user in eligible:
@@ -248,6 +266,7 @@ def refresh_bilibili_candidate(
                 model.id == candidate.id,
                 model.status.in_(("waiting_album", "ready")),
                 release_model.library_key == service.library_key,
+                release_model.storefront == "cn",
             ).first()
         )
         if current is None or not current.apple_song_id:
