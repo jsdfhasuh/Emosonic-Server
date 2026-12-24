@@ -28,6 +28,7 @@ from .TaskManger import get_task_manager
 
 logger = logging.getLogger(__name__)
 _DAYS = {"essentials": 30, "apple": 7, "lastfm": 7}
+_MATCH_VERSION = 2
 _submit_lock = Lock()
 
 
@@ -150,6 +151,38 @@ def _lastfm_hits(client: LastFm, name: str) -> list[Hit]:
             and normalized(_text(_object(row.get("artist")).get("name")) or name) == normalized(name)]
 
 
+# The edition may appear only on the album. "Live for Today" is a studio
+# album, so a bare occurrence of the word "live" is not enough.
+_ALTERNATE_EDITION = re.compile(
+    r"演唱会|现场|翻唱|伴奏|混音版|不插电|重制版|"
+    r"\b(?:cover|remix|acoustic|unplugged|instrumental|karaoke|demo|remaster(?:ed)?)\b|"
+    r"\blive\b(?=\s*(?:$|\)|\]|(?:at|in|from|version|\d{4})\b))"
+)
+_ALBUM_FORMATTING = str.maketrans({
+    " ": None, "\u200b": None, "’": "'", "‘": "'", "–": "-", "—": "-", "‐": "-",
+})
+
+
+def _matches_release(hit: Hit, track: Track) -> bool:
+    delta = abs(hit.duration_ms - track.duration * 1000)
+    if hit.duration_ms and delta > 3000:
+        return False
+    if not hit.album:
+        return True
+    chart = normalized(hit.album)
+    local = normalized(track.album.name)
+    if chart == local:
+        return True
+    if not hit.duration_ms:
+        return False
+    # Only relax typography on the album, and only with duration evidence.
+    if chart.translate(_ALBUM_FORMATTING) == local.translate(_ALBUM_FORMATTING):
+        return True
+    # Compilations may reuse a recording. A similar length does not prove
+    # that a different edition also contains the same performance.
+    return delta <= 1000 and not (_ALTERNATE_EDITION.search(chart) or _ALTERNATE_EDITION.search(local))
+
+
 def _match(hits: Sequence[Hit], tracks: Sequence[Track], tags: dict) -> Dict[str, float]:
     """Match only among credited local tracks. Never override conflicting recording IDs by title."""
     by_id = {hit.song_id: rank for rank, hit in reversed(list(enumerate(hits))) if hit.song_id}
@@ -164,19 +197,18 @@ def _match(hits: Sequence[Hit], tracks: Sequence[Track], tags: dict) -> Dict[str
             if track.id not in tags:
                 tags[track.id] = _recording_ids(track.path)
             song_id, isrc = tags[track.id]
-        rank = by_isrc.get(isrc, by_id.get(song_id))
+        rank = by_isrc.get(isrc)
+        if rank is None and song_id in by_id:
+            index = by_id[song_id]
+            if not isrc or not hits[index].isrc:
+                rank = index
         if rank is None:
             for index, hit in titles.get(normalized(track.title), ()):
                 if isrc and hit.isrc and isrc != hit.isrc:
                     continue
-                delta = abs(hit.duration_ms - track.duration * 1000)
-                if hit.duration_ms and delta > 3000:
-                    continue
-                if hit.album and normalized(hit.album) != normalized(track.album.name):
-                    if not hit.duration_ms or delta > 1000:
-                        continue
-                rank = index
-                break
+                if _matches_release(hit, track):
+                    rank = index
+                    break
         if rank is not None:
             result[str(track.id)] = 1 / (1 + rank / 10)
     return result
@@ -213,6 +245,7 @@ def _refresh(cache: Cache, key: str, saved: dict, sources: Sequence[str], name: 
                             source, len(hits), len(entry["scores"]))
         except (CatalogError, requests.RequestException, ValueError, TypeError) as error:
             logger.info("artist_chart source=%s unavailable type=%s", source, type(error).__name__)
+        entry["matcher"] = _MATCH_VERSION
         entry["attempt"] = time.time()
         updated[source] = entry
     cache.set(key, json.dumps(updated).encode())
@@ -228,6 +261,12 @@ def artist_charts(cache: Cache, config: Mapping, artist: Artist,
             saved = json.loads(cache.get_value(key))
         except (CacheMiss, OSError, ValueError):
             saved = {}
+        # Old entries contain only scores, not the original chart. Serve them
+        # until refresh succeeds, without waiting for their old 7/30-day TTL.
+        for entry in saved.values():
+            if entry.get("matcher") != _MATCH_VERSION:
+                entry.pop("saved", None)
+                entry.pop("attempt", None)
         now = time.time()
         pending = [source for source, days in _DAYS.items()
                    if (source != "lastfm" or lastfm.get_enabled())

@@ -123,6 +123,48 @@ class ArtistRecommendationTest(TestBase):
             self.assertEqual(len(self.songs(user="bob")), 3)
             task.submit_task.assert_called_once()
 
+    def test_upgrade_rechecks_fresh_legacy_scores_and_keeps_them_if_offline(self):
+        track = self.track("浮誇")
+        track.album.name = "U87"
+        app = self.client.application
+        key = "artist-charts-cn-" + self.artist.id.hex
+        previous = {"apple": {"old": 0.5}}
+        task = Mock()
+        task.get_task_result.return_value = None
+        with patch.object(charts, "get_task_manager", return_value=task), \
+                patch.object(charts, "_resolve_artist", return_value="123"), \
+                patch.object(charts, "load_album_discovery_apple_token", return_value=None), \
+                patch.object(charts, "_public_hits", side_effect=CatalogError("offline")) as read, \
+                patch.object(charts, "time") as clock:
+            clock.time.return_value = 10000000
+            app.cache.set(key, json.dumps({"apple": {
+                "scores": previous["apple"], "saved": 9999999, "attempt": 9999999,
+            }}).encode())
+
+            def fetch():
+                return charts.artist_charts(app.cache, app.config, self.artist, [track])
+
+            def finish():
+                _, func, *args = task.submit_task.call_args.args
+                func(*args)
+
+            self.assertEqual(fetch(), (previous, True))
+            finish()
+            scores, pending = fetch()
+            self.assertFalse(pending)
+            self.assertEqual(scores["apple"], previous["apple"])
+            self.assertEqual(read.call_count, 2)
+            clock.time.return_value += 3601
+            read.side_effect = None
+            read.return_value = [charts.Hit("浮夸", 177520, "U 87")]
+            self.assertTrue(fetch()[1])
+            finish()
+            scores, pending = fetch()
+            self.assertFalse(pending)
+            self.assertEqual(scores["apple"], {str(track.id): 1})
+            self.assertEqual(scores["essentials"], scores["apple"])
+            self.assertEqual(task.submit_task.call_count, 2)
+
     def test_shared_cache_expiry_retry_and_stale_fallback(self):
         track = self.track("曲目")
         app = self.client.application
@@ -163,6 +205,45 @@ class ArtistRecommendationTest(TestBase):
 
 
 class ChartMetadataTest(unittest.TestCase):
+    def test_album_formatting_within_three_seconds_recovers_studio_recordings(self):
+        for title, seconds, name, millis in (
+            ("葡萄成熟時", 280, "葡萄成熟时", 277040),
+            ("浮誇", 286, "浮夸", 283520),
+            ("夕陽無限好", 246, "夕阳无限好", 244250),
+        ):
+            with self.subTest(title=title):
+                track = SimpleNamespace(id=1, title=title, duration=seconds,
+                                        album=SimpleNamespace(name="U87"))
+                hit = charts.Hit(name, millis, "Ｕ　87")
+                self.assertEqual(charts._match([hit], [track], {}), {"1": 1.0})
+
+    def test_text_match_keeps_version_and_duration_boundaries(self):
+        def match(title, album, millis, chart_album="U 87"):
+            track = SimpleNamespace(id=1, title=title, duration=280,
+                                    album=SimpleNamespace(name=album))
+            return charts._match([charts.Hit("葡萄成熟时", millis, chart_album)], [track], {})
+
+        self.assertTrue(match("葡萄成熟時", "U87", 277000))
+        self.assertFalse(match("葡萄成熟時", "U87", 276999))
+        self.assertFalse(match("葡萄成熟時", "U87", 0))
+        self.assertFalse(match("葡萄成熟時", "其他专辑", 277040))
+        self.assertTrue(match("葡萄成熟時", "精选", 279000))
+        self.assertTrue(match("葡萄成熟時", "What's Going On...?", 277040, "What’s Going On...?"))
+        self.assertFalse(match("葡萄成熟時", "!", 277040, "?"))
+        self.assertFalse(match("葡 萄成熟時", "U87", 280000))
+        for suffix in (" (Live)", " (現場)", " (翻唱版)", " (Remix)", " (伴奏)", " (Remastered 2019)"):
+            with self.subTest(suffix=suffix):
+                self.assertFalse(match("葡萄成熟時" + suffix, "U87", 280000))
+                self.assertFalse(match("葡萄成熟時", "U87" + suffix, 280000))
+        self.assertFalse(match("葡萄成熟時", "2010 Duo演唱會", 280000))
+        self.assertFalse(match("葡萄成熟時", "U87", 280000, "U 87 (Live)"))
+        self.assertTrue(match("葡萄成熟時", "Live for Today", 280000, "精选"))
+
+    def test_conflicting_isrc_cannot_fall_back_to_song_id_or_text(self):
+        track = SimpleNamespace(id=1, title="歌", duration=180, album=SimpleNamespace(name="U87"))
+        hit = charts.Hit("歌", 180000, "U 87", "42", "USABC2600001")
+        self.assertFalse(charts._match([hit], [track], {1: ("42", "USABC2600002")}))
+
     def test_recording_identity_over_title_and_chinese_variants(self):
         tracks = [SimpleNamespace(id=i, title="听见", duration=180, path=str(i),
                                   album=SimpleNamespace(name="First")) for i in range(4)]
