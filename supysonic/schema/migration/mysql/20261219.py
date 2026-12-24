@@ -1,4 +1,4 @@
-from supysonic.db_layer.core import db
+from supysonic.db import db
 
 
 def apply(args: dict) -> None:

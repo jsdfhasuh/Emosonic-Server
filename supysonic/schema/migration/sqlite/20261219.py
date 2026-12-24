@@ -1,5 +1,4 @@
-from supysonic.db_layer.core import db
-from supysonic.db_layer.schema import execute_sql_resource_script
+from supysonic.db import db, execute_sql_resource_script
 
 
 def apply(args: dict) -> None:
