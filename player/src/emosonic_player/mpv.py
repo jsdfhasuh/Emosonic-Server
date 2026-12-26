@@ -15,6 +15,24 @@ from .config import validate_audio_device
 _SEEK_TOLERANCE_MS = 250
 
 
+def _mpv_volume(percent: float) -> float:
+    """Lift mpv's cubic low end while preserving silence and levels from 40 up."""
+    if percent <= 20:
+        return percent * 1.5
+    if percent < 40:
+        return 30 + (percent - 20) / 2
+    return percent
+
+
+def _speaker_volume(raw: float) -> float:
+    """Convert measured mpv volume back to the scale used by all controllers."""
+    if raw <= 30:
+        return raw / 1.5
+    if raw < 40:
+        return 20 + (raw - 30) * 2
+    return raw
+
+
 class MpvError(RuntimeError):
     """Safe error category; deliberately excludes mpv response/URL text."""
 
@@ -313,9 +331,10 @@ class MpvPlayer:
         if not math.isfinite(percent) or not 0 <= percent <= 100:
             raise ValueError("volume must be between 0 and 100")
         async with self._operation():
-            await self._command(["set_property", "volume", percent])
+            target = _mpv_volume(percent)
+            await self._command(["set_property", "volume", target])
             actual = await self._command(["get_property", "volume"])
-            if not isinstance(actual, (int, float)) or abs(actual - percent) > 0.1:
+            if type(actual) not in (int, float) or not math.isfinite(actual) or abs(actual - target) > 0.1:
                 raise MpvError("mpv_volume_unconfirmed")
 
     async def stop(self) -> None:
@@ -351,6 +370,8 @@ class MpvPlayer:
                 if key == "position_ms" and (type(value) not in (int, float)
                                              or not math.isfinite(value) or value < 0):
                     value = None
+                if key == "volume":
+                    value = _speaker_volume(value) if type(value) in (int, float) and 0 <= value <= 100 else None
                 if key.endswith("_ms") and isinstance(value, (int, float)):
                     value *= 1000
                 if key == "position_ms" and value is not None:
