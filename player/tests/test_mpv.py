@@ -123,6 +123,25 @@ class MpvTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status["volume"], 25)
         self.assertNotIn("secret", str(status))
 
+    async def test_low_volume_curve_round_trips_the_measured_speaker_level(self):
+        previous = -1
+        anchors = {0: 0, 1: 1.5, 10: 15, 20: 30, 25: 32.5, 30: 35, 39: 39.5}
+        for level in range(101):
+            with self.subTest(level=level):
+                await self.player.set_volume(level)
+                raw = self.fake.props['volume']
+                self.assertGreater(raw, previous)
+                previous = raw
+                if level in anchors or level >= 40:
+                    self.assertEqual(raw, anchors.get(level, level))
+                self.assertEqual((await self.player.snapshot())['volume'], level)
+
+        # The returned level comes from mpv, including when another action changed it.
+        self.fake.props['volume'] = 30
+        self.assertEqual((await self.player.snapshot())['volume'], 20)
+        self.fake.props['volume'] = None
+        self.assertIsNone((await self.player.snapshot())['volume'])
+
     async def test_play_rejects_wrong_audio_backend_and_closes_process(self):
         await self.player.load("local.wav", "run1")
         self.fake.props["current-ao"] = "pulse"
@@ -364,7 +383,7 @@ class RealMpvTests(unittest.IsolatedAsyncioTestCase):
                 stream.setparams((2, 2, 44100, 0, "NONE", ""))
                 stream.writeframes((b"\x00\x40" * 128 + b"\x00\xc0" * 128) * 384)
 
-            for volume in (10, 0):
+            for volume, expected_peak in ((0, 0), (10, 55), (20, 442), (40, 1049)):
                 with self.subTest(volume=volume):
                     capture = root / f"capture-{volume}.s16"
                     config = root / "alsa.conf"
@@ -399,9 +418,8 @@ class RealMpvTests(unittest.IsolatedAsyncioTestCase):
                     if volume == 0:
                         self.assertEqual(peak, 0)
                     else:
-                        # Half-scale signal with mpv's cubic gain at 10% is about 16 S16 counts.
-                        self.assertGreater(peak, 8)
-                        self.assertLess(peak, 32)
+                        # Allow for resampling overshoot at the square wave's edges.
+                        self.assertAlmostEqual(peak, expected_peak, delta=expected_peak * .35)
 
     async def test_real_process_load_seek_and_eof(self):
         # Null audio validates process/IPC, never claims USB output or audible sound.

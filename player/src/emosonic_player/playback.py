@@ -19,6 +19,7 @@ from .broadcast import Broadcast
 from .errors import PlaybackError
 from .follow import Follow
 from .handoff import Handoff
+from .mpv import MpvError
 from .protocol import ProtocolError, RateLimitedError
 from .volume import SpeakerVolume
 
@@ -42,6 +43,7 @@ class Player:
         self.applied = 0
         self.sequence = 0
         self.volume_sequence = 0
+        self._volume_retry_at = None
         self.volume = SpeakerVolume(state_dir)
         self.run_id = None
         self.lock = asyncio.Lock()
@@ -219,14 +221,23 @@ class Player:
                 context.get('authorityDeviceSessionId') == self.wire.device_session_id)
 
     async def reconcile(self):
-        """Restore the queue on a new physical connection without starting audio."""
+        """Restore playback and publish the speaker's volume on each new connection."""
+        generation = self.wire.generation
+        self.volume_sequence = 0
+        self._volume_retry_at = None
+        await self._reconcile_playback()
+        # A command received during recovery may already have reported the volume.
+        if not self.volume_sequence:
+            await self._refresh_volume(generation)
+
+    async def _reconcile_playback(self) -> None:
         self._accept_contexts = True
         self._standby_generation = None
         await self.handoff.reset()
         if await self.follow.reconcile():
             async with self.lock:
                 self.last_sample = self.last_sample_time = None
-                self.sequence = self.volume_sequence = 0
+                self.sequence = 0
                 self.invalidated.clear()
                 await self._report('passive', state=self.executed['state'])
                 self.error = None
@@ -237,7 +248,7 @@ class Player:
             self.run_id = None
             await self._safe_stop(require_confirmation=True)
             self.last_sample = self.last_sample_time = None
-            self.applied = self.sequence = self.volume_sequence = 0
+            self.applied = self.sequence = 0
             self.invalidated.clear()
             context, restored = await self.handoff.recovery.bind()
             if not restored:
@@ -334,6 +345,7 @@ class Player:
     async def disconnected(self):
         self._accept_contexts = False
         self._standby_generation = None
+        self._volume_retry_at = None
         self._closed_contexts.clear()
         await self.handoff.reset()
         await self.follow.disconnected()
@@ -415,6 +427,42 @@ class Player:
                 self.run_id = None
                 await self._safe_stop()
 
+    async def _refresh_volume(self, generation: int) -> None:
+        async with self.lock:
+            if not self.wire.ready or generation != self.wire.generation:
+                return
+            try:
+                actual = (await self._music_sample()).get('volume')
+                if type(actual) not in (int, float) or not 0 <= actual <= 100:
+                    raise PlaybackError('invalid volume sample')
+            except (MpvError, PlaybackError) as exc:
+                logger.warning('Speaker volume readback deferred: %s', exc)
+                self._volume_retry_at = time.monotonic() + 5
+                return
+        # Do not hold the audio lock while waiting for the initial confirmation.
+        await self._send_volume(round(actual), generation)
+
+    async def _send_volume(self, volume: int, generation: int) -> None:
+        if not self.wire.ready or generation != self.wire.generation:
+            return
+        self._volume_retry_at = None
+        self.volume_sequence += 1
+        seq = self.volume_sequence
+        try:
+            await self.wire.send_confirmed('device.volume.update', {
+                'deviceSessionId': self.wire.device_session_id,
+                'volume': volume, 'clientSeq': seq},
+                'device.volume.update', lambda m: (
+                    m.get('payload', {}).get('deviceSessionId') == self.wire.device_session_id and
+                    m['payload'].get('sourceClientId') == self.wire.client_id and
+                    m['payload'].get('clientSeq') == seq and
+                    m['payload'].get('volume') == volume))
+        except ProtocolError as exc:
+            if generation == self.wire.generation and seq == self.volume_sequence:
+                delay = exc.retry_after_seconds if isinstance(exc, RateLimitedError) else 5
+                self._volume_retry_at = time.monotonic() + delay
+                logger.warning('Speaker volume report deferred: %s', exc)
+
     async def _execute(self, message, generation):
         action, p = message['action'], message['payload']
         if p.get('playbackContextId') in self._closed_contexts:
@@ -426,22 +474,13 @@ class Player:
             return
         if action == 'device.setVolume':
             await self.engine.set_volume(p['volume'])
-            self.volume_sequence += 1
             actual = (await self.engine.snapshot())['volume']
             if actual is None or not math.isfinite(actual) or abs(actual - p['volume']) > .1:
                 raise PlaybackError('volume confirmation mismatch')
             self.volume.remember(round(actual))
             if self.announcement:
                 self.announcement.music_sample['volume'] = actual
-            seq = self.volume_sequence
-            await self.wire.send_confirmed('device.volume.update', {
-                'deviceSessionId': self.wire.device_session_id,
-                'volume': round(actual), 'clientSeq': seq},
-                'device.volume.update', lambda m: (
-                    m.get('payload', {}).get('deviceSessionId') == self.wire.device_session_id and
-                    m['payload'].get('sourceClientId') == self.wire.client_id and
-                    m['payload'].get('clientSeq') == seq and
-                    m['payload'].get('volume') == round(actual)))
+            await self._send_volume(round(actual), generation)
             return
         if not self.executed or not self.context or not self._is_ours(self.context):
             raise PlaybackError('no confirmed authority')
@@ -828,6 +867,9 @@ class Player:
     async def _progress(self):
         while True:
             await asyncio.sleep(1 if (self.executed or {}).get('state') == 'playing' else 2)
+            if (self._volume_retry_at is not None and time.monotonic() >= self._volume_retry_at
+                    and self.wire.ready and not self.lock.locked()):
+                await self._refresh_volume(self.wire.generation)
             if self._standby_generation is not None and not self.lock.locked():
                 async with self.lock:
                     await self._restore_standby()

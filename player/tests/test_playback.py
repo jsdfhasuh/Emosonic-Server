@@ -183,6 +183,49 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
             task.cancel()
         await asyncio.gather(*self.tasks, return_exceptions=True)
 
+    async def test_broadcast_recovery_reports_measured_volume_and_preserves_audio(self):
+        self.engine.sample['volume'] = 40.0
+        self.player.volume_sequence = 7
+        self.wire.generation += 1
+        await self.engine.play()
+        run = self.engine.run
+        with patch.object(self.player.broadcast, 'recover', return_value=True):
+            await self.player.reconcile()
+        self.assertEqual(self.wire.emitted, [('device.volume.update', {
+            'deviceSessionId': 'session', 'volume': 40, 'clientSeq': 1})])
+        self.assertIsNone(self.player.volume.value)
+        await self.player._execute(self.command('device.setVolume', volume=40), self.wire.generation)
+        self.assertEqual(self.wire.emitted[-1], ('device.volume.update', {
+            'deviceSessionId': 'session', 'volume': 40, 'clientSeq': 2}))
+        self.assertEqual(self.engine.run, run)
+        self.assertFalse(self.engine.sample['paused'])
+
+    async def test_idle_volume_timeout_retries_with_fresh_readback_then_stops_reporting(self):
+        self.wire.canonical.update(queueSongIds=[], state='idle', currentIndex=None)
+        with patch('emosonic_player.playback.time') as clock:
+            clock.monotonic.return_value = 10
+            with patch.object(self.wire, 'send_confirmed', side_effect=ProtocolError('canonical_timeout')), \
+                    self.assertLogs('emosonic_player.playback', 'WARNING'):
+                await self.player.reconcile()
+            self.assertIsNone(self.player.error)
+            self.assertIsNone(self.player.run_id)
+            self.engine.sample['volume'] = 0
+            clock.monotonic.return_value = 20
+            with patch('emosonic_player.playback.asyncio.sleep', side_effect=[None, None, asyncio.CancelledError]):
+                with self.assertRaises(asyncio.CancelledError):
+                    await self.player._progress()
+        self.assertEqual(self.wire.emitted, [('device.volume.update', {
+            'deviceSessionId': 'session', 'volume': 0, 'clientSeq': 2})])
+
+    async def test_invalid_initial_volume_does_not_publish_a_guessed_level(self):
+        self.engine.sample['volume'] = None
+        with patch.object(self.player.broadcast, 'recover', return_value=True), \
+                self.assertLogs('emosonic_player.playback', 'WARNING'):
+            await self.player.reconcile()
+        self.assertFalse(self.wire.emitted)
+        self.assertIsNotNone(self.player._volume_retry_at)
+        self.assertIsNone(self.player.error)
+
     async def test_confirmed_device_volume_survives_engine_and_daemon_restarts(self):
         with tempfile.TemporaryDirectory() as state:
             player = Player(self.wire, self.engine, FakeMedia(), state)
@@ -249,7 +292,8 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.player.context, stopped)
         self.assertEqual(self.player.executed, stopped)
         self.assertEqual(self.player.applied, 15)
-        [(action, fact)] = self.wire.emitted
+        [(action, fact), (volume_action, volume)] = self.wire.emitted
+        self.assertEqual((volume_action, volume['volume']), ('device.volume.update', 50))
         self.assertEqual(action, 'playback.update')
         self.assertEqual((fact['state'], fact['positionMs'], fact['trackId'],
                           fact['appliedControlVersion'], fact['origin']),
@@ -278,7 +322,8 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(self.engine.loads), 0 if idle else 1)
                 self.assertTrue(self.engine.sample['paused'])
                 self.assertEqual(self.player.run_id is None, idle)
-                [(action, fact)] = self.wire.emitted
+                [(action, fact), (volume_action, volume)] = self.wire.emitted
+                self.assertEqual((volume_action, volume['volume']), ('device.volume.update', 50))
                 self.assertEqual(action, 'playback.update')
                 self.assertEqual(fact['state'], 'idle' if idle else 'paused')
                 self.assertEqual(fact['appliedControlVersion'], 2)

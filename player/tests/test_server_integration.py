@@ -412,6 +412,33 @@ class ServerIntegrationTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(.05)
         self.assertEqual(len(self.engine.loads), 2)
 
+    async def test_controller_sees_volume_before_first_command_and_after_reconnect(self):
+        controller = await self.app_controller()
+        devices = await controller.request('device.list', {}, type='state', reply_actions={'device.list'})
+        speaker = next(d for d in devices['payload']['devices'] if d['clientId'] == self.wire.client_id)
+        self.assertEqual(speaker['volumeState']['volume'], self.engine.volume)
+        self.assertEqual(speaker['volumeState']['clientSeq'], 1)
+
+        def next_volume():
+            return controller.expect_event('device.volume.update', lambda m: (
+                m['payload']['sourceClientId'] == self.wire.client_id and
+                m['payload']['deviceSessionId'] == self.wire.device_session_id))
+
+        changed = next_volume()
+        await controller.request('device.setVolume', {'targetClientId': self.wire.client_id,
+            'targetDeviceSessionId': self.wire.device_session_id, 'volume': 40})
+        self.assertEqual((await changed)['payload']['volume'], 40)
+        self.assertEqual(self.engine.volume, 40)
+
+        await self.wire.close()
+        self.engine.volume = 0
+        await self.wire.connect()
+        refreshed = next_volume()
+        await self.player.reconcile()
+        update = (await refreshed)['payload']
+        self.assertEqual((update['volume'], update['clientSeq']), (0, 1))
+        self.assertEqual(self.engine.loads, [])
+
     async def test_cli_seek_next_volume_stop_real_contract(self):
         await self.player.cli('play', {'playlist': 'list'})
         await self.until(lambda: self.player.run_id is not None and not self.engine.paused)
