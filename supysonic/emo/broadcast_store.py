@@ -2437,6 +2437,17 @@ def settleBroadcastFeedback(
                     previous_applied = participant.applied_broadcast_revision or 0
                     if payload["lastAppliedBroadcastRevision"] != previous_applied:
                         raise BroadcastRevisionConflictError(previous_applied)
+                    # The same revision may have been applied on the previous
+                    # connection. Only a fresh, outstanding resync can fail now.
+                    if previous_applied >= revision and not (
+                        previous_applied == revision == broadcast.broadcast_revision
+                        and missed and broadcast.lifecycle_state == "active"
+                        and delivery.action == "resync"
+                        and delivery.delivery_status == "pending"
+                        and delivery.connection_nonce == connection_nonce
+                        and participant.target_delivery_id == delivery.delivery_id
+                    ):
+                        raise BroadcastRevisionConflictError(previous_applied)
                     participant.sync_status = "failed"
                     participant.failed_broadcast_revision = revision
                     participant.failed_last_applied_broadcast_revision = (
@@ -2466,7 +2477,6 @@ def settleBroadcastFeedback(
                     and revision == broadcast.broadcast_revision
                     and delivery.connection_nonce == connection_nonce
                     and delivery.action in {"resume", "resync"}
-                    and previous_applied < revision
                     and not EmoBroadcastDelivery.select().where(
                         (EmoBroadcastDelivery.broadcast_id == broadcast_id)
                         & (EmoBroadcastDelivery.broadcast_revision == revision)

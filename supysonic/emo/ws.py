@@ -8419,12 +8419,6 @@ def _handle_strict_v2_playback_update(
                     current_user_name, payload["playbackContextId"], candidate
                 ) as persisted_broadcast:
                     server_time_ms = _server_time_ms()
-                    if persisted_broadcast and persisted_broadcast["lifecycleState"] == "waitingForSource":
-                        # Allow a small clock offset around registration, never the
-                        # full 2 s transit allowance for a pre-registration sample.
-                        registered_ms = int(current_client["connectedAt"] * 1000)
-                        if payload["positionSampledAtServerMs"] < registered_ms - 100:
-                            raise BroadcastConflictError("Source resume position sample is not fresh")
                     result = applyStrictPlaybackUpdate(
                         payload["playbackContextId"],
                         current_user_name,
@@ -8433,6 +8427,7 @@ def _handle_strict_v2_playback_update(
                         connection_nonce,
                         payload,
                         server_time_ms,
+                        registered_at_ms=int(current_client["connectedAt"] * 1000),
                         post_mutation_hook=(
                             projection_hook if persisted_broadcast else None
                         ),

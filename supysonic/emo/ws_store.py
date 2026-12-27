@@ -3786,6 +3786,7 @@ def applyStrictPlaybackUpdate(
     post_mutation_hook=None,
     require_execution_eligible=False,
     waiting_broadcast=None,
+    registered_at_ms=None,
 ):
     payload = dict(payload)
     payload.setdefault("positionSampledAtServerMs", 0)
@@ -3845,13 +3846,6 @@ def applyStrictPlaybackUpdate(
                 )
             current_client_seq = settled_client_seq if same_scope else 0
             incoming_client_seq = payload["clientSeq"]
-            if (
-                waiting_broadcast and not same_scope
-                and existing_json.get("_requestFingerprint") == request_fingerprint
-            ):
-                raise PlaybackControlTransactionConflictError(
-                    "Source resume position sample is not fresh"
-                )
             if payload["positionSampledAtServerMs"] > server_updated_at_ms + 1000:
                 raise ValueError(
                     "positionSampledAtServerMs is too far in the future"
@@ -3883,26 +3877,39 @@ def applyStrictPlaybackUpdate(
             )
             staged_queue = _waiting_broadcast_queue_proof(record, waiting_broadcast)
             gap_baseline = staged_queue.get("gapBaseline") if staged_queue else None
-            if staged_queue and waiting_broadcast and (
+            if staged_queue and (
                 staged_queue["connectionNonce"] != connection_nonce or (
-                    payload["origin"] == "passive" and gap_baseline is None
+                    waiting_broadcast and payload["origin"] == "passive" and gap_baseline is None
                     and payload["appliedControlVersion"] < record.control_version
                 )
             ):
                 raise PlaybackControlTransactionConflictError(
                     "Source queue occurrence must be confirmed on this connection"
                 )
+            if waiting_broadcast or staged_queue:
+                # A queue ACK is not an observation. Keep the last real sample
+                # across reconnects and reject earlier reports even within the
+                # registration clock tolerance (including play before pause).
+                sampled_ms = payload["positionSampledAtServerMs"]
+                previous = existing_json.get("_canonicalUpdate") or {}
+                if (
+                    (registered_at_ms is not None and sampled_ms < registered_at_ms - 100)
+                    or (not same_scope and (
+                        existing_json.get("_requestFingerprint") == request_fingerprint
+                        or sampled_ms <= previous.get("positionSampledAtServerMs", -1)
+                    ))
+                    or (staged_queue and sampled_ms < staged_queue.get("sampledAtMs", 0))
+                    or (not waiting_broadcast and not (
+                        server_updated_at_ms - 2000 <= sampled_ms <= server_updated_at_ms + 50
+                    ))
+                ):
+                    raise PlaybackControlTransactionConflictError(
+                        "Source resume position sample is not fresh"
+                    )
             if staged_queue and payload["origin"] == "passive":
                 if payload.get("trackId") != record.track_id:
                     raise PlaybackControlTransactionConflictError(
                         "Source playback does not match the current queue occurrence"
-                    )
-                if not waiting_broadcast and (
-                    payload["positionSampledAtServerMs"] < server_updated_at_ms - 2000
-                    or payload["positionSampledAtServerMs"] > server_updated_at_ms + 50
-                ):
-                    raise PlaybackControlTransactionConflictError(
-                        "Source resume position sample is not fresh"
                     )
                 if gap_baseline is not None:
                     # A queue ACK does not execute a failed remote command. Only
@@ -5927,13 +5934,16 @@ def mutateStrictPlaybackContextQueue(
                 proof = {
                     "broadcastId": waiting_broadcast["broadcastId"],
                     "broadcastRevision": waiting_broadcast["broadcastRevision"] + 1,
-                    "connectionNonce": connection_nonce,
                 }
                 if gap_baseline is not None:
                     proof.update(gapBaseline=gap_baseline, gapThrough=gap_through)
-            elif control_changed or previous_queue != queue_song_ids:
+            elif control_changed:
                 proof = None
             if proof:
+                # Edits outside the current occurrence leave the staged control
+                # intact. Rebind it only to this validated queue and connection.
+                proof["connectionNonce"] = connection_nonce
+                proof["sampledAtMs"] = position_sampled_at_server_ms
                 proof["cursors"] = _context_cursors(record)
                 playback_json["_waitingBroadcastQueue"] = proof
             else:
@@ -5941,7 +5951,7 @@ def mutateStrictPlaybackContextQueue(
             record.playback_json = json.dumps(playback_json, ensure_ascii=True)
             record.updated_at = updated_at
             record.save()
-            if not waiting_broadcast and (
+            if not waiting_broadcast and not proof and (
                 control_changed
                 or position_changed
                 or (isinstance(connection_nonce, str) and connection_nonce)
