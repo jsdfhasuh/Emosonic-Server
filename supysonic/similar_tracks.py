@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Dict, Iterable, List, Mapping, Optional, Sequence
 
+from .acoustic_neighbors import neighbors_for
 from .db import Track, TrackMetadata
 from .recommendation_feedback import (
     get_recommendation_feedback_preferences,
@@ -23,6 +24,7 @@ SIMILAR_TRACK_SCORE_WEIGHTS = {
     "danceability": 0.05,
     "genre": 0.12,
     "different_artist": 0.02,
+    "sound": 0.42,
 }
 
 
@@ -35,6 +37,8 @@ def get_similar_tracks(
     candidates: Optional[Sequence[Track]] = None,
     metadata_by_track_id: Optional[Mapping[object, TrackMetadata]] = None,
     preferences: Optional[Mapping[str, object]] = None,
+    sound_neighbors: Optional[Mapping] = None,
+    expand_neighbors: bool = False,
 ) -> List[Dict[str, object]]:
     if limit <= 0:
         return []
@@ -46,11 +50,23 @@ def get_similar_tracks(
     if target is None:
         return []
 
+    if sound_neighbors is None:
+        sound_neighbors = neighbors_for(target)
     candidates = (
         list(candidates)
         if candidates is not None
         else list(Track.select().where(Track.id != target.id))
     )
+    if sound_neighbors and expand_neighbors:
+        # The home card's popular-song shortlist can omit even the nearest tracks.
+        extra = set(sound_neighbors).difference(t.id for t in candidates)
+        if extra:
+            candidates.extend(t for t in Track.select().where(Track.id.in_(list(extra)))
+                              if sound_neighbors[t.id].matches(t))
+        if metadata_by_track_id is not None:
+            missing = (extra | {target.id}).difference(metadata_by_track_id)
+            if missing:
+                metadata_by_track_id = {**metadata_by_track_id, **_load_metadata_by_track_id(list(missing))}
     candidates = [candidate for candidate in candidates if candidate.id != target.id]
     if not candidates:
         return []
@@ -76,6 +92,10 @@ def get_similar_tracks(
             candidate,
             metadata_by_track_id.get(candidate.id),
         )
+        neighbor = sound_neighbors.get(candidate.id)
+        if neighbor is not None and neighbor.matches(candidate):
+            score += SIMILAR_TRACK_SCORE_WEIGHTS["sound"] * neighbor.strength
+            reasons.insert(0, "听感相近")
         if score <= 0:
             continue
         scored_results.append(
@@ -97,7 +117,11 @@ def _load_metadata_by_track_id(
         return {}
     return {
         metadata.track_id: metadata
-        for metadata in TrackMetadata.select().where(TrackMetadata.track.in_(track_ids))
+        for metadata in TrackMetadata.select(
+            TrackMetadata.track, TrackMetadata.provider, TrackMetadata.source, TrackMetadata.confidence,
+            TrackMetadata.mood_json, TrackMetadata.scene_json, TrackMetadata.tags_json, TrackMetadata.language,
+            TrackMetadata.energy, TrackMetadata.valence, TrackMetadata.danceability,
+        ).where(TrackMetadata.track.in_(track_ids))
     }
 
 

@@ -284,6 +284,8 @@ def _recent_similar_items(
 
     items = []
     for seed in _recent_seed_tracks(user):
+        if track_matches_negative_recommendation_feedback(seed, context["preferences"]):
+            continue
         for result in get_similar_tracks(
             seed.id,
             limit=track_limit * 2,
@@ -292,6 +294,7 @@ def _recent_similar_items(
             candidates=context["eligible_tracks"],
             metadata_by_track_id=context["metadata_by_track_id"],
             preferences=context["preferences"],
+            expand_neighbors=True,
         ):
             track = result.get("track")
             if track is None:

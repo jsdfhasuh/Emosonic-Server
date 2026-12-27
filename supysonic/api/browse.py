@@ -12,6 +12,8 @@ import string
 from flask import current_app, request
 from peewee import fn
 from ..lastfm import LastFm
+from ..acoustic_neighbors import neighbors_for
+from ..similar_tracks import get_similar_tracks
 from ..artist_charts import artist_charts
 from ..artist_recommendations import artist_tracks, recommend_for_artist
 from ..db import Folder, Artist, Album, Track
@@ -395,6 +397,22 @@ def list_tracks():
 def similar_songs():
     res = get_entity(Track)
     genre = res.genre
+    neighbors = neighbors_for(res)
+    if neighbors:
+        close = [track for track in Track.select().where(Track.id.in_(list(neighbors)))
+                 if neighbors[track.id].matches(track)]
+        if close:
+            same = Track.artist == res.artist_id
+            if genre:
+                same |= Track.genre == genre
+            pool = {t.id: t for t in Track.select().where(same, Track.id != res.id)
+                    .order_by(Track.play_count.desc(), Track.id).limit(100)}
+            pool.update((t.id, t) for t in close)
+            results = get_similar_tracks(res.id, user=request.user, target=res,
+                                         candidates=list(pool.values()), sound_neighbors=neighbors)
+            return request.formatter("similarSongs", {"song": [
+                item["track"].as_subsonic_child(request.user, request.client) for item in results
+            ]})
     if not genre:
         # 返回相同歌手的歌曲
         all_tracks = Track.select().where(
