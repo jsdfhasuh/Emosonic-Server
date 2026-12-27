@@ -200,6 +200,7 @@ button.song-copy {background:none;border:none;padding:0;min-height:44px}
   .stage-options {padding-top:4px}
   .song-row {flex-wrap:wrap;gap:6px}
   .song-copy {min-width:104px}
+  .song-row a.song-copy {display:flex;flex-direction:column;justify-content:center;min-height:44px}
   #strict-player-queue .song-row {display:grid;grid-template-columns:40px minmax(0,1fr) repeat(3,44px);gap:4px;padding:6px 4px;align-items:center}
   #strict-player-queue .song-copy {min-width:0}
   #strict-player-queue .song-row>.console-muted {display:none}

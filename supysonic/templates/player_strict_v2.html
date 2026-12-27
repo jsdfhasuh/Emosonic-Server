@@ -142,12 +142,21 @@
   }
   function showError(message) {
     const element = document.getElementById('strict-player-error');
-    element.textContent = message;
-    element.classList.remove('d-none');
     log(message, 'error');
+    const disconnected = message?.startsWith('Socket disconnected: ');
+    // A background request lost with the socket must not replace an unresolved
+    // queue, playback or protocol error. Keep its raw reason in diagnostics.
+    if (disconnected && element.textContent && !element.dataset.disconnected) return;
+    if (disconnected) element.dataset.disconnected = 'true';
+    else delete element.dataset.disconnected;
+    element.textContent = disconnected
+      ? i18nText('Player disconnected. Waiting to reconnect.','播放器已断开，正在等待重连。')
+      : message;
+    element.classList.remove('d-none');
   }
   function clearError() {
     const error = document.getElementById('strict-player-error');
+    delete error.dataset.disconnected;
     error.classList.add('d-none');
     error.textContent = '';
   }
@@ -2948,6 +2957,7 @@
           .then(() => {
             if (generation !== state.client.bootstrapGeneration || !lock.acquired) return;
             state.restored = generation;
+            if (ownerReady() && document.getElementById('strict-player-error').dataset.disconnected) clearError();
             renderQueue();
             window.dispatchEvent?.(new Event('emosonic:owner'));
           })

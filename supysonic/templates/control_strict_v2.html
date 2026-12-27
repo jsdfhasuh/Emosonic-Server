@@ -285,6 +285,7 @@
     controlBusy: false,
     volumes: new Map(),
     selectedSession: null,
+    interruptedSelection: null,
     checked: new Set(),
     summaries: new Map(),
     deviceStates: [],
@@ -897,6 +898,41 @@
     });
   }
 
+  function suspendSelection() {
+    // Retain only the identity of the view. Never keep an actionable context,
+    // prepared operation or queued volume change for an offline player.
+    const context = state.context;
+    if (state.activeBroadcast || !context || state.pendingContextId) return;
+    const saved = {
+      clientId: state.selectedClientId,
+      deviceSessionId: state.selectedSession,
+      playbackContextId: state.selectedContextId,
+    };
+    state.checked.clear();
+    discardVolume(pair(saved));
+    delete document.getElementById('remote-position').dataset.target;
+    unsubscribeSelected();
+    if (context.authorityClientId === saved.clientId && context.authorityDeviceSessionId === saved.deviceSessionId
+        && context.playbackContextId === saved.playbackContextId) state.interruptedSelection = saved;
+    renderContext().catch(error => showError(error.message));
+  }
+
+  async function resumeSelection() {
+    const saved = state.interruptedSelection;
+    if (!saved || state.client.state !== 'ready') return;
+    const devices = state.devices.filter(d => d.clientId === saved.clientId);
+    if (!devices.length) return;
+    const binding = bindingFor(saved.clientId);
+    if (root.inert || state.client.userName !== bootstrap.userName || state.activeBroadcast
+        || devices.length !== 1 || devices[0].deviceSessionId !== saved.deviceSessionId
+        || !devices[0].roles?.includes('player')
+        || (binding && binding.playbackContextId !== saved.playbackContextId)) {
+      state.interruptedSelection = null;
+      return;
+    }
+    if (binding) await selectPlayer(saved.clientId, saved.deviceSessionId, saved);
+  }
+
   async function refreshBindings() {
     refreshBindingsQueued = true;
     if (refreshBindingsPromise) return refreshBindingsPromise;
@@ -913,9 +949,11 @@
         if (refreshBindingsQueued) continue;
         state.bindings = bindings;
         const players = playerDevices();
+        if (state.selectedContextId && !bindingFor(state.selectedClientId)) suspendSelection();
+        if (state.interruptedSelection) await resumeSelection();
         const currentDevice = selectedDevice();
         if (!players.length) {
-          await unsubscribeSelected(Boolean(state.activeBroadcast));
+          if (state.selectedClientId) await unsubscribeSelected(Boolean(state.activeBroadcast));
           renderDevices();
           await renderContext();
           continue;
@@ -948,6 +986,8 @@
 
   async function unsubscribeSelected(keepClient = false) {
     if (state.replacement) endReplacement(false);
+    state.interruptedSelection = null;
+    if (!keepClient) state.selectedSession = null;
     state.selectionGeneration += 1;
     state.pendingContextId = null;
     const retainedClientId = keepClient ? state.selectedClientId : null;
@@ -965,10 +1005,12 @@
     await state.client.unsubscribe(previous).catch(() => {});
   }
 
-  async function selectPlayer(nextClientId, sessionId) {
+  async function selectPlayer(nextClientId, sessionId, resume = null) {
     if ((state.activeBroadcast || state.broadcastBusy) && (nextClientId !== state.selectedClientId || sessionId !== state.selectedSession)) return;
     const nextDevice = state.devices.find((device) => device.clientId === nextClientId && device.deviceSessionId === sessionId);
     if (!nextDevice) throw new Error(i18n('The selected player is no longer online.', '所选 player 已离线。'));
+    state.triedPreselect = true;
+    state.interruptedSelection = null;
     if (pair(selectedDevice()) !== pair(nextDevice)) {
       state.checked.clear();
       if (state.replacement) endReplacement(false);
@@ -987,8 +1029,10 @@
       if (generation !== state.selectionGeneration) return;
     }
 
-    state.selectedClientId = nextClientId;
-    state.selectedSession = sessionId;
+    if (!resume) {
+      state.selectedClientId = nextClientId;
+      state.selectedSession = sessionId;
+    }
     if (!nextContextId) {
       state.selectedContextId = null;
       state.pendingContextId = null;
@@ -1009,17 +1053,28 @@
 
     try {
       const response = await state.client.subscribe(nextContextId);
-      if (!selectedDevice() || bindingFor(nextClientId)?.playbackContextId !== nextContextId) {
-        if (generation === state.selectionGeneration) state.pendingContextId = null;
-        return;
-      }
       if (generation !== state.selectionGeneration) {
-        if (
-          state.pendingContextId !== nextContextId
-          && state.selectedContextId !== nextContextId
-        ) {
+        if (state.pendingContextId !== nextContextId && state.selectedContextId !== nextContextId) {
           await state.client.unsubscribe(nextContextId).catch(() => {});
         }
+        return;
+      }
+      if (resume) {
+        const context = response.payload.playbackContext;
+        if (root.inert || state.activeBroadcast || state.client.state !== 'ready' || state.client.userName !== bootstrap.userName
+            || !state.devices.some(d => pair(d) === pair(resume) && d.roles?.includes('player'))
+            || bindingFor(nextClientId)?.playbackContextId !== nextContextId
+            || context?.playbackContextId !== nextContextId || context.authorityClientId !== nextClientId
+            || context.authorityDeviceSessionId !== sessionId || !state.client.isCurrentContextSnapshot(context)) {
+          state.pendingContextId = null;
+          await state.client.unsubscribe(nextContextId);
+          return;
+        }
+        state.selectedClientId = nextClientId;
+        state.selectedSession = sessionId;
+      }
+      if (!selectedDevice() || bindingFor(nextClientId)?.playbackContextId !== nextContextId) {
+        state.pendingContextId = null;
         return;
       }
       state.selectedClientId = nextClientId;
@@ -1031,7 +1086,7 @@
     } catch (error) {
       if (generation !== state.selectionGeneration) return;
       state.pendingContextId = null;
-      state.selectedClientId = nextClientId;
+      state.selectedClientId = resume ? null : nextClientId;
       state.selectedContextId = null;
       state.context = null;
       state.deviceStates = [];
@@ -1340,6 +1395,7 @@
     if (action === 'device.list') {
       state.devices = message.payload.devices;
       state.devicesLoaded = true;
+      if (!selectedDevice()) suspendSelection();
       refreshBindings().catch((error) => showError(error.message));
     } else if (action === 'playback.context.bindings.changed') {
       refreshBindings().catch((error) => showError(error.message));
@@ -1390,6 +1446,8 @@
            next.state !== state.context.state)) {
         refreshSelected().catch(error => showError(error.message));
       }
+    } else if (action === 'playback.context.closed' && message.payload.playbackContextId === state.interruptedSelection?.playbackContextId) {
+      state.interruptedSelection = null;
     } else if (action === 'playback.context.closed' && message.payload.playbackContextId === state.selectedContextId) {
       state.client.forgetSubscription(message.payload.playbackContextId);
       unsubscribeSelected(true).then(refreshBindings);

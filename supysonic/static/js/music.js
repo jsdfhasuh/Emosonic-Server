@@ -12,6 +12,7 @@
   let owner, pendingLink, invalid = false;
   const local = window.emoPlayer;
   const ready = () => !invalid && local?.ready();
+  const targetPlayer = () => ready() ? page : !invalid && owner?.until > Date.now() ? owner.id : null;
   const send = data => channel?.postMessage({...data, account, from:page});
   const el = (tag, cls, text) => {
     const node = document.createElement(tag);
@@ -36,7 +37,8 @@
   function invalidate() {
     if (invalid) return;
     invalid = true;
-    owner = pendingLink = null;
+    owner = null;
+    clearCandidate();
     requests.clear();
     byId('side-summary').replaceChildren();
     byId('home-devices')?.replaceChildren();
@@ -64,7 +66,20 @@
     if (!tracks?.length || tracks.some(track => !track?.id || !track.streamUrl)) throw new Error(stopped());
     return tracks;
   }
+  function clearCandidate() {
+    if (!pendingLink) return;
+    byId('dispatch-candidate').hidden = true;
+    pendingLink = null;
+  }
+  function updateCandidate() {
+    if (!pendingLink) return;
+    const {accept,label,key} = pendingLink;
+    label.textContent = t('Selected: ','已预选 ')+key+' ';
+    accept.disabled = !targetPlayer();
+    accept.textContent = accept.disabled ? t('Waiting for player…','等待播放器就绪…') : t('Confirm selection','确认选择');
+  }
   function announce() {
+    updateCandidate();
     if (ready()) send({type:'ready', claim:pendingLink?.requestId,orderedReplacement:local.orderedReplacement()});
     else if (local) send({type:'unavailable'});
   }
@@ -80,10 +95,7 @@
   async function receive(intent) {
     if (invalid || consumed.has(intent.requestId) || intent.to !== page || !local) return;
     consumed.add(intent.requestId);
-    if (pendingLink?.requestId === intent.requestId) {
-      pendingLink = null;
-      byId('dispatch-candidate').hidden = true;
-    }
+    if (pendingLink?.requestId === intent.requestId) clearCandidate();
     let result;
     try {
       if (!ready() || intent.account !== account || (intent.kind === 'playSmartCard' && !intent.revision && !intent.manual)) throw new Error(stopped());
@@ -107,14 +119,21 @@
   }
   function dispatch(kind, key, revision = '', manual = false) {
     if (invalid) return notice(stopped(),null,true);
+    const target = targetPlayer();
+    if (manual) {
+      // A direct link isn't a trusted request. Keep it until an explicit
+      // confirmation can be delivered to the local or existing owner.
+      if (!pendingLink || !target) return updateCandidate();
+      if (pendingLink.requestId) consumed.add(pendingLink.requestId);
+      clearCandidate();
+    }
     const requestId = unique();
     const req = {intent:{kind,key,revision,requestId,manual}, expires:Date.now()+20000};
     requests.set(requestId,req);
     const url = new URL(player,location.href);
     url.searchParams.set(kind,key);
     url.searchParams.set('requestId',requestId);
-    if (ready()) deliver(req,page);
-    else if (owner && owner.until > Date.now()) deliver(req,owner.id);
+    if (target) deliver(req,target);
     else if (local) {
       requests.delete(requestId);
       return notice(t('Wait for the player to reconnect.','请等待播放器连接并就绪。'),null,true);
@@ -139,9 +158,13 @@
   if (channel) channel.onmessage = ({data:m}) => {
     if (!m || invalid || m.account !== account || (m.to && m.to !== page)) return;
     if (m.type === 'probe' && ready()) announce();
-    if (m.type === 'unavailable' && owner?.id === m.from) owner = null;
+    if (m.type === 'unavailable' && owner?.id === m.from) {
+      owner = null;
+      updateCandidate();
+    }
     if (m.type === 'ready') {
       owner = {id:m.from,until:Date.now()+6500,proof:m.orderedReplacement};
+      updateCandidate();
       window.dispatchEvent(new Event('emosonic:probe'));
       for (const req of requests.values()) {
         if (!req.awaitClick && (!m.claim || req.intent.requestId === m.claim)) deliver(req,m.from);
@@ -158,28 +181,28 @@
       for (const field of [...fields,'requestId']) url.searchParams.delete(field);
       history.replaceState(history.state,'',url.href);
       if (fields.length === 1 && key) {
-        pendingLink = {kind,key,requestId};
         const box = byId('dispatch-candidate');
-        const accept = el('button','btn',t('Confirm selection','确认选择'));
-        accept.onclick = () => {
+        const label = document.createTextNode('');
+        const accept = el('button','btn');
+        pendingLink = {key,requestId,accept,label};
+        accept.onclick = () => dispatch(kind,key,'',true);
+        box.replaceChildren(label,accept);
+        updateCandidate();
+        setTimeout(() => {
           if (!pendingLink) return;
-          if (requestId) consumed.add(requestId);
-          box.hidden = true;
-          pendingLink = null;
-          dispatch(kind,key,'',true);
-        };
-        box.replaceChildren(document.createTextNode(t('Selected: ','已预选 ')+key+' '),accept);
-        setTimeout(() => { if (pendingLink) box.hidden = false; }, requestId && channel ? 2200 : 0);
+          updateCandidate();
+          box.hidden = false;
+        }, requestId && channel ? 2200 : 0);
       }
     }
     window.addEventListener('emosonic:owner',announce);
     announce();
   }
   window.addEventListener('pagehide', () => {
-    requests.clear(); owner = pendingLink = null;
+    requests.clear(); owner = null; clearCandidate();
     if (local) send({type:'unavailable'});
   });
-  setInterval(() => { if (!document.hidden) probe(); },3500);
+  setInterval(() => { if (!document.hidden) { updateCandidate(); probe(); } },3500);
   probe();
 
   let devices = [], groups = [], lastGood, publishing = false, stale = false;
@@ -333,6 +356,7 @@
     if (!composing && form.elements.q.value.trim()) query(form.elements.mode.value+'?limit=30&q='+encodeURIComponent(form.elements.q.value.trim()));
   };
   window.addEventListener('emosonic:language-change', () => {
+    updateCandidate();
     renderSummary();
     if (lastResults.length) results(byId('library-results'),lastResults);
   });

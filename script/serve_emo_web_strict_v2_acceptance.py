@@ -11,6 +11,7 @@ import struct
 import sys
 import wave
 from pathlib import Path
+from typing import Callable, Iterable
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -23,6 +24,7 @@ if re.fullmatch(r"[0-9a-f]{40}", server_build_commit) is None:
     )
 
 from flask import abort, jsonify, request
+from werkzeug.wrappers import Request, Response
 
 from supysonic.db import (
     Album, AlbumArtist, AlbumReviewTask, Artist, Folder, Playlist, Track,
@@ -156,6 +158,21 @@ def _seed_discovery(state_dir: Path) -> None:
     Playlist.create(name="Missing entry", user=owner, tracks=",".join(ids[:2] + ["missing"]))
 
 
+def _frame_polling_responses(application: Callable) -> Callable:
+    # Engine.IO returns each completed long poll as a finite byte sequence.
+    # Supply its length to the local Werkzeug server so Chromium doesn't lose
+    # the connection on malformed chunk framing. Keep streams and upgrades intact.
+    def serve(environ: dict, start_response: Callable) -> Iterable[bytes]:
+        if environ["PATH_INFO"].rstrip("/") == "/emo/ws":
+            req = Request(environ, populate_request=False, shallow=True)
+            if req.args.get("transport") == "polling":
+                response = Response.from_app(application, environ, buffered=True)
+                return response(environ, start_response)
+        return application(environ, start_response)
+
+    return serve
+
+
 def create_acceptance_application(state_dir: Path, port: int, discovery: bool = False):
     state_dir.mkdir(parents=True, exist_ok=True)
     config = TestConfig(True, True)
@@ -186,6 +203,7 @@ def create_acceptance_application(state_dir: Path, port: int, discovery: bool = 
     )
     config.MIMETYPES["wav"] = "audio/wav"
     app = create_application(config)
+    app.wsgi_app = _frame_polling_responses(app.wsgi_app)
 
     @app.get(
         "/emo/web-strict-v2-acceptance-state/transaction/<context_id>/<int:version>",

@@ -91,10 +91,16 @@ async function dragPosition(page,selector,ratio) {
 
 async function verifyContinuity(home,player,control,playerId) {
   await home.goto(base+'/playlist');
+  await control.goto(base+'/control');
   const row = home.locator('main .song-row').filter({hasText:'Playback continuity'});
   await row.locator('[data-play=playPlaylist]').click();
   await player.waitForFunction(()=>document.querySelectorAll('#strict-player-queue li').length === 3
     && document.querySelector('audio').currentTime > 0 && document.querySelector('audio').duration === 4);
+  await control.locator('#mixer-devices [data-client-id="'+playerId+'"] .open-player').click();
+  await control.waitForFunction(()=>document.querySelector('#strict-selected-state').dataset.state==='playing');
+  const original = await control.evaluate(()=>__emoStrictV2Acceptance.snapshot());
+  assert.equal(original.authorityClientId,playerId);
+  assert.ok(original.selectedContextId);
   const version = await player.evaluate(()=>{
     const audio = document.querySelector('audio');
     window.naturalLoads = 0;
@@ -104,6 +110,8 @@ async function verifyContinuity(home,player,control,playerId) {
   });
   await player.waitForFunction(()=>!emoPlayer.ready() && emoPlayer.capture().index===1
     && !document.querySelector('audio').paused && document.querySelector('audio').currentTime>0);
+  await control.waitForFunction(()=>!__emoStrictV2Acceptance.snapshot().selectedContextId);
+  assert.equal(await control.locator('[data-control]:enabled,#remote-position:enabled').count(),0);
   await player.evaluate(()=>scrollTo(0,0));
   const visible = await player.locator('#strict-pause').evaluate(btn=>{
     const r = btn.getBoundingClientRect();
@@ -124,11 +132,15 @@ async function verifyContinuity(home,player,control,playerId) {
     const result = await emoMusic.read(document.body.dataset.summary);
     return result.devices.some(d=>d.clientId===id && d.state==='playing' && d.title.startsWith('自然切歌 2'));
   },playerId,{polling:500});
-  await control.goto(base+'/control');
-  await control.locator('#mixer-devices [data-client-id="'+playerId+'"] .open-player').click();
   await control.waitForFunction(()=>document.querySelector('#strict-now-title').textContent.startsWith('自然切歌 2')
     && document.querySelector('#strict-selected-state').dataset.state==='playing'
     && document.querySelector('#strict-selected-state').textContent==='正在播放');
+  const restored = await control.evaluate(()=>__emoStrictV2Acceptance.snapshot());
+  for (const key of ['selectedClientId','authorityDeviceSessionId','selectedContextId']) {
+    assert.equal(restored[key],original[key]);
+  }
+  assert.ok(await control.locator('#strict-now-title').isVisible());
+  log({originalSelectionRestored:true});
   assert.deepEqual(await player.evaluate(()=>[naturalLoads,emoPlayer.capture().index,emoPlayer.capture().queue,
     document.querySelectorAll('#strict-player-queue li').length,document.querySelector('#strict-player-error').textContent]),
     [1,1,version+1,3,'']);
@@ -210,6 +222,56 @@ async function verifyContinuity(home,player,control,playerId) {
   log({naturalAdvance:true,reconnectWithoutReload:true,remoteAndLocalSeek:true});
 }
 
+async function verifySelectionBoundaries(control,player,second,otherHome) {
+  const snapshot = () => control.evaluate(()=>__emoStrictV2Acceptance.snapshot());
+  const id = await player.evaluate(()=>__emoStrictV2Acceptance.clientId);
+  const other = await second.evaluate(()=>__emoStrictV2Acceptance.clientId);
+  const card = target => control.locator('#mixer-devices [data-client-id="'+target+'"]');
+  const choose = async target => {
+    await card(target).locator('.choose-source').click();
+    await control.waitForFunction(key=>{
+      const current = __emoStrictV2Acceptance.snapshot();
+      return current.authorityClientId===key && current.selectedContextId;
+    },target);
+  };
+  const disconnectSecond = async () => {
+    await second.evaluate(()=>__emoStrictV2Acceptance.disconnectTransport());
+    await control.waitForFunction(()=>!__emoStrictV2Acceptance.snapshot().selectedClientId);
+    assert.equal((await snapshot()).selectedContextId,null);
+  };
+  await control.goto(base+'/control');
+  await choose(other);
+  await disconnectSecond();
+  await choose(id);
+  const chosen = await snapshot();
+  await second.evaluate(()=>__emoStrictV2Acceptance.reconnectTransport());
+  await second.waitForFunction(()=>emoPlayer.ready());
+  await card(other).waitFor();
+  assert.equal((await snapshot()).selectedContextId,chosen.selectedContextId);
+
+  // Keep the client ID, but start a new device session in the disposable profile.
+  await choose(other);
+  const previous = await snapshot();
+  await disconnectSecond();
+  await second.close();
+  await otherHome.evaluate(()=>{
+    localStorage.removeItem('emosonic.webPlayer.deviceSessionId.v2');
+    localStorage.removeItem('emosonic.webPlayer.playbackContextId.v2');
+  });
+  const replacement = await otherHome.context().newPage();
+  await replacement.goto(base+'/player');
+  await replacement.waitForFunction(()=>window.emoPlayer?.ready());
+  const session = await replacement.evaluate(()=>__emoStrictV2Acceptance.deviceSessionId);
+  assert.notEqual(session,previous.authorityDeviceSessionId);
+  await card(other).waitFor();
+  assert.equal(await card(other).getAttribute('data-session'),session);
+  assert.equal((await snapshot()).selectedClientId,null);
+  assert.equal((await snapshot()).selectedContextId,null);
+  await choose(other);
+  assert.equal((await snapshot()).authorityDeviceSessionId,session);
+  log({explicitSelectionPreserved:true,newSessionRequiresSelection:true});
+}
+
 async function verifyChineseForms(page) {
   const submit = async (button,expected) => {
     await Promise.all([page.waitForNavigation({waitUntil:'load'}),button.click()]);
@@ -241,8 +303,19 @@ async function run(browser) {
   const smart = home.locator('[data-play=playSmartCard][data-key=night]').first();
   await smart.waitFor({state:'visible'});
   const playlist = await (await context.request.get(base+'/player/smart-cards/night')).json();
-  let reads = 0;
-  context.on('request',request => { if(request.url().endsWith('/player/smart-cards/night')) reads++; });
+  let reads = 0, writes = 0;
+  const polling = [];
+  context.on('request',request => {
+    if(request.url().endsWith('/player/smart-cards/night')) reads++;
+    if (request.method()==='POST' && new URL(request.url()).pathname==='/emo/ws/') {
+      writes += (request.postData()?.match(/"action":"queue\.context\.sync"/g) || []).length;
+    }
+  });
+  context.on('response',response => {
+    const url = new URL(response.url());
+    if (url.pathname==='/emo/ws/' && url.searchParams.get('transport')==='polling'
+        && response.request().method()==='GET') polling.push(response.headers()['content-length']);
+  });
   const opened = context.waitForEvent('page');
   await smart.click();
   const player = await opened;
@@ -262,6 +335,8 @@ async function run(browser) {
   if (await player.locator('#strict-play').isVisible()) await player.locator('#strict-play').click();
   await player.waitForFunction(()=>!document.querySelector('audio').paused);
   assert.equal(reads,1);
+  assert.equal(writes,1);
+  assert.ok(polling.length && polling.every(n => Number(n)>0));
   await home.bringToFront();
   const coldRevision = await player.evaluate(()=>emoPlayer.capture().queue);
   await home.locator('.alert .btn-close').first().click();
@@ -274,7 +349,8 @@ async function run(browser) {
   });
   assert.equal(context.pages().length,2);
   assert.equal(reads,2);
-  log({warm:true,reads});
+  assert.equal(writes,2);
+  log({warm:true,reads,writes});
   await player.waitForFunction(before=>emoPlayer.capture().queue===before+1,coldRevision);
   const stable = await player.evaluate(()=>emoPlayer.capture());
   await smart.evaluate(btn=>btn.dataset.revision='changed');
@@ -466,6 +542,14 @@ async function run(browser) {
       assert.deepEqual(await home.locator('main .btn:visible').evaluateAll(list =>
         list.filter(n=>n.offsetWidth<44 || n.offsetHeight<44).map(n=>n.innerText)),[]);
       if (url==='/playlist') {
+        for (const width of [320,360,390,428,640,780]) {
+          await home.setViewportSize({width,height:844});
+          const links = await home.locator('main a.song-copy:visible').evaluateAll(nodes =>
+            nodes.map(node=>[node.offsetWidth,node.offsetHeight]));
+          assert.ok(links.length && links.every(([w,h])=>w>=44 && h>=44),JSON.stringify({width,links}));
+          log({width,playlistLinks:links});
+        }
+        await home.setViewportSize({width:390,height:844});
         const missing = home.locator('main .song-row').filter({hasText:'Missing entry'});
         assert.equal(await missing.locator('[data-play]').count(),0);
         await missing.locator('a').click();
@@ -474,6 +558,20 @@ async function run(browser) {
         assert.equal(await home.locator('.heading-actions [data-play]').count(),0);
         assert.deepEqual(await home.locator('.song-row button:visible').evaluateAll(list =>
           list.filter(n=>n.offsetWidth<44 || n.offsetHeight<44).map(n=>n.outerHTML)),[]);
+        await Promise.all([home.waitForNavigation(),home.locator('main .song-row').last().locator('button[value=remove]').click()]);
+        const updated = home.locator('main .alert-success');
+        assert.equal((await updated.innerText()).trim(),'Playlist updated.');
+        assert.equal(await home.locator('main .song-row').count(),2);
+        assert.equal(await home.locator('.heading-actions [data-play]').count(),2);
+        await home.setViewportSize({width:1440,height:900});
+        for (const [language,expected] of [['zh','歌单已更新。'],['en','Playlist updated.']]) {
+          await home.locator('.account-bar [data-bs-toggle=dropdown]').click();
+          await home.locator('[data-language-toggle='+language+']').click();
+          assert.equal((await updated.innerText()).trim(),expected);
+          await home.keyboard.press('Escape');
+        }
+        await home.setViewportSize({width:390,height:844});
+        log({playlistRepairBilingual:true});
       }
     }
   }
@@ -549,6 +647,7 @@ async function run(browser) {
   await home.waitForFunction(()=>!!emoMusic.orderedTarget());
   assert.equal(reads,previousReads+1);
   log({lostReceiptNeverReplayed:true});
+  await verifySelectionBoundaries(control,player,second,otherHome);
   const listener = await account(browser,'listener','Listen1');
   assert.equal(await listener.locator('a[href="/metadata"]').count(),0);
   const denied = await listener.context().request.get(base+'/metadata',{maxRedirects:0});
@@ -557,12 +656,27 @@ async function run(browser) {
   await listener.locator('[data-play=playSmartCard][data-key=night]').first().click();
   await listener.locator('#music-notice a').waitFor();
   const direct = await listener.context().newPage();
-  await direct.goto(base+'/player?playSmartCard=night');
-  await direct.locator('#dispatch-candidate button').waitFor();
+  let directReads = 0, releasePoll;
+  listener.context().on('request',req=>{ if(req.url().endsWith('/player/smart-cards/night')) directReads++; });
+  const blockedPoll = new Promise(resolve=>releasePoll=resolve);
+  await direct.route('**/emo/ws/**',async route=>{
+    await blockedPoll;
+    await route.continue();
+  },{times:1});
+  await direct.goto(base+'/player?playSmartCard=night&requestId=untrusted-qa-id');
+  const confirm = direct.locator('#dispatch-candidate button');
+  await confirm.waitFor();
+  assert.ok(await confirm.isDisabled());
+  assert.match(await confirm.innerText(),/等待播放器就绪/);
   assert.equal(await direct.locator('#strict-player-queue li').count(),0);
   assert.equal(direct.url(),base+'/player');
   log({blockedPopup:true,externalLinkRequiresConfirmation:true});
+  releasePoll();
   await direct.waitForFunction(()=>window.emoPlayer?.ready());
+  assert.ok(await confirm.isEnabled() && await confirm.isVisible());
+  assert.equal(await direct.locator('#strict-player-queue li').count(),0);
+  assert.equal(directReads,0);
+  const beforeConfirm = await direct.evaluate(()=>emoPlayer.capture().queue);
   await direct.evaluate(()=>{
     const audio = document.querySelector('audio');
     const original = audio.play.bind(audio);
@@ -583,9 +697,24 @@ async function run(browser) {
       throw error;
     });
   const waiting = await direct.evaluate(()=>emoPlayer.capture().queue);
+  assert.equal(waiting,beforeConfirm+1);
+  assert.equal(directReads,1);
   await direct.locator('#strict-play').click();
   await direct.waitForFunction(()=>!document.querySelector('audio').paused);
   assert.equal(await direct.evaluate(()=>emoPlayer.capture().queue),waiting);
+  const otherLink = await listener.context().newPage();
+  await otherLink.goto(base+'/player?playSmartCard=night');
+  const forward = otherLink.locator('#dispatch-candidate button:enabled');
+  await forward.waitFor();
+  assert.equal(directReads,1);
+  assert.equal(await otherLink.evaluate(()=>emoPlayer.ready()),false);
+  await forward.click();
+  await otherLink.waitForFunction(()=>document.querySelector('#music-notice').textContent.includes('网页正在播放'));
+  assert.equal(await direct.evaluate(()=>emoPlayer.capture().queue),waiting+1);
+  assert.equal(directReads,2);
+  assert.equal(await otherLink.locator('#strict-player-queue li').count(),0);
+  await otherLink.close();
+  log({heldLinkConfirmedOnce:true,existingOwnerReceivedOnce:true});
   await direct.route('**/emo/active-playback-summary',route=>route.fulfill({
     headers:{'X-Web-Account':'changed'},json:{devices:[]}
   }));
