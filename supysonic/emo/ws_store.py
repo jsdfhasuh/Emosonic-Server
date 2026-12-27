@@ -13,6 +13,7 @@ from uuid import uuid4
 from peewee import IntegrityError, JOIN, SqliteDatabase, fn
 
 from ..db import (
+    EmoBroadcast,
     EmoBroadcastFence,
     EmoCoreStartupRecovery,
     EmoDevicePlaybackState,
@@ -3489,17 +3490,9 @@ def _settle_stale_playback_correction(
     return canonical
 
 
-def _reconcile_terminal_control_gap(
-    record,
-    client_id,
-    device_session_id,
-    origin,
-    payload,
-    applied_control_version,
-    client_seq,
-    server_updated_at_ms,
-    trigger_command_control_version=None,
-):
+def _terminal_control_gap_records(
+    record: EmoPlaybackContext, applied_control_version: int,
+) -> Optional[List[EmoPlaybackControlTransaction]]:
     through_control_version = record.control_version
     if applied_control_version >= through_control_version:
         return None
@@ -3573,10 +3566,34 @@ def _reconcile_terminal_control_gap(
     )
     if overlapping_reconciliation:
         return None
+    return gap_records
 
+
+def _reconcile_terminal_control_gap(
+    record,
+    client_id,
+    device_session_id,
+    origin,
+    payload,
+    applied_control_version,
+    client_seq,
+    server_updated_at_ms,
+    trigger_command_control_version=None,
+    confirmed_index=None,
+):
+    gap_records = _terminal_control_gap_records(record, applied_control_version)
+    if not gap_records:
+        return None
+    through_control_version = record.control_version
     queue_song_ids = json.loads(record.queue_json)
     actual_track_id = payload.get("trackId")
-    if queue_song_ids and queue_song_ids.count(actual_track_id) == 1:
+    if (
+        confirmed_index is not None
+        and confirmed_index == record.current_index
+        and queue_song_ids[confirmed_index] == actual_track_id
+    ):
+        actual_index = confirmed_index
+    elif queue_song_ids and queue_song_ids.count(actual_track_id) == 1:
         actual_index = queue_song_ids.index(actual_track_id)
     elif (
         not queue_song_ids
@@ -3828,6 +3845,13 @@ def applyStrictPlaybackUpdate(
                 )
             current_client_seq = settled_client_seq if same_scope else 0
             incoming_client_seq = payload["clientSeq"]
+            if (
+                waiting_broadcast and not same_scope
+                and existing_json.get("_requestFingerprint") == request_fingerprint
+            ):
+                raise PlaybackControlTransactionConflictError(
+                    "Source resume position sample is not fresh"
+                )
             if payload["positionSampledAtServerMs"] > server_updated_at_ms + 1000:
                 raise ValueError(
                     "positionSampledAtServerMs is too far in the future"
@@ -3858,27 +3882,45 @@ def applyStrictPlaybackUpdate(
                 else None
             )
             staged_queue = _waiting_broadcast_queue_proof(record, waiting_broadcast)
-            if staged_queue and (
-                staged_queue["connectionNonce"] != connection_nonce
-                or (
-                    payload["origin"] == "passive"
+            gap_baseline = staged_queue.get("gapBaseline") if staged_queue else None
+            if staged_queue and waiting_broadcast and (
+                staged_queue["connectionNonce"] != connection_nonce or (
+                    payload["origin"] == "passive" and gap_baseline is None
                     and payload["appliedControlVersion"] < record.control_version
                 )
             ):
                 raise PlaybackControlTransactionConflictError(
                     "Source queue occurrence must be confirmed on this connection"
                 )
-            if (
-                staged_queue
-                and payload["origin"] == "passive"
-                and (
-                    payload.get("trackId") == record.track_id
-                    or payload["state"] == "idle"
-                )
-            ):
-                # The queue acknowledgement proves the cursor on this connection.
-                # Keep the previous actual device observation until a report arrives.
-                last_applied = record.control_version
+            if staged_queue and payload["origin"] == "passive":
+                if payload.get("trackId") != record.track_id:
+                    raise PlaybackControlTransactionConflictError(
+                        "Source playback does not match the current queue occurrence"
+                    )
+                if not waiting_broadcast and (
+                    payload["positionSampledAtServerMs"] < server_updated_at_ms - 2000
+                    or payload["positionSampledAtServerMs"] > server_updated_at_ms + 50
+                ):
+                    raise PlaybackControlTransactionConflictError(
+                        "Source resume position sample is not fresh"
+                    )
+                if gap_baseline is not None:
+                    # A queue ACK does not execute a failed remote command. Only
+                    # the last real observation can anchor reconciliation.
+                    if gap_baseline != last_applied:
+                        raise PlaybackControlTransactionConflictError(
+                            "Source control reconciliation baseline changed"
+                        )
+                    if (
+                        payload["appliedControlVersion"] == record.control_version
+                        and record.control_version > staged_queue["gapThrough"]
+                    ):
+                        # The new occurrence has a queue CAS of its own. Validate
+                        # its ACK independently of the failed command below.
+                        last_applied = record.control_version
+                else:
+                    if waiting_broadcast or payload["appliedControlVersion"] == record.control_version:
+                        last_applied = record.control_version
             origin = payload["origin"]
             dependency_records = []
             eligible_dependency_records = []
@@ -3950,13 +3992,22 @@ def applyStrictPlaybackUpdate(
                     device_session_id,
                     origin,
                     payload,
-                    applied,
+                    gap_baseline if gap_baseline is not None else applied,
                     incoming_client_seq,
                     server_updated_at_ms,
+                    confirmed_index=record.current_index if staged_queue else None,
                 )
                 if reconciliation_result is not None:
                     canonical, control_reconciliation = reconciliation_result
                 else:
+                    if gap_baseline is not None:
+                        raise PlaybackControlTransactionConflictError(
+                            "Source control reconciliation is not settled"
+                        )
+                    if staged_queue and not waiting_broadcast:
+                        # Stop/timeout raced the first actual report. Its exact
+                        # staged cursor can now settle as solo, never as resume.
+                        applied = record.control_version
                     natural_terminal = _apply_passive_natural_terminal(
                         record,
                         client_id,
@@ -5683,16 +5734,20 @@ def _context_cursors(record):
 
 
 def _waiting_broadcast_queue_proof(record, waiting_broadcast):
-    if waiting_broadcast is None:
-        return None
     playback = json.loads(record.playback_json) if record.playback_json else {}
     proof = playback.get("_waitingBroadcastQueue")
-    if (
-        isinstance(proof, dict)
-        and proof.get("cursors") == _context_cursors(record)
-        and proof.get("broadcastId") == waiting_broadcast["broadcastId"]
-        and proof.get("broadcastRevision") == waiting_broadcast["broadcastRevision"]
-    ):
+    if not isinstance(proof, dict) or proof.get("cursors") != _context_cursors(record):
+        return None
+    if waiting_broadcast:
+        if (proof.get("broadcastId") == waiting_broadcast["broadcastId"]
+                and proof.get("broadcastRevision") == waiting_broadcast["broadcastRevision"]):
+            return proof
+    elif EmoBroadcast.select().where(
+        (EmoBroadcast.broadcast_id == proof["broadcastId"])
+        & (EmoBroadcast.playback_context_id == record.playback_context_id)
+        & (EmoBroadcast.lifecycle_state == "stopped")
+        & (EmoBroadcast.broadcast_revision == proof["broadcastRevision"] + 1)
+    ).exists():
         return proof
     return None
 
@@ -5733,6 +5788,9 @@ def mutateStrictPlaybackContextQueue(
             _require_queue_replacement_lane(record)
             previous_queue = json.loads(record.queue_json)
             previous_index = record.current_index if previous_queue else None
+            proof = _waiting_broadcast_queue_proof(record, waiting_broadcast)
+            gap_baseline = proof.get("gapBaseline") if proof else None
+            gap_through = proof.get("gapThrough") if proof else None
             if waiting_broadcast:
                 source_cursors = [
                     waiting_broadcast[key]
@@ -5751,18 +5809,24 @@ def mutateStrictPlaybackContextQueue(
                     raise PlaybackControlTransactionConflictError(
                         "Source queue mutation is blocked while waiting for playback state"
                     )
-                if not _waiting_broadcast_queue_proof(record, waiting_broadcast):
+                if not proof:
                     applied = EmoDevicePlaybackState.get_or_none(
                         playback_context_id=playback_context_id,
                         owner_client_id=authority_client_id,
                         device_session_id=authority_device_session_id,
                         context_epoch=record.epoch,
-                        applied_control_version=record.control_version,
                     )
-                    if applied is None:
+                    if applied is None or applied.applied_control_version < 1:
                         raise PlaybackControlTransactionConflictError(
                             "Source control reconciliation is not settled"
                         )
+                    if applied.applied_control_version != record.control_version:
+                        gap_baseline = applied.applied_control_version
+                        gap_through = record.control_version
+                        if not _terminal_control_gap_records(record, gap_baseline):
+                            raise PlaybackControlTransactionConflictError(
+                                "Source control reconciliation is not settled"
+                            )
             previous_track = record.track_id
             next_index = current_index if queue_song_ids else None
             next_track = (
@@ -5850,10 +5914,6 @@ def mutateStrictPlaybackContextQueue(
             playback_json["positionSampledAtServerMs"] = (
                 position_sampled_at_server_ms
             )
-            record.playback_json = json.dumps(
-                playback_json,
-                ensure_ascii=True,
-            )
             if not queue_song_ids:
                 record.state = "idle"
                 record.position_ms = 0
@@ -5864,13 +5924,21 @@ def mutateStrictPlaybackContextQueue(
             if control_changed:
                 record.control_version += 1
             if waiting_broadcast:
-                playback_json["_waitingBroadcastQueue"] = {
+                proof = {
                     "broadcastId": waiting_broadcast["broadcastId"],
                     "broadcastRevision": waiting_broadcast["broadcastRevision"] + 1,
                     "connectionNonce": connection_nonce,
-                    "cursors": _context_cursors(record),
                 }
-                record.playback_json = json.dumps(playback_json)
+                if gap_baseline is not None:
+                    proof.update(gapBaseline=gap_baseline, gapThrough=gap_through)
+            elif control_changed or previous_queue != queue_song_ids:
+                proof = None
+            if proof:
+                proof["cursors"] = _context_cursors(record)
+                playback_json["_waitingBroadcastQueue"] = proof
+            else:
+                playback_json.pop("_waitingBroadcastQueue", None)
+            record.playback_json = json.dumps(playback_json, ensure_ascii=True)
             record.updated_at = updated_at
             record.save()
             if not waiting_broadcast and (

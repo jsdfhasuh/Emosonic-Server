@@ -219,7 +219,8 @@ deliveryId；旧 attempt 的迟到结果不得推进 participantStates 或关闭
 **REQ-067 — Expired feedback recovery**
 当 feedback revision 的 pair ledger 已清理、缺失或高于 canonical 时，服务端必须发送仅面向请求 Socket
 的 `broadcast.feedback.rejected`，使用 revision_expired/revision_unknown/revision_ahead 之一且不修改任何
-状态或 cursor。随后必须按 lifecycle 用新 deliveryId 发送 resync、完整 terminal stop 或 compact
+状态或 cursor。若 active 群播的旧投递回报 `failed/effective_at_missed`，拒绝后不得替换当前投递。
+其余情况随后必须按 lifecycle 用新 deliveryId 发送 resync、完整 terminal stop 或 compact
 terminal restore；status 只读，不能替代该执行 delivery。客户端停止旧 feedback，被拒绝 clientSeq 已
 结算，后续 feedback 必须针对新 deliveryId 并使用更高序号。
 

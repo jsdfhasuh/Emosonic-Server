@@ -2114,6 +2114,7 @@ def settleBroadcastFeedback(
     server_time_ms: int,
     track_duration_ms: Optional[int] = None,
     verified_tail_duration_ms: Optional[int] = None,
+    allow_missed_resync: bool = False,
 ) -> Dict[str, object]:
     client_seq = int(payload["clientSeq"])
     scope = (
@@ -2229,6 +2230,7 @@ def settleBroadcastFeedback(
                     )
 
                 execution_status = str(payload["executionStatus"])
+                missed = execution_status == "failed" and payload.get("errorCode") == "effective_at_missed"
                 revision = int(
                     payload[
                         "appliedBroadcastRevision"
@@ -2275,17 +2277,16 @@ def settleBroadcastFeedback(
                         "errorCode": rejection_code,
                         "serverUpdatedAtMs": server_time_ms,
                     }
-                    replacement = _build_pair_replacement_delivery(
-                        broadcast,
-                        participant,
-                        connection_nonce,
-                        server_time_ms,
-                    )
-                    replacement_record = _create_delivery(
-                        broadcast_id,
-                        current_revision,
-                        replacement,
-                    )
+                    # A delayed miss for a superseded target must not displace
+                    # the retry, or recursively trigger another resync.
+                    replacement_id = None
+                    if not missed or broadcast.lifecycle_state != "active":
+                        replacement = _build_pair_replacement_delivery(
+                            broadcast, participant, connection_nonce, server_time_ms,
+                        )
+                        replacement_id = _create_delivery(
+                            broadcast_id, current_revision, replacement,
+                        ).delivery_id
                     settlement = EmoBroadcastFeedbackSettlement.create(
                         playback_context_id=playback_context_id,
                         broadcast_id=broadcast_id,
@@ -2301,7 +2302,7 @@ def settleBroadcastFeedback(
                                 "payload": rejection,
                             }
                         ),
-                        follow_up_delivery_id=replacement_record.delivery_id,
+                        follow_up_delivery_id=replacement_id,
                         created_at_ms=server_time_ms,
                     )
                     result = _feedback_settlement_result(settlement)
@@ -2459,6 +2460,29 @@ def settleBroadcastFeedback(
                 delivery.updated_at = now()
                 delivery.save()
 
+                retry = None
+                if (
+                    missed and allow_missed_resync and broadcast.lifecycle_state == "active"
+                    and revision == broadcast.broadcast_revision
+                    and delivery.connection_nonce == connection_nonce
+                    and delivery.action in {"resume", "resync"}
+                    and previous_applied < revision
+                    and not EmoBroadcastDelivery.select().where(
+                        (EmoBroadcastDelivery.broadcast_id == broadcast_id)
+                        & (EmoBroadcastDelivery.broadcast_revision == revision)
+                        & (EmoBroadcastDelivery.client_id == client_id)
+                        & (EmoBroadcastDelivery.device_session_id == device_session_id)
+                        & (EmoBroadcastDelivery.connection_nonce == connection_nonce)
+                        & (EmoBroadcastDelivery.is_current == 0)
+                    ).exists()
+                ):
+                    replacement = _build_pair_replacement_delivery(
+                        broadcast, participant, connection_nonce, server_time_ms,
+                    )
+                    retry = _serialize_delivery_record(
+                        _create_delivery(broadcast_id, revision, replacement)
+                    )
+
                 canonical = {
                     "playbackContextId": playback_context_id,
                     "broadcastId": broadcast_id,
@@ -2507,6 +2531,7 @@ def settleBroadcastFeedback(
                     "action": "broadcast.feedback",
                     "canonicalResult": canonical,
                     "followUpDelivery": None,
+                    "missedResync": retry,
                     "participantState": _serialize_participant_record(
                         participant
                     ),

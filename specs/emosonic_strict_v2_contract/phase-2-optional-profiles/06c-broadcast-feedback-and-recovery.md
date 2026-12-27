@@ -59,7 +59,8 @@ TerminalRecoveryRecord 仍可确定 canonical/floor，但请求 revision 的 tar
 更高 clientSeq。若连 Broadcast、terminal recovery 和可提供 current/floor 的 tombstone 都不存在，才
 返回 correlated `system.error(code:"not_found")`。
 
-成功结算 `broadcast.feedback.rejected` 后，服务端必须为同一请求 pair 持久化并推送一个新的可执行
+若 active 群播收到指向已失效投递的 `failed/effective_at_missed`，只结算拒绝，不得替换当前投递。
+其余成功结算 `broadcast.feedback.rejected` 后，服务端必须为同一请求 pair 持久化并推送一个新的可执行
 delivery，不能只等待客户端查询 status：非终态 `active|waitingForSource` 使用新 deliveryId 的
 `broadcast.resync`；完整 terminal record 使用新 deliveryId 的 `broadcast.stop`；compact terminal
 record 更新 currentDeliveryId 后使用新 deliveryId 的 `broadcast.restore`。新 delivery 复用当前
@@ -184,6 +185,21 @@ suspended Context，也不得重新捕获已被镜像覆盖的当前队列作为
 暂停镜像，等待期限为启动后 120 秒。已处于 waitingForSource 的非终态群播从本次首次进入等待起
 计 120 秒，包含停机时间。队列确认和重复重启均不重置期限。不得按停机时长推算主控位置后开播。
 音箱先上线时保持等待。主控先恢复时，晚到的音箱完成校时后通过上述 resync 追上进度。
+
+校时达标与主控恢复同时发生时，音箱应收到一次有效的 resume 或 resync。校时完成后按提交的
+最新状态判断，已有同连接有效投递时不重复推送。当前连接已校时、当前版本尚未执行且首次
+resume 或 resync 反馈 `failed/effective_at_missed` 时，允许仅对该成员按当前状态补发一次
+带新 deliveryId 和新生效时间的 resync。每个成员、连接和群播版本最多补发一次。重复回执
+不得再次触发补发。音箱不执行过期指令，第二次错过后保留失败状态。
+
+主控原生播放器尚未确认起播时暂缓上报新曲的播放状态和队列位置，实播或明确暂停后重新采样。
+主控离线时仍可操作本机和记录队列。新连接不得重用上一连接最后一次已接受的回报。
+等待恢复时保留既有采样时效检查，另允许采样时间因校时偏差最多早于注册时间 100 毫秒。
+
+等待期仅允许确认原队列及当前曲目序号。若旧指令已失败且无待执行指令，可先确认队列，
+随后用真实播放回报对账，队列应答本身不代表已执行旧指令。队列确认途中发生的本机暂停或
+定位按操作前的版本和曲目序号校验，按操作结果同步。停止或过期后，对应队列可由后续单机
+实播回报完成对账。因等待而被拒的队列变更只在原群组结束后重新同步，不能复活旧群播。
 
 相同 `(authorityClientId, authorityDeviceSessionId)` 在等待期限内重连时，服务端必须等待该新物理连接
 完成 register/ensure 并发送新的合法 `playback.update`。只有 source Context 已完成 pending 对账且

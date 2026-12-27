@@ -2123,7 +2123,11 @@ class StrictV2BroadcastTestCase(EmoWebSocketTestCase):
         self.update_source_playback(
             source, 2, int(time.time() * 1000), trackId=stored["trackId"]
         )
-        self.get_error(self.get_messages(source), "source-update-2")
+        # Actual playback may complete the staged cursor as a solo source.
+        # No late report is allowed to revive the group.
+        events = self.get_messages(source)
+        self._push(events, "playback.update")
+        self.assertFalse(any(m["action"] == "broadcast.resume" for m in events))
         self.assertEqual(
             emo_ws.getPersistentBroadcastState(broadcast_id)["snapshot"][
                 "broadcastRevision"
@@ -3009,6 +3013,250 @@ class StrictV2BroadcastTestCase(EmoWebSocketTestCase):
         self.assertEqual(resumed["sourceVersion"], getPlaybackContextState(
             "context-broadcast-source"
         )["version"])
+
+    def test_restart_rejects_preconnection_sample_and_accepts_fresh_clock_skew(self):
+        source, _, _, bid = self._start_source_race()
+        sample = int(time.time() * 1000)
+        self.report_source_state(source, sample, client_seq=2)
+        self._push(self.get_messages(source), "playback.update")
+        self._restart_socketio()
+        current = self._reconnect_broadcast_source()
+        # Even within the clock tolerance the last accepted body cannot be
+        # reused. Keep the simulated registration independent of test speed.
+        lookup = get_state().get_client_for_sid
+        with mock.patch.object(get_state(), "get_client_for_sid", side_effect=lambda sid: {
+            **lookup(sid), "connectedAt": (sample + 25) / 1000,
+        }):
+            self.report_source_state(current, sample, client_seq=2)
+        events = self.get_messages(current)
+        self.assertTrue(any(m["action"] == "system.error" for m in events))
+        self.assertEqual(emo_ws.getPersistentBroadcastState(bid)["lifecycleState"],
+                         "waitingForSource")
+        self.update_source_playback(current, 3, int(time.time() * 1000) - 30,
+                                    state="paused", positionMs=4950)
+        self._push(self.get_messages(current), "broadcast.resume")
+
+    def test_restart_source_older_than_registration_fails_even_with_new_sequence(self):
+        self._restart_active_broadcast()
+        source = self._reconnect_broadcast_source()
+        sid = get_state().get_sid_for_client("authority-1", user_name="alice")
+        registered = int(get_state().get_client_for_sid(sid)["connectedAt"] * 1000)
+        self.update_source_playback(source, 1, registered - 210)
+        self.get_error(self.get_messages(source), "source-update-1")
+        self.update_source_playback(source, 2, int(time.time() * 1000))
+        self._push(self.get_messages(source), "broadcast.resume")
+
+    def _restart_after_gap_queue(self, index, state):
+        source, _, controller, bid = self._start_source_race()
+        self._broadcast_command(controller, bid, "broadcast.pause", baseControlVersion=1)
+        self._push(self.get_messages(source), "player.pause")
+        self._restart_socketio()
+        source = self._reconnect_broadcast_source()
+        context = "context-broadcast-source"
+        queue = getPlaybackContextState(context)["queueSongIds"]
+        self.sync_source_queue(source, queue, current_index=index, position_ms=4817)
+        self.get_ack(self.get_messages(source), "source-queue-sync-1")
+        self.assertEqual(getDevicePlaybackState(context, "authority-1")["appliedControlVersion"], 1)
+        self.assertEqual(emo_ws.getPersistentBroadcastState(bid)["lifecycleState"], "waitingForSource")
+        self.update_source_playback(source, 1, int(time.time() * 1000),
+                                    appliedControlVersion=2, trackId=queue[index])
+        self.get_error(self.get_messages(source), "source-update-1")
+        self.update_source_playback(source, 2, int(time.time() * 1000),
+                                    appliedControlVersion=1, trackId=queue[index],
+                                    positionMs=5200, state=state)
+        messages = self.get_messages(source)
+        resumed = self._push(messages, "broadcast.resume")["payload"]
+        self.assertFalse(any(m["action"].startswith("player.") for m in messages))
+        self.assertEqual((resumed["state"], resumed["currentIndex"]), (state, index))
+        self.assertEqual(getDevicePlaybackState(context, "authority-1")["appliedControlVersion"],
+                         resumed["sourceControlVersion"])
+        audit = db.EmoPlaybackControlReconciliation.get(
+            db.EmoPlaybackControlReconciliation.playback_context_id == context
+        )
+        self.assertEqual(audit.from_applied_control_version, 1)
+
+    def test_restart_gap_queue_first_same_track(self):
+        self._restart_after_gap_queue(0, "playing")
+
+    def test_restart_gap_queue_first_next_track_paused(self):
+        self._restart_after_gap_queue(1, "paused")
+
+    def test_restart_local_intent_between_queue_and_feedback(self):
+        original, _ = self._restart_active_broadcast()
+        source = self._reconnect_broadcast_source()
+        self.sync_source_queue(source, original["queueSongIds"], current_index=0, position_ms=4817)
+        self.get_ack(self.get_messages(source), "source-queue-sync-1")
+        params = dict(origin="localUser", executionStatus="committed", epoch=1, queueIndex=0,
+                      state="paused", positionMs=8050)
+        self.update_source_playback(source, 1, int(time.time() * 1000), intentId="wrong-item",
+                                    observedControlVersion=1, **dict(params, queueIndex=1))
+        self.get_error(self.get_messages(source), "source-update-1")
+        sample = int(time.time() * 1000)
+        for seq in (2, 3):
+            self.update_source_playback(source, seq, sample, intentId="user-pause",
+                                        observedControlVersion=1, **params)
+            events = self.get_messages(source)
+            resumes = [m["payload"] for m in events if m["action"] == "broadcast.resume"]
+            self.assertEqual(len(resumes), int(seq == 2))
+            if resumes:
+                self.assertEqual((resumes[0]["state"], resumes[0]["positionMs"]), ("paused", 8050))
+                self.assertEqual(resumes[0]["sourceControlVersion"], 2)
+
+    def test_reconnect_local_intent_cannot_forge_an_earlier_control_version(self):
+        source, _, bid, staged, _ = self._stage_source_reconnect()
+        version = staged["sourceControlVersion"]
+        self.assertEqual(version, 2)
+        for seq, observed in ((1, version - 1), (2, version)):
+            self.update_source_playback(
+                source, seq, int(time.time() * 1000), origin="localUser",
+                intentId="local-seek-%d" % seq, executionStatus="committed",
+                epoch=1, queueIndex=1, trackId=staged["trackId"],
+                observedControlVersion=observed, positionMs=8050,
+            )
+            events = self.get_messages(source)
+            if seq == 1:
+                self.get_error(events, "source-update-1")
+                self.assertFalse(any(m["action"] == "broadcast.resume" for m in events))
+                self.assertEqual(emo_ws.getPersistentBroadcastState(bid)["lifecycleState"],
+                                 "waitingForSource")
+                self.assertEqual(getPlaybackContextState("context-broadcast-source")[
+                    "controlVersion"], version)
+            else:
+                result = self._push(events, "broadcast.resume")["payload"]
+                actual = getDevicePlaybackState("context-broadcast-source", "authority-1")
+                self.assertEqual((actual["state"], actual["positionMs"]), ("playing", 8050))
+                self.assertEqual(result["state"], "playing")
+                self.assertGreaterEqual(result["positionMs"], actual["positionMs"])
+
+    def _finish_staged_queue_after_terminal(self, timeout):
+        source, member, bid, staged, deadline = self._stage_source_reconnect()
+        if timeout:
+            for mutation in emo_ws.sweepBroadcastAuthorityDisconnectDeadlines(deadline):
+                emo_ws._emit_r18_broadcast_projection(mutation)
+        else:
+            self._broadcast_command(source, bid, "broadcast.stop")
+        stop = self._push(self.get_messages(member), "broadcast.stop")["payload"]
+        self.send_broadcast_feedback(member, bid, stop, restoreCompleted=True, state="stopped")
+        self._push(self.get_messages(member), "broadcast.feedback")
+        source.disconnect(namespace="/emo")
+        source = self._reconnect_broadcast_source()
+        self.sync_source_queue(source, staged["queueSongIds"], current_index=1, position_ms=4800)
+        self.get_ack(self.get_messages(source), "source-queue-sync-1")
+        self.update_source_playback(source, 1, int(time.time() * 1000),
+                                    trackId=staged["trackId"], appliedControlVersion=1,
+                                    positionMs=5090)
+        messages = self.get_messages(source)
+        self._push(messages, "playback.update")
+        self.assertFalse(any(m["action"] == "broadcast.resume" for m in messages))
+        self.assertEqual(emo_ws.getPersistentBroadcastState(bid)["lifecycleState"], "stopped")
+        self.assertEqual(getDevicePlaybackState("context-broadcast-source", "authority-1")[
+            "appliedControlVersion"], staged["sourceControlVersion"])
+        controller = self.connect_device(
+            "alice", "Alic3", "controller-new", "device:controller-new", ["controller"],
+            capabilities={**STRICT_V2_CAPABILITIES, "supportsBroadcast": True},
+        )
+        self.refresh_strict_clock_gate(member, "member-after-stop")
+        ack = self.get_ack(self.start_strict_broadcast(
+            controller, request_id="new-start", intent_id="new-intent",
+            participants=["participant-1"]), "new-start")
+        self.assertNotEqual(ack["payload"]["broadcastId"], bid)
+
+    def test_reconnect_stop_after_queue_before_first_fact(self):
+        self._finish_staged_queue_after_terminal(False)
+
+    def test_reconnect_expiry_after_queue_before_first_fact(self):
+        self._finish_staged_queue_after_terminal(True)
+
+    def _clock_crosses_resume_commit(self, playback_state):
+        original, _ = self._restart_active_broadcast()
+        member, _ = self._register_restarted_member()
+        self._ping_member(member, 1)
+        self._ping_member(member, 2)
+        source = self._reconnect_broadcast_source()
+        built = threading.Event()
+        ping_ready = threading.Event()
+        release = threading.Event()
+        build = emo_ws._build_r18_broadcast_deliveries
+        lock = emo_ws.broadcastMutationLock
+
+        def hold(*args, **kwargs):
+            rows = build(*args, **kwargs)
+            if args[2] == "broadcast.resume":
+                self.assertIsNone(rows[0]["connectionNonce"])
+                built.set()
+                self.assertTrue(release.wait(10))
+            return rows
+
+        def third_ping():
+            try:
+                return self._ping_member(member, 3)
+            finally:
+                ping_ready.set()
+
+        def observe_lock(bid):
+            if built.is_set():
+                ping_ready.set()
+            return lock(bid)
+
+        with mock.patch.object(emo_ws, "_build_r18_broadcast_deliveries", hold), \
+                mock.patch.object(emo_ws, "broadcastMutationLock", observe_lock), \
+                ThreadPoolExecutor(2) as pool:
+            updating = pool.submit(self.update_source_playback, source, 1,
+                                   int(time.time() * 1000), state=playback_state, positionMs=47800)
+            try:
+                self.assertTrue(built.wait(5))
+                third = pool.submit(third_ping)
+                self.assertTrue(ping_ready.wait(5))
+            finally:
+                release.set()
+            updating.result(timeout=5)
+            messages = third.result(timeout=5) + self.get_messages(member)
+        messages.extend(self._ping_member(member, 4))
+        deliveries = [m["payload"] for m in messages
+                      if m["action"] in ("broadcast.resume", "broadcast.resync")]
+        self.assertEqual(len(deliveries), 1)
+        self.assertEqual(deliveries[0]["state"], playback_state)
+        self.send_broadcast_feedback(member, original["broadcastId"], deliveries[0])
+        self._push(self.get_messages(member), "broadcast.feedback")
+
+    def test_restart_third_ping_during_resume_commit_paused(self):
+        self._clock_crosses_resume_commit("paused")
+
+    def test_restart_third_ping_during_resume_commit_playing(self):
+        self._clock_crosses_resume_commit("playing")
+
+    def test_restart_missed_resume_gets_one_fresh_private_resync(self):
+        original, _ = self._restart_active_broadcast()
+        bid = original["broadcastId"]
+        member, _ = self._register_restarted_member()
+        self.refresh_strict_clock_gate(member, "ready")
+        source = self._reconnect_broadcast_source()
+        self.update_source_playback(source, 1, int(time.time() * 1000), state="paused",
+                                    positionMs=73000)
+        delivery = self._push(self.get_messages(member), "broadcast.resume")["payload"]
+        with mock.patch.object(emo_ws, "_server_time_ms",
+                               return_value=delivery["effectiveAtServerMs"] + 1001):
+            retry = None
+            for seq, request in ((1, "miss"), (1, "miss"), (2, "stale")):
+                self.send_broadcast_feedback(member, bid, delivery, request_id=request,
+                                             client_seq=seq, execution_status="failed",
+                                             errorCode="effective_at_missed")
+                messages = self.get_messages(member)
+                if retry is None:
+                    retry = self._push(messages, "broadcast.resync")["payload"]
+                    self.assertNotEqual(delivery["deliveryId"], retry["deliveryId"])
+                    self.assertEqual(retry["broadcastRevision"], delivery["broadcastRevision"])
+                    self.assertGreater(retry["effectiveAtServerMs"], delivery["effectiveAtServerMs"])
+                    self.assertEqual((retry["state"], retry["positionMs"]), ("paused", 73000))
+                else:
+                    self.assertFalse(any(m["action"] == "broadcast.resync" for m in messages))
+        self.send_broadcast_feedback(member, bid, retry, request_id="miss-again", client_seq=3,
+                                     execution_status="failed", errorCode="effective_at_missed")
+        events = self.get_messages(member)
+        self._push(events, "broadcast.feedback")
+        self.assertFalse(any(m["action"] == "broadcast.resync" for m in events))
+        self.assertEqual(emo_ws.getPersistentBroadcastState(bid)["participantStates"][0][
+            "syncStatus"], "failed")
 
     def test_terminal_emit_failures_replay_to_source_and_ordinary_on_reconnect(self):
         authority, participant, controller = self.connect_broadcast_devices()

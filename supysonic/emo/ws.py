@@ -2470,11 +2470,12 @@ def _resync_broadcast_after_clock_warmup(client: Dict[str, object], nonce: str) 
         fence = getBroadcastFenceForPair(user, client_id, device_id)
         if not fence or fence["role"] != "ordinary" or fence["phase"] == "restorePending":
             return
-        # Build a fresh projection of the latest revision, never a cached
-        # registration-time delivery whose effective-at may have expired.
-        replay = createBroadcastRegistrationReplay(
-            user, client_id, device_id, nonce, _server_time_ms(), lifecycles=("active",),
-        )
+        # Read lifecycle *after* any in-flight source transaction. Otherwise the
+        # third ping can see waiting while resume already captured an unready pair.
+        with broadcastMutationLock(fence["broadcastId"]):
+            replay = createBroadcastRegistrationReplay(
+                user, client_id, device_id, nonce, _server_time_ms(), lifecycles=("active",),
+            )
         _emit_strict_broadcast_participant_registration(replay)
 
 
@@ -4239,14 +4240,17 @@ def _commit_r18_source_playback_update(
         return _commit_r18_broadcast_terminal(persisted, server_time_ms)
 
     if previous_snapshot["lifecycleState"] == "waitingForSource":
-        # A terminal gap or the final track ending can legitimately advance
-        # cursors in this transaction. Validate the input to that transition,
-        # then derive the resumed mirror from the verified result.
-        baseline = (
-            previous_context
-            if result.get("controlReconciliation") or result.get("naturalTerminal")
-            else playback_context
-        )
+        # A verified local intent, gap settlement or natural ending changes
+        # cursors in this transaction. Fence its input, then use its result.
+        local_intent = canonical["origin"] == "localUser"
+        if local_intent and (
+            payload["observedControlVersion"] != previous_context["controlVersion"]
+            or payload["queueIndex"] != previous_context["currentIndex"]
+        ):
+            raise BroadcastConflictError("Local source intent does not match the waiting cursor")
+        baseline = previous_context if (
+            local_intent or result.get("controlReconciliation") or result.get("naturalTerminal")
+        ) else playback_context
         if any(
             baseline[field_name]
             != previous_snapshot[snapshot_field]
@@ -4735,6 +4739,7 @@ def _handle_strict_broadcast_feedback(
     )
 
     def settle_feedback(verified_tail_duration_ms=None):
+        clock = state.get_clock_gate_for_client(current_user_name, current_client["clientId"])
         return settleBroadcastFeedback(
             current_user_name,
             payload["playbackContextId"],
@@ -4748,6 +4753,10 @@ def _handle_strict_broadcast_feedback(
             _server_time_ms(),
             track_duration_ms=track_duration_ms,
             verified_tail_duration_ms=verified_tail_duration_ms,
+            allow_missed_resync=bool(
+                clock and clock["sid"] == request.sid
+                and clock["connectionNonce"] == connection_nonce and isClockGateReady(clock)
+            ),
         )
 
     try:
@@ -4787,6 +4796,15 @@ def _handle_strict_broadcast_feedback(
         for message in confirmations:
             _emit_message(
                 message,
+                request.sid,
+                record_settlement=False,
+            )
+        # Cache the acknowledgement only. A replayed failure cannot replay
+        # an effective-at command or spend a second retry.
+        retry = result.get("missedResync")
+        if retry is not None:
+            _emit_message(
+                _build_message("event", "broadcast.resync", retry["payload"]),
                 request.sid,
                 record_settlement=False,
             )
@@ -8401,6 +8419,12 @@ def _handle_strict_v2_playback_update(
                     current_user_name, payload["playbackContextId"], candidate
                 ) as persisted_broadcast:
                     server_time_ms = _server_time_ms()
+                    if persisted_broadcast and persisted_broadcast["lifecycleState"] == "waitingForSource":
+                        # Allow a small clock offset around registration, never the
+                        # full 2 s transit allowance for a pre-registration sample.
+                        registered_ms = int(current_client["connectedAt"] * 1000)
+                        if payload["positionSampledAtServerMs"] < registered_ms - 100:
+                            raise BroadcastConflictError("Source resume position sample is not fresh")
                     result = applyStrictPlaybackUpdate(
                         payload["playbackContextId"],
                         current_user_name,
