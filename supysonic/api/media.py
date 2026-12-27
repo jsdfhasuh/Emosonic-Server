@@ -953,13 +953,11 @@ def __new_get_cover_path(eid, input_size):
         artist = Artist.get_or_none(id=id)
         if not artist:
             return None
-        if artist.artist_info_json:
-            result = read_dict_from_json(artist.artist_info_json)
-            if 'image' in result:
-                if input_size:
-                    return result['image'][input_size]
-                for size in result['image']:
-                    return result['image'][size]
+        result = read_dict_from_json(artist.artist_info_json) if artist.artist_info_json else {}
+        images = artist.get_image_paths(result)
+        for size in (input_size, "large", "medium", "small"):
+            if images.get(size) and os.path.isfile(images[size]):
+                return images[size]
         # 情况2: 使用艺术家的第一个专辑封面
         temp_album = Album.select().where(Album.artist == artist).first()
         if temp_album:
@@ -1007,7 +1005,9 @@ def cover_art():
         if size > im.width and size > im.height:
             return send_file(cover_path, mimetype=mimetype)
 
-        cache_key = f"{eid}-cover-{size}"
+        # A newly resolved portrait replaces the previous album fallback.
+        version = hashlib.sha256(os.fsencode(cover_path)).hexdigest()[:16]
+        cache_key = f"{eid}-cover-{size}-{version}"
         try:
             return send_file(cache.get(cache_key), mimetype=mimetype)
         except CacheMiss:

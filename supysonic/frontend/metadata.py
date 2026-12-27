@@ -369,6 +369,10 @@ def getCurrentTrackMetadataIssueCodes(track):
 
 
 def getTaskIssueCodes(task):
+    if task.status == "pending" and task.is_album_task() and task.album is not None:
+        # Keep the historical snapshot for resolved tasks and removed tracks.
+        if task.album.tracks.exists():
+            return getCurrentTaskIssueCodes(task)
     snapshot = json.loads(task.snapshot_json or "{}")
     issue_codes = snapshot.get("issues") or []
     if issue_codes:
@@ -414,9 +418,9 @@ def getInboxTaskPrefix(task):
     return album_reason_map.get(task.reason, "Album metadata review")
 
 
-def getInboxTaskDescription(task):
+def getInboxTaskDescription(task, issue_codes=None):
     created_at = task.created.strftime("%Y-%m-%d %H:%M:%S")
-    issues = getTaskIssueLabels(task)
+    issues = getTaskIssueLabels(task) if issue_codes is None else [getIssueLabel(c) for c in issue_codes]
     prefix = getInboxTaskPrefix(task)
     if len(issues) == 1:
         return f"Current issue: {issues[0]}. {prefix} created at {created_at}."
@@ -461,7 +465,8 @@ def getCurrentTaskIssueCodes(task):
         if not album.year:
             issue_codes.append("missing_year")
         album_primary_id = resolvePrimaryArtist(album.artist).id
-        if any(resolvePrimaryArtist(track.artist).id != album_primary_id for track in album.tracks):
+        artists = Artist.select().where(Artist.id.in_(album.tracks.select(Track.artist)))
+        if any(resolvePrimaryArtist(artist).id != album_primary_id for artist in artists):
             issue_codes.append("track_artist_mapping_needs_review")
     return issue_codes
 
@@ -614,17 +619,22 @@ def buildInboxTaskData(task):
             "album_enrichment": buildAlbumEnrichmentData(snapshot=snapshot),
         }
 
-    year = snapshot.get("year") or album.year
-    subtitle = f"{snapshot.get('artist_name') or album.artist.get_artist_name()}"
+    track_count = album.tracks.count()
+    live = task.status == "pending" and track_count > 0
+    year = album.year if live else snapshot.get("year") or album.year
+    subtitle = album.artist.get_artist_name() if live else (
+        snapshot.get("artist_name") or album.artist.get_artist_name()
+    )
     if year:
         subtitle += f" · {year}"
-    subtitle += f" · {snapshot.get('track_count', album.tracks.count())} tracks"
+    count = track_count if live else snapshot.get("track_count", track_count)
+    subtitle += f" · {count} tracks"
     return {
         "id": str(task.id),
         "entity_type": "album",
-        "title": snapshot.get("album_name") or album.name,
+        "title": album.name if live else snapshot.get("album_name") or album.name,
         "subtitle": subtitle,
-        "description": getInboxTaskDescription(task),
+        "description": getInboxTaskDescription(task, issue_codes),
         "status": task.status,
         "created": task.created,
         "expires_at": task.expires_at,

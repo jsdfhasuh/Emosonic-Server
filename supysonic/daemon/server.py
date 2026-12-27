@@ -14,6 +14,7 @@ from threading import Thread, Event
 from .client import DaemonCommand
 from ..album_discovery_service import AlbumDiscoveryError, AlbumDiscoveryService
 from ..artist_charts import prewarm_artist_chart
+from ..metadata_repair import repair_apple_metadata
 from ..album_discovery_settings import (
     AlbumDiscoverySettingsError,
     album_discovery_target_user,
@@ -246,6 +247,14 @@ class Daemon:
             enabled=self.__config.DAEMON.get("artist_chart_prewarm", True),
             run_immediately=False,
             initial_delay=60,
+        )
+        self.__scheduler.register(
+            "apple-metadata-repair",
+            lambda: repair_apple_metadata(self.__config),
+            max(30, int(self.__config.DAEMON.get("apple_metadata_interval", 60))),
+            enabled=self.__config.DAEMON.get("apple_metadata_repair") is True,
+            run_immediately=False,
+            initial_delay=90,
         )
         discovery_configured = bool(album_discovery_target_user(self.__config))
         self.__scheduler.register(

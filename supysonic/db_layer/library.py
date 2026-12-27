@@ -174,6 +174,19 @@ class Artist(_Model):
 
         return serialize_artist(self, user)
 
+    def get_image_paths(self, local_data: dict) -> dict:
+        """An alias without its own portrait can use the primary artist's."""
+        own = local_data.get("image")
+        if isinstance(own, dict) and any(own.get(k) for k in ("small", "medium", "large")):
+            return own
+        if (self.real_artist_id and self.real_artist.artist_info_json
+                and os.path.isfile(self.real_artist.artist_info_json)):
+            primary = read_dict_from_json(self.real_artist.artist_info_json)
+            images = primary.get("image")
+            if isinstance(images, dict):
+                return images
+        return {}
+
     def get_info(self):
         info = {
             "biography": "",
@@ -183,12 +196,10 @@ class Artist(_Model):
             "mediumImageUrl": "",
             "largeImageUrl": "",
         }
-        if self.artist_info_json:
+        if self.artist_info_json or self.real_artist_id:
             try:
-                local_data = read_dict_from_json(self.artist_info_json)
-                image_data = local_data.get("image")
-                if not isinstance(image_data, dict):
-                    image_data = {}
+                local_data = read_dict_from_json(self.artist_info_json) if self.artist_info_json else {}
+                image_data = self.get_image_paths(local_data)
                 info["biography"] = local_data.get("biography", "")
                 info["musicBrainzId"] = local_data.get("musicBrainzId", "")
                 info["lastFmUrl"] = local_data.get("lastFmUrl", "")

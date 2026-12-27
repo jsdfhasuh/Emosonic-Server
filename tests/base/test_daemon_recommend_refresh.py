@@ -267,6 +267,16 @@ class DaemonRecommendRefreshTestCase(unittest.TestCase):
         self.assertEqual(discovery.args[2], 120)
         self.assertFalse(discovery.kwargs["enabled"])
 
+    def test_apple_repair_is_independent_opt_in_and_bounded(self) -> None:
+        for enabled in (True, False):
+            daemon = self.createDaemon(apple_metadata_repair=enabled, apple_metadata_interval=1)
+            daemon._Daemon__configure_scheduler()
+            job = next(j for j in daemon.scheduler.list_jobs() if j["name"] == "apple-metadata-repair")
+            self.assertEqual(job["enabled"], enabled)
+            self.assertFalse(job["run_immediately"])
+            self.assertEqual(job["interval"], 30)
+            self.assertEqual(job["initial_delay"], 90)
+
     def test_chart_prewarm_is_independent_and_rate_limited(self) -> None:
         daemon = self.createDaemon(recommend_daily_refresh=False, artist_chart_interval=1)
         daemon._Daemon__configure_scheduler()

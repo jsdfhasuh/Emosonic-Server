@@ -139,9 +139,10 @@ def _parse_page(html, kind, identifier):
             if kind == "song":
                 return identifier == "songDetail"
             if kind == "search":
-                return identifier == "track-section - song"
+                return identifier in ("track-section - song", "square-section - album")
             if kind == "artist":
-                return (".TopSongs-" in identifier or ".ArtistPlaylists-" in identifier
+                return (".ArtistDetailHeader-" in identifier or ".TopSongs-" in identifier
+                        or ".ArtistPlaylists-" in identifier
                         or _similar_section(section))
             if kind == "playlist":
                 return identifier.startswith(("playlist-detail-header-section - ", "track-list - "))

@@ -189,6 +189,22 @@ class MetadataInboxTestCase(FrontendTestBase):
         self.assertEqual(rv.status_code, 200)
         self.assertIn("Showing album cover fallback", rv.data)
 
+    def test_pending_album_uses_current_year_and_credits_instead_of_stale_snapshot(self):
+        track = self._create_track("Current")
+        guest = Artist.create(name="Guest")
+        Track.update(artist=guest).where(Track.id == track.id).execute()
+        ReviewTask.create(
+            album=track.album, task_type="metadata_review", status="pending", reason="missing_year",
+            snapshot_json='{"album_name":"Old name","track_count":9,"issues":["missing_year"]}',
+        )
+        rv = self.client.get("/metadata?tab=inbox")
+        self.assertEqual(rv.status_code, 200)
+        self.assertIn("Current Album", rv.data)
+        self.assertIn("2024", rv.data)
+        self.assertIn("Track artist mapping needs review", rv.data)
+        self.assertNotIn("Missing release year", rv.data)
+        self.assertNotIn("Old name", rv.data)
+
     def test_metadata_inbox_describes_missing_year_album_task(self):
         artist = Artist.create(name="Vaundy")
         album = Album.create(name="RUN SAKAMOTO RUN", artist=artist, year="")

@@ -1,17 +1,12 @@
 import os
 from contextlib import nullcontext
+from pathlib import Path
 
 from PIL import Image
 
+from supysonic.covers import write_artist_images
 from supysonic.db import AlbumArtist, Artist, TrackArtist, db
 from supysonic.tool import read_dict_from_json, write_dict_to_json
-
-
-IMAGE_SIZES = {
-  "small": (240, 240),
-  "medium": (600, 600),
-  "large": (1200, 1200),
-}
 
 
 def resolvePrimaryArtist(artist):
@@ -61,15 +56,7 @@ def saveArtistImages(config, artist, imageFile):
   except Exception as exc:
     raise ValueError("Invalid artist image") from exc
 
-  sourceImage = sourceImage.convert("RGB")
-  imagePaths = {}
-  for sizeName, maxSize in IMAGE_SIZES.items():
-    resizedImage = sourceImage.copy()
-    resizedImage.thumbnail(maxSize)
-    imagePath = os.path.join(imageDir, f"{sizeName}.png")
-    resizedImage.save(imagePath, format="PNG")
-    imagePaths[sizeName] = imagePath
-  return imagePaths
+  return write_artist_images(Path(imageDir), sourceImage.convert("RGB"))
 
 
 def updateArtistMetadata(config, artist, biography=None, imageFile=None):

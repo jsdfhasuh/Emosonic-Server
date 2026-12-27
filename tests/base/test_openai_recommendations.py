@@ -94,6 +94,13 @@ class OpenAIRecommendationsTestCase(unittest.TestCase):
         self.assertNotIn("temperature", payload)
         self.assertFalse(self.post.call_args.kwargs["allow_redirects"])
 
+    def test_catalog_name_match_settles_through_shared_budget(self):
+        self.assertEqual(self.call("metadata_match"), {"ok": True})
+        self.assertEqual(self.budget.snapshot()["month_reserved_micro_usd"], 0)
+        reservation = Meta.select().where(Meta.key.startswith("mb:r:")).get()
+        self.assertEqual(json.loads(reservation.value)["k"], "recommendation_metadata_match")
+        self.assertGreater(self.budget.snapshot()["month_spent_micro_usd"], 0)
+
     def test_authoritative_budget_is_from_metadata_not_agent_overrides(self):
         result = recommendation_settings({
             "RECOMMENDATION_AGENT": dict(SETTINGS, _budget_config={"monthly_budget_usd": 999}),

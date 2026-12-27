@@ -158,6 +158,17 @@ run_watcher = yes
 artist_chart_prewarm = yes
 artist_chart_interval = 30
 
+; Check existing and newly scanned albums and missing artist images against
+; Apple Music CN. Use a persistent directory outside watched music folders.
+; Names of artists, albums and songs may be used as catalog search terms.
+apple_metadata_repair = off
+apple_metadata_interval = 60
+; Defaults to [base] tempdatafolder if not configured.
+apple_metadata_dir =
+; Optional paid name matching only after verifying recording evidence.
+; Uses [recommendation_agent] and the shared [track_metadata_llm] budget.
+apple_metadata_llm = off
+
 ; Delay in seconds before triggering scanning operation after a change have been
 ; detected.
 ; This prevents running too many scans when multiple changes are detected for a

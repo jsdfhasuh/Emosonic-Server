@@ -8,12 +8,28 @@
 import os.path
 import re
 import warnings
+from pathlib import Path
 
 from PIL import Image
 from os import scandir
 
 
 EXTENSIONS = (".jpg", ".jpeg", ".png", ".bmp")
+IMAGE_SIZES = {"small": (240, 240), "medium": (600, 600), "large": (1200, 1200)}
+
+
+def write_artist_images(directory: Path, source: Image.Image) -> dict[str, str]:
+    """Save the three local sizes consumed by the artist metadata API."""
+    paths = {}
+    for name, size in IMAGE_SIZES.items():
+        resized = source.copy()
+        resized.thumbnail(size)
+        path = directory / f"{name}.png"
+        resized.save(path, format="PNG")
+        paths[name] = str(path)
+    return paths
+
+
 NAMING_SCORE_RULES = (
     ("cover", 5),
     ("albumart", 5),

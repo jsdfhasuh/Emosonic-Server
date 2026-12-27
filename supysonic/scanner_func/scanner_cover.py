@@ -43,6 +43,9 @@ def _syncAlbumCoverImage(album: Album, image_path: Optional[str]) -> None:
 
     if image_path is None:
         if primary_cover is not None:
+            if (os.path.basename(primary_cover.path) == f"apple-{album.id}.jpg"
+                    and os.path.isfile(primary_cover.path)):
+                return
             primary_cover.delete_instance()
         return
 
