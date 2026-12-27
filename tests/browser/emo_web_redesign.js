@@ -222,6 +222,63 @@ async function verifyContinuity(home,player,control,playerId) {
   log({naturalAdvance:true,reconnectWithoutReload:true,remoteAndLocalSeek:true});
 }
 
+async function verifyHandoffConfirmation(control,player,playerId,otherId) {
+  await player.locator('#strict-pause').click();
+  await player.waitForFunction(()=>document.querySelector('audio').paused);
+  const title = await player.locator('#strict-now-playing').innerText();
+  const prompts = [];
+  let release, missing = true, starts = 0;
+  const pending = new Promise(resolve=>release=resolve);
+  const intercept = async route=>{
+    if (missing) return route.fulfill({json:{}});
+    await pending;
+    await route.continue();
+  };
+  const dismiss = dialog=>{ prompts.push(dialog.message()); return dialog.dismiss(); };
+  const count = req=>{
+    if (req.method()==='POST' && req.postData()?.includes('"playback.handoff.start"')) starts++;
+  };
+  control.on('dialog',dismiss);
+  control.on('request',count);
+  await control.route('**/control/track-meta?**',intercept);
+  await control.goto(base+'/control');
+  await control.locator('#mixer-devices [data-client-id="'+playerId+'"] .open-player').click();
+  await control.locator('[data-bs-target="#strict-handoff-tab"]').click();
+  const target = control.locator('#strict-handoff-target');
+  const start = control.locator('#strict-handoff-start');
+  await target.selectOption(otherId);
+  await control.waitForFunction(()=>document.querySelector('#strict-now-title').textContent.includes('刷新重试'));
+  assert.ok(await start.isDisabled());
+  missing = false;
+  await control.locator('#strict-refresh-devices').click();
+  await control.waitForFunction(()=>document.querySelector('#strict-now-title').textContent.includes('正在加载'));
+  assert.ok(await start.isDisabled());
+  await target.selectOption('');
+  release();
+  await control.waitForFunction(name=>document.querySelector('#strict-now-title').textContent===name,title);
+  assert.equal(await target.inputValue(),'');
+  assert.ok(await start.isDisabled());
+  assert.deepEqual(prompts,[]);
+  await target.selectOption(otherId);
+  await control.waitForFunction(()=>document.querySelector('#strict-selected-state').dataset.state==='paused');
+  const source = await player.evaluate(()=>emoPlayer.capture());
+  await start.click();
+  assert.equal(prompts.length,1);
+  const [from,to] = prompts[0].split(' · ')[0].split(' → ');
+  assert.ok(from.endsWith('('+playerId.slice(-8)+')') && to.endsWith('('+otherId.slice(-8)+')'));
+  assert.ok(prompts[0].includes(title) && prompts[0].includes('目标将开始播放'));
+  assert.match(prompts[0],/\d+:\d\d/);
+  assert.doesNotMatch(prompts[0],/web-player-|[a-f0-9]{8}-[a-f0-9]{4}-/i);
+  assert.equal(starts,0);
+  assert.deepEqual(await player.evaluate(()=>emoPlayer.capture()),source);
+  assert.ok(await player.locator('audio').evaluate(audio=>audio.paused));
+  control.off('dialog',dismiss);
+  control.off('request',count);
+  await control.unroute('**/control/track-meta?**',intercept);
+  await player.locator('#strict-play').click();
+  log({handoffMissingRetry:true,handoffSelectionChangedWhileLoading:true,pausedHandoffCancelled:true});
+}
+
 async function verifySelectionBoundaries(control,player,second,otherHome) {
   const snapshot = () => control.evaluate(()=>__emoStrictV2Acceptance.snapshot());
   const id = await player.evaluate(()=>__emoStrictV2Acceptance.clientId);
@@ -367,8 +424,9 @@ async function run(browser) {
   await second.waitForFunction(()=>window.emoPlayer?.ready());
   const otherId = await second.evaluate(()=>window.__emoStrictV2Acceptance.clientId);
   const control = await context.newPage();
-  await control.goto(base+'/control');
   const playerId = await player.evaluate(()=>window.__emoStrictV2Acceptance.clientId);
+  await verifyHandoffConfirmation(control,player,playerId,otherId);
+  await control.goto(base+'/control');
   const card = control.locator(`#mixer-devices [data-client-id="${playerId}"]`);
   try {
     await card.locator('.choose-source').click({timeout:22000});

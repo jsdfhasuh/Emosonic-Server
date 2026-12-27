@@ -383,6 +383,10 @@
     return state.trackMeta[currentTrackId()] || null;
   }
 
+  function currentTrackTitle() {
+    return currentTrackMeta()?.title?.trim();
+  }
+
   function updatePlaybackProgress() {
     const positionMs = state.context ? projectedPosition() : 0;
     const durationMs = Number(currentTrackMeta()?.durationMs) || 0;
@@ -464,15 +468,8 @@
       && state.activeBroadcast.lifecycleState !== 'waitingForSource';
     document.getElementById('strict-broadcast-seek-back').disabled = !groupSeek;
     document.getElementById('strict-broadcast-seek-forward').disabled = !groupSeek;
-    const terminalHandoff = state.handoff
-      && ['completed', 'failed', 'cancelled', 'timedOut'].includes(state.handoff.status);
-    document.getElementById('strict-handoff-start').disabled = (
-      !hasPlayableQueue
-      || !optionalProfiles.handoff || !confirmedSource() || Boolean(state.activeBroadcast)
-      || !document.getElementById('strict-handoff-target').value
-      || Boolean(state.handoff && !terminalHandoff)
-    );
-    document.getElementById('strict-handoff-cancel').disabled = !state.handoff || terminalHandoff;
+    document.getElementById('strict-handoff-start').disabled = !handoffSelection();
+    document.getElementById('strict-handoff-cancel').disabled = !handoffPending();
 
     const volumeEnabled = Boolean(
       selected
@@ -508,7 +505,8 @@
       const params = new URLSearchParams();
       missing.slice(offset, offset + META_BATCH_SIZE).forEach((id) => params.append('ids', id));
       const response = await fetch(`${root.dataset.metaUrl}?${params}`, { credentials: 'same-origin' });
-      if (!response.ok) throw new Error(`曲目元数据加载失败 (${response.status})`);
+      if (!response.ok) throw new Error(i18n('Track information failed to load. Refresh to retry.',
+        '曲目信息加载失败，请刷新重试。') + ' (' + response.status + ')');
       Object.assign(state.trackMeta, await response.json());
     }
   }
@@ -700,6 +698,16 @@
     updateCapabilityUi();
   }
 
+  function handoffDeviceName(device) {
+    if (device.alias?.trim() || device.deviceName?.trim()) return distinctName(device);
+    return i18n('Player', '播放器') + ' (' + device.clientId.slice(-8) + ')';
+  }
+
+  function eligibleHandoffTarget(device) {
+    return device.clientId !== state.selectedClientId
+      && device.capabilities.playbackPrepare && device.capabilities.effectiveAtPlayback;
+  }
+
   function renderHandoffTargets() {
     const select = document.getElementById('strict-handoff-target');
     const previousValue = select.value;
@@ -712,15 +720,11 @@
     placeholder.value = '';
     placeholder.textContent = i18n('Select target player', '选择目标 player');
     select.append(placeholder);
-    playerDevices().filter((device) => (
-      device.clientId !== state.selectedClientId
-      && device.capabilities.playbackPrepare
-      && device.capabilities.effectiveAtPlayback
-    )).forEach((device) => {
+    playerDevices().filter(eligibleHandoffTarget).forEach((device) => {
       const option = document.createElement('option');
       option.value = device.clientId;
       option.dataset.deviceSessionId = device.deviceSessionId;
-      option.textContent = `${displayName(device)} · ${device.clientId}`;
+      option.textContent = handoffDeviceName(device);
       select.append(option);
     });
     if (Array.from(select.options).some((option) => option.value === previousValue && option.dataset.deviceSessionId === previousSession)) {
@@ -804,17 +808,28 @@
 
     empty.classList.add('d-none');
     active.classList.remove('d-none');
-    await ensureMeta(context.queueSongIds || []);
-    if (
-      renderGeneration !== state.contextRenderGeneration
-      || selectionGeneration !== state.selectionGeneration
-      || selectedContextId !== state.selectedContextId
-    ) return;
+    const missingTitle = i18n('Track information unavailable. Refresh to retry.', '暂无曲目信息，请刷新重试。');
+    const loadingTitle = currentTrackId() && !currentTrackTitle();
+    const staleView = () => renderGeneration !== state.contextRenderGeneration
+      || selectionGeneration !== state.selectionGeneration || selectedContextId !== state.selectedContextId;
+    if (loadingTitle) {
+      text('strict-now-title', i18n('Loading track information…', '正在加载曲目信息…'));
+      text('strict-now-artist', '');
+    }
+    try {
+      await ensureMeta(context.queueSongIds || []);
+    } catch (error) {
+      if (staleView()) return log(error.message, 'error');
+      if (loadingTitle) text('strict-now-title', missingTitle);
+      throw error;
+    }
+    if (staleView()) return;
 
     const trackId = currentTrackId();
     const meta = currentTrackMeta();
-    text('strict-now-title', meta?.title || trackId || i18n('No current track', '当前没有曲目'));
+    text('strict-now-title', trackId ? currentTrackTitle() || missingTitle : i18n('No current track', '当前没有曲目'));
     text('strict-now-artist', meta?.artist || i18n('Unknown artist', '未知艺人'));
+    if (loadingTitle) updateCapabilityUi();
     const cover = document.getElementById('strict-now-cover');
     const fallback = document.getElementById('strict-now-cover-fallback');
     cover.onload = () => {
@@ -1350,19 +1365,29 @@
     updateCapabilityUi();
   }
 
+  function handoffPending() {
+    return state.handoff && !['completed', 'failed', 'cancelled', 'timedOut'].includes(state.handoff.status);
+  }
+
+  function handoffSelection() {
+    const title = currentTrackTitle();
+    const option = document.getElementById('strict-handoff-target').selectedOptions[0];
+    if (!title || !option?.value || !optionalProfiles.handoff || state.activeBroadcast
+        || handoffPending() || !confirmedSource()) return null;
+    const target = playerDevices().find(device => device.clientId === option.value
+      && device.deviceSessionId === option.dataset.deviceSessionId && eligibleHandoffTarget(device));
+    return target ? {title, target} : null;
+  }
+
   async function startHandoff() {
-    if (!state.selectedContextId || !state.context) throw new Error('请先选择 source Context');
-    const targetOption = document.getElementById('strict-handoff-target').selectedOptions[0];
-    const targetClientId = targetOption?.value;
-    const targetDeviceSessionId = targetOption?.dataset.deviceSessionId;
-    if (!targetClientId || !targetDeviceSessionId) {
-      throw new Error('请选择具备完整 Handoff capability 的目标 player');
-    }
-    if (!confirmedSource() || state.activeBroadcast || !playerDevices().some(d =>
-      d.clientId === targetClientId && d.deviceSessionId === targetDeviceSessionId)) return;
+    // Re-read the live selection on click. Loading metadata never queues a handoff.
+    const selection = handoffSelection();
+    if (!selection) return;
+    const {title, target} = selection;
+    const {clientId:targetClientId, deviceSessionId:targetDeviceSessionId} = target;
     const handoffContext = state.selectedContextId;
-    const route = distinctName(selectedDevice()) + ' → ' + targetOption.textContent + ' · ' +
-      (currentTrackMeta()?.title || currentTrackId()) + ' · ' + formatMs(projectedPosition());
+    const route = handoffDeviceName(selectedDevice()) + ' → ' + handoffDeviceName(target)
+      + ' · ' + title + ' · ' + formatMs(projectedPosition());
     if (!window.confirm(route + '\n' + i18n('The target will start playing.','目标将开始播放。'))) return;
     const response = await state.client.request('playback.handoff.start', {
       playbackContextId: state.selectedContextId,
@@ -1544,6 +1569,7 @@
         .catch((error) => showError(error.message));
     });
     document.getElementById('strict-refresh-devices').addEventListener('click', () => {
+      if (currentTrackId() && !currentTrackTitle()) delete state.trackMeta[currentTrackId()];
       state.client.request('device.list', {}).then(refreshBindings).catch((error) => showError(error.message));
     });
     document.getElementById('strict-broadcast-start').addEventListener('click', () => {
