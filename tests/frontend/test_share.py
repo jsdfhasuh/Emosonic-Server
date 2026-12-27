@@ -1,6 +1,7 @@
 import uuid
+from pathlib import Path
 
-from supysonic.db import Album, Artist, Folder, SharedTrackLink, Track, User
+from supysonic.db import Album, Artist, Folder, Image, SharedTrackLink, Track, User
 
 from .frontendtestbase import FrontendTestBase
 
@@ -60,6 +61,27 @@ class ShareTrackTestCase(FrontendTestBase):
         rv = self.client.post(f"/share/track/{link.token}/disable", follow_redirects=True)
         self.assertIn("disabled", rv.data)
         self.assertFalse(SharedTrackLink.get_by_id(link.id).enabled)
+
+    def test_shared_album_cover_is_bound_to_link_and_revocable(self) -> None:
+        path = Path("tests/assets/cover.jpg").resolve()
+        Image.create(path=str(path), image_type="album", related_id=str(self.track.album_id))
+        other = Album.create(name="Not shared", artist=self.track.artist)
+        self._login("alice", "Alic3")
+        self.client.post(f"/track/{self.track.id}/share")
+        link = SharedTrackLink.get()
+        self._logout()
+        url = f"/share/track/{link.token}/cover/"
+        eid = f"al-{self.track.album_id}"
+        guest = self.client.application.test_client()
+        with guest.get(url + eid) as response:
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.data, path.read_bytes())
+            self.assertTrue(response.cache_control.no_store)
+        self.assertEqual(self.client.get(url + f"al-{other.id}").status_code, 404)
+        self.assertEqual(self.client.get(url + str(self.track.id)).status_code, 404)
+        link.enabled = False
+        link.save()
+        self.assertEqual(self.client.get(url + eid).status_code, 404)
 
     def test_invalid_share_returns_404(self):
         rv = self.client.get(f"/share/track/{uuid.uuid4()}")

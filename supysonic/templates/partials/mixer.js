@@ -89,9 +89,7 @@
   }
 
   function distinctName(device) {
-    const name = displayName(device);
-    return device && playerDevices().filter(d => displayName(d) === name).length > 1
-      ? name + ' (' + device.clientId.slice(-8) + ')' : name;
+    return device && window.emoMusic ? emoMusic.deviceLabel(device,playerDevices(),displayName) : displayName(device);
   }
 
   async function toggleCard(key) {
@@ -165,9 +163,11 @@
       find('h3').textContent = name;
       find('.identity').textContent = device.clientId.slice(-8);
       find('.identity').title = device.clientId;
-      const status = current && !group && confirmedSource()?.state || summary?.state;
+      const member = group && state.participantStates.find(p => pair(p) === key);
+      const issue = group?.participants?.includes(device.clientId) && memberStatus(member, group);
+      const status = issue ? null : member?.state || current && confirmedSource()?.state || summary?.state;
       find('.state-flag').textContent = state.stale ? i18n('Stale','已过期')
-        : window.emoMusic?.stateName(status) || '–';
+        : issue || window.emoMusic?.stateName(status) || '–';
       find('.state-flag').classList.toggle('playing',status === 'playing');
       const meta = current && confirmedSource() && currentTrackMeta() || summary;
       const artwork = find('.device-art');
@@ -179,7 +179,7 @@
       find('.song').textContent = meta?.title
         || (summary?.ambiguous ? i18n('Multiple contexts','多个活动队列') : '—');
       const toggle = find('.toggle-player');
-      toggle.setAttribute('aria-label', (status === 'playing' ? i18n('Pause','暂停') : i18n('Play','播放')) + ' · ' + name);
+      toggle.setAttribute('aria-label', (status === 'playing' ? i18n('Pause','暂停') : i18n('Play','播放')) + ' · ' + distinctName(device));
       toggle.classList.toggle('playing',status === 'playing');
       find('.open-player').textContent = i18n('Details','精控');
       find('label span').textContent = i18n('Include in group','加入群播');
@@ -308,7 +308,10 @@
     state.volumes.forEach((_,key) => discardVolume(key));
     element('strict-control-root').inert = true;
   });
-  window.addEventListener('emosonic:language-change',updateCapabilityUi);
+  window.addEventListener('emosonic:language-change',() => {
+    setPlaybackState(element('strict-selected-state').dataset.state);
+    renderBroadcast();
+  });
   window.addEventListener('emosonic:devices',event => {
     state.stale = event.detail.stale;
     state.summaries = new Map(event.detail.devices.map(d => [pair(d),d]));

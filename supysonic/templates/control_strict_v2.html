@@ -58,24 +58,6 @@
     </div>
   </div>
   <div class="tab-pane" role="tabpanel" id="precision">
-  <section class="strict-control-metrics mb-3" aria-label="Control status overview">
-    <div class="strict-control-metric">
-      {{ tr('Controller','控制端') }}<strong>{{ tr('This browser','当前浏览器') }}</strong>
-    </div>
-    <div class="strict-control-metric">
-      <span data-i18n-en="Players online" data-i18n-zh="在线播放器">Players online</span>
-      <strong id="strict-player-count">0</strong>
-    </div>
-    <div class="strict-control-metric">
-      <span data-i18n-en="Selected target" data-i18n-zh="当前设备">Selected target</span>
-      <strong id="strict-selected-player-summary">-</strong>
-    </div>
-    <div class="strict-control-metric">
-      <span data-i18n-en="Playback state" data-i18n-zh="播放状态">Playback state</span>
-      <strong id="strict-selected-state-summary">-</strong>
-    </div>
-  </section>
-
   <div class="strict-control-grid">
     <aside class="strict-control-sidebar">
       <section class="card strict-control-panel">
@@ -96,8 +78,7 @@
       <section class="card strict-control-panel strict-context-panel">
         <div class="card-header d-flex justify-content-between align-items-center gap-3">
           <div>
-            <span data-i18n-en="Target playback context" data-i18n-zh="目标播放上下文">Target playback context</span>
-            <small class="console-muted d-block" id="strict-selected-player">-</small>
+            <strong id="strict-selected-player">-</strong>
           </div>
           <span class="console-status status-unknown" id="strict-selected-state">-</span>
         </div>
@@ -148,21 +129,6 @@
               <button class="btn btn-outline-secondary control-command" id="strict-seek-back" type="button">-15s</button>
               <button class="btn btn-outline-secondary control-command" id="strict-seek-forward" type="button">+15s</button>
             </div>
-            <div class="console-signal-grid strict-context-signals mb-3">
-              <div class="console-signal-cell">
-                <span class="console-signal-label">playbackContextId</span>
-                <code id="strict-selected-context">-</code>
-              </div>
-              <div class="console-signal-cell">
-                <span class="console-signal-label">queueRevision</span>
-                <strong id="strict-selected-queue-revision">-</strong>
-              </div>
-              <div class="console-signal-cell">
-                <span class="console-signal-label">controlVersion</span>
-                <strong id="strict-selected-control-version">-</strong>
-              </div>
-            </div>
-
             <div class="strict-queue-heading">
               <div>
                 <h3 class="h6 mb-0" data-i18n-en="Canonical queue" data-i18n-zh="Canonical 队列">Canonical queue</h3>
@@ -250,9 +216,30 @@
       <span data-i18n-en="Connection and diagnostics" data-i18n-zh="连接与诊断">Connection and diagnostics</span>
       <small class="console-muted" data-i18n-en="Identity, protocol metadata, and raw events" data-i18n-zh="身份、协议元数据与原始事件">Identity, protocol metadata, and raw events</small>
     </summary>
+    <section class="strict-control-metrics mb-3">
+      <div class="strict-control-metric">
+        {{ tr('Controller','控制端') }}<strong>{{ tr('This browser','当前浏览器') }}</strong>
+      </div>
+      <div class="strict-control-metric">
+        {{ tr('Players online','在线播放器') }}<strong id="strict-player-count">0</strong>
+      </div>
+      <div class="strict-control-metric">
+        <span data-i18n-en="Selected target" data-i18n-zh="当前设备">Selected target</span>
+        <strong id="strict-selected-player-summary">-</strong>
+      </div>
+      <div class="strict-control-metric">
+        {{ tr('Playback state','播放状态') }}<strong id="strict-selected-state-summary">-</strong>
+      </div>
+    </section>
     <div class="card-body strict-diagnostics-grid">
       <section>
         <p>PlaybackContext strict-v2 2.11.0</p>
+        <div class="strict-meta strict-context-signals mb-3">
+          <span>clientId</span><code id="selected-client-id">-</code>
+          <span>playbackContextId</span><code id="strict-selected-context">-</code>
+          <span>queueRevision</span><strong id="strict-selected-queue-revision">-</strong>
+          <span>controlVersion</span><strong id="strict-selected-control-version">-</strong>
+        </div>
         <div id="strict-control-context"></div><div id="strict-control-broadcast"></div><div id="strict-control-handoff"></div>
         <h2 class="h6" data-i18n-en="Console identity" data-i18n-zh="控制台身份">Console identity</h2>
         <div class="strict-meta">
@@ -412,7 +399,9 @@
     const normalized = ['playing', 'paused'].includes(stateName) ? stateName : 'unknown';
     const badge = document.getElementById('strict-selected-state');
     badge.className = `console-status status-${normalized}`;
-    badge.textContent = stateName || '-';
+    badge.dataset.state = stateName || '-';
+    badge.textContent = window.emoMusic && ['idle','playing','paused','stopped'].includes(stateName)
+      ? i18n(stateName,emoMusic.stateName(stateName)) : stateName || '-';
     text('strict-selected-state-summary', stateName || '-');
   }
 
@@ -667,7 +656,11 @@
       name.textContent = displayName(device);
       const client = document.createElement('small');
       client.className = 'strict-device-card-id';
-      client.textContent = device.clientId;
+      const prefix = document.createElement('span');
+      prefix.className = 'visually-hidden';
+      prefix.textContent = device.clientId.slice(0,-8);
+      client.append(prefix,device.clientId.slice(-8));
+      client.title = device.clientId;
       identity.append(name, client);
       const contextBadge = document.createElement('span');
       contextBadge.className = `console-status ${binding ? 'status-playing' : 'status-unknown'}`;
@@ -763,8 +756,9 @@
     const selectedContextId = state.selectedContextId;
     const context = state.context;
     const device = selectedDevice();
-    const deviceName = device ? displayName(device) : '-';
-    text('strict-selected-player', device ? `${deviceName} · ${device.clientId}` : '-');
+    const deviceName = device ? distinctName(device) : '-';
+    text('strict-selected-player', deviceName);
+    text('selected-client-id', device?.clientId || '-');
     text('strict-selected-player-summary', deviceName);
     text('strict-selected-context', state.selectedContextId || '-');
     text('strict-control-context', state.selectedContextId ? 'context active' : 'no context');
@@ -1130,6 +1124,16 @@
     }
   }
 
+  function memberStatus(member, group) {
+    if (!member) return i18n('Sync pending','等待同步');
+    if (!member.online) return i18n('Offline','离线');
+    if (member.syncStatus === 'failed') return i18n('Sync failed','同步失败');
+    if (member.syncStatus === 'timedOut') return i18n('Timed out','同步超时');
+    if (member.syncStatus !== 'applied' || member.appliedBroadcastRevision !== group.broadcastRevision
+        || member.trackId !== group.trackId || member.state !== group.state) return i18n('Sync pending','等待同步');
+    return '';
+  }
+
   function renderBroadcast() {
     const snapshot = state.activeBroadcast;
     const participants = document.getElementById('strict-broadcast-participants');
@@ -1146,14 +1150,20 @@
     const skipped = state.skippedBroadcast?.broadcastId === snapshot.broadcastId
       ? state.skippedBroadcast.clientIds.map((id) => {
         const device = state.devices.find((item) => item.clientId === id);
-        return device ? displayName(device) : id;
+        return state.skippedBroadcast.names.get(id) || (device ? distinctName(device) : id);
       }) : [];
+    const pending = (snapshot.participants || []).flatMap(id => {
+      const member = state.participantStates.find(item => item.clientId === id);
+      const reason = memberStatus(member, snapshot);
+      const device = state.devices.find(item => item.clientId === id);
+      return reason ? [(device ? distinctName(device) : id.slice(-8)) + ' · ' + reason] : [];
+    });
     text('strict-broadcast-summary', snapshot.lifecycleState === 'waitingForSource'
       ? i18n('Waiting for the original source · ','等待原播放设备恢复 · ') + snapshot.broadcastId
       : i18n(
-      `${snapshot.lifecycleState} · ${snapshot.state} · ${snapshot.participants?.length ?? 0} participants · Broadcast r${snapshot.broadcastRevision}`,
-      `${snapshot.lifecycleState} · ${snapshot.state} · ${snapshot.participants?.length ?? 0} 台参与设备 · 群播 r${snapshot.broadcastRevision}`
-    ) + (skipped.length ? i18n(
+      `Source · ${snapshot.state} · ${snapshot.participants?.length ?? 0} participants · Broadcast r${snapshot.broadcastRevision}`,
+      `播放源 · ${window.emoMusic?.stateName(snapshot.state) || snapshot.state} · ${snapshot.participants?.length ?? 0} 台参与设备 · 群播 r${snapshot.broadcastRevision}`
+    ) + (pending.length ? ' · ' + pending.join(' / ') : '') + (skipped.length ? i18n(
       ` · Skipped ${skipped.join(', ')}`,
       ` · 未加入群播的设备有${skipped.join('、')}`
     ) : ''));
@@ -1163,13 +1173,14 @@
       row.className = 'strict-participant';
       const copy = document.createElement('div');
       const name = document.createElement('strong');
-      name.textContent = device ? displayName(device) : participant.clientId;
+      name.textContent = device ? distinctName(device) : participant.clientId;
       const detail = document.createElement('small');
-      detail.textContent = `${participant.clientId} · ${participant.syncStatus}`;
+      detail.textContent = participant.errorCode || participant.clientId;
       copy.append(name, detail);
       const status = document.createElement('span');
-      status.className = `console-status status-${participant.online && participant.syncStatus === 'applied' ? 'playing' : 'unknown'}`;
-      status.textContent = participant.online ? participant.syncStatus : i18n('offline', '离线');
+      const issue = memberStatus(participant, snapshot);
+      status.className = `console-status status-${issue ? 'unknown' : 'playing'}`;
+      status.textContent = issue || i18n('Synced','已同步');
       row.append(copy, status);
       participants.append(row);
     });
@@ -1193,6 +1204,7 @@
       || `broadcast-intent:${clientId}:${Date.now()}:${Math.random().toString(16).slice(2)}`
     );
     localStorage.setItem(intentKey, intentId);
+    const names = new Map(playerDevices().map(device => [device.clientId,distinctName(device)]));
     const response = await state.client.request('broadcast.start', {
       playbackContextId: state.selectedContextId,
       intentId,
@@ -1201,6 +1213,7 @@
     localStorage.removeItem(intentKey);
     if (sourceContext !== state.selectedContextId || closedGroups.has(response.payload.broadcastId)) return;
     state.skippedBroadcast = {
+      names,
       broadcastId: response.payload.broadcastId,
       clientIds: response.payload.skippedClientIds || [],
     };
@@ -1575,6 +1588,7 @@
             sourceControlVersion: state.activeBroadcast?.sourceControlVersion ?? null,
             sourceQueueRevision: state.activeBroadcast?.sourceQueueRevision ?? null,
             broadcastBusy: state.broadcastBusy,
+            participantStates: state.participantStates,
             handoffId: state.handoff?.handoffId || null,
             handoffStatus: state.handoff?.status || null,
             devices: state.devices.map((device) => ({

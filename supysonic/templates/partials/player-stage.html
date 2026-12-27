@@ -13,8 +13,12 @@
         <button id="strict-retry-connection" type="button" class="btn" hidden data-i18n-en="Retry connection" data-i18n-zh="重试连接">Retry connection</button>
         <button id="exit-vinyl" class="btn" hidden>{{ tr('Exit','退出全屏') }}</button>
       </div>
-      <span class="art stage-cover" id="stage-cover">{{ icon('music-note-beamed') }}</span>
-      <div class="w-100"><h2 id="strict-now-playing"></h2><div class="console-muted" id="stage-artist"></div></div>
+      <div class="stage-sleeve"><span class="art stage-cover" id="stage-cover">{{ icon('music-note-beamed') }}</span></div>
+      <div class="stage-title w-100">
+        <small class="vinyl-label">{{ tr('Now playing','正在播放') }}</small>
+        <h2 id="strict-now-playing"></h2>
+        <div class="console-muted" id="stage-artist"></div>
+      </div>
       <audio id="strict-player-audio" preload="metadata"></audio>
       <div class="stage-progress">
         <input class="form-range" type="range" id="strict-progress" min="0" max="1000" value="0" aria-label="Position" data-i18n-en="Position" data-i18n-zh="播放进度" data-i18n-attr="aria-label">

@@ -11,49 +11,23 @@
 {% block title %}Login · Emosonic Server{% endblock %}
 {% block document_title_en %}Login · Emosonic Server{% endblock %}
 {% block document_title_zh %}登录 · Emosonic Server{% endblock %}
-{% block page_title %}<span data-i18n-en="Sign in" data-i18n-zh="登录">Sign in</span>{% endblock %}
-{% block page_subtitle %}<span data-i18n-en="Sign in to access playback control, queue tools, and account features for this Emosonic workspace." data-i18n-zh="登录以进入 Emosonic 工作空间，使用播放控制、队列工具及账号功能。">Sign in to access playback control, queue tools, and account features for this Emosonic workspace.</span>{% endblock %}
 {% block body %}
-<div class="console-auth-shell col-md-8 offset-md-2 col-sm-10 offset-sm-1 my-5">
-  <div class="card console-auth-card">
-    <div class="card-header"><span data-i18n-en="Sign in to Emosonic Server" data-i18n-zh="登录 Emosonic Server">Sign in to Emosonic Server</span></div>
-    <div class="card-body">
-
-      <form method="post">
-        <div class="input-group mb-3">
-          <span class="input-group-text" id="username">
-            <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" fill="currentColor" class="bi bi-person" aria-label="Username" viewBox="0 0 16 16">
-              <path d="M8 8a3 3 0 1 0 0-6 3 3 0 0 0 0 6m2-3a2 2 0 1 1-4 0 2 2 0 0 1 4 0m4 8c0 1-1 1-1 1H3s-1 0-1-1 1-4 6-4 6 3 6 4m-1-.004c-.001-.246-.154-.986-.832-1.664C11.516 10.68 10.289 10 8 10s-3.516.68-4.168 1.332c-.678.678-.83 1.418-.832 1.664z"/>
-            </svg>
-          </span>
-          <input type="text" class="form-control" id="user" name="user" value="{{ request.form.user }}" placeholder="Username" aria-label="Username" aria-describedby="username" data-i18n-en="Username" data-i18n-zh="用户名" data-i18n-attr="placeholder, aria-label">
-        </div>
-        <div class="input-group mb-3">
-          <span class="input-group-text" id="password-label">
-            <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" fill="currentColor" class="bi bi-person-lock" aria-label="Password" viewBox="0 0 16 16">
-                <path d="M8 1a2 2 0 0 1 2 2v4H6V3a2 2 0 0 1 2-2m3 6V3a3 3 0 0 0-6 0v4a2 2 0 0 0-2 2v5a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2M5 8h6a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1"/>
-            </svg>
-          </span>
-          <input type="password" class="form-control" id="password" name="password" autocomplete="current-password" placeholder="Password" aria-label="Password" aria-describedby="password-label" data-i18n-en="Password" data-i18n-zh="密码" data-i18n-attr="placeholder, aria-label">
-        </div>
-        <div class="text-end">
-          <button type="submit" class="btn btn-primary px-5">
-            <span class="pe-1">
-              <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" class="bi bi-box-arrow-in-right bi-va-fix" aria-hidden="true" viewBox="0 0 16 16">
-                <path fill-rule="evenodd" d="M6 3.5a.5.5 0 0 1 .5-.5h8a.5.5 0 0 1 .5.5v9a.5.5 0 0 1-.5.5h-8a.5.5 0 0 1-.5-.5v-2a.5.5 0 0 0-1 0v2A1.5 1.5 0 0 0 6.5 14h8a1.5 1.5 0 0 0 1.5-1.5v-9A1.5 1.5 0 0 0 14.5 2h-8A1.5 1.5 0 0 0 5 3.5v2a.5.5 0 0 0 1 0z"/>
-                <path fill-rule="evenodd" d="M11.854 8.354a.5.5 0 0 0 0-.708l-3-3a.5.5 0 1 0-.708.708L10.293 7.5H1.5a.5.5 0 0 0 0 1h8.793l-2.147 2.146a.5.5 0 0 0 .708.708z"/>
-              </svg>
-            </span>
-             <span data-i18n-en="Log in" data-i18n-zh="登录">Log in</span></button>
-        </div>
-      </form>
-      {% if allow_user_registration %}
-      <div class="mt-4 pt-3 border-top text-center">
-        <span class="text-body-secondary" data-i18n-en="Need an account?" data-i18n-zh="还没有账号？">Need an account?</span>
-        <a href="{{ url_for('frontend.register', returnUrl=request.args.get('returnUrl')) }}" class="btn btn-link"><span data-i18n-en="Create account" data-i18n-zh="注册账号">Create account</span></a>
-      </div>
-      {% endif %}
-    </div>
+<form class="login-form" method="post">
+  <h1>{{ tr('Welcome back','欢迎回来') }}</h1>
+  <div>
+    <label for="user">{{ tr('Username','用户名') }}</label>
+    <input class="form-control" id="user" name="user" autocomplete="username" value="{{ request.form.user }}" required>
   </div>
-</div>
+  <div>
+    <label for="password">{{ tr('Password','密码') }}</label>
+    <input class="form-control" id="password" name="password" type="password" autocomplete="current-password" required>
+  </div>
+  <button type="submit" class="btn btn-primary">{{ tr('Log in','登录') }}</button>
+</form>
+{% if allow_user_registration %}
+  <div class="row-actions">
+    <span class="console-muted">{{ tr('Need an account?','还没有账号？') }}</span>
+    <a href="{{ url_for('frontend.register', returnUrl=request.args.get('returnUrl')) }}">{{ tr('Create account','注册账号') }}</a>
+  </div>
+{% endif %}
 {% endblock %}

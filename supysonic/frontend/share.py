@@ -5,12 +5,12 @@
 
 import secrets
 import uuid
-from os.path import abspath
+from os.path import abspath, isfile
 
-from flask import Blueprint, abort, flash, jsonify, redirect, render_template, request, send_file, url_for
+from flask import Blueprint, Response, abort, flash, jsonify, redirect, render_template, request, send_file, url_for
 
-from ..api.media import _get_cover_path
-from ..db import Album, Artist, SharedTrackLink, Track
+from ..api.media import _cover_from_collection, _cover_from_track
+from ..db import Album, Artist, Image as _CoverImage, SharedTrackLink, Track
 from . import frontend
 
 
@@ -79,15 +79,23 @@ def shared_track_stream(token):
 
 
 @share.route("/share/track/<token>/cover/<eid>")
-def shared_track_cover(token, eid):
+def shared_track_cover(token: str, eid: str) -> Response:
     track = getSharedTrack(token).track
     if eid != (str(track.id) if track.has_art else f"al-{track.album_id}"):
         abort(404)
-    try:
-        cover_path = _get_cover_path(eid)
-    except Exception:
+    # Resolve only the linked track or its own album. A guest GET must not
+    # clean up missing image records or select a different entity by ID.
+    if track.has_art:
+        cover_path = _cover_from_track(track)
+    else:
+        image = _CoverImage.get_or_none(image_type="album", related_id=str(track.album_id))
+        cover_path = (image.path if image and isfile(image.path)
+                      else _cover_from_collection(track.folder, extract=False))
+    if not cover_path or not isfile(cover_path):
         abort(404)
-    return send_file(cover_path)
+    response = send_file(abspath(cover_path))
+    response.cache_control.no_store = True
+    return response
 
 
 @frontend.post("/track/<tid>/share")

@@ -1,3 +1,24 @@
 {% macro tr(en, zh) -%}<span data-i18n-en="{{ en }}" data-i18n-zh="{{ zh }}">{{ en }}</span>{%- endmacro %}
+{% macro flash_text(message) -%}
+  {% set translations = {
+    'Missing artist name': '请填写艺人名称。',
+    'Artist and album names must be 256 characters or less': '艺人名和专辑名各不能超过 256 个字符。',
+    'Provide an album name or at least one track title': '请填写专辑名或至少一首歌曲的名称。',
+    'Music request saved. A similar pending request already exists.': '已保存点歌请求。另有相似的请求正在等待处理。',
+    'Music request saved.': '已保存点歌请求。',
+    'Unknown music request': '找不到这条点歌请求。',
+    'You are not allowed to delete this music request': '你无权删除这条点歌请求。',
+    'Music request deleted.': '已删除点歌请求。',
+    'You are not allowed to update music request status': '你无权修改点歌状态。',
+    'Invalid music request status': '无效的点歌状态。',
+    'Music request status updated.': '已更新点歌状态。',
+    'review task confirmed': '已确认审阅任务。',
+    'review task dismissed': '已忽略审阅任务。',
+    'review task reopened': '已重新打开审阅任务。',
+    'Review task album not found': '找不到该审阅任务的专辑。',
+    'Review failed': '审阅操作未完成，请核对任务状态后重试。'
+  } %}
+  {{ tr(message,translations[message]) if message in translations else message }}
+{%- endmacro %}
 {% macro icon(name) -%}<span aria-hidden="true" class="app-icon" style="--icon:url('{{ url_for('static', filename='vendor/icons/' ~ name ~ '.svg') }}')"></span>{%- endmacro %}
 {% macro csrf() -%}<input type="hidden" name="_csrf" value="{{ web_csrf }}">{%- endmacro %}

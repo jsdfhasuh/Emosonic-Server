@@ -42,7 +42,7 @@ button,input,select,textarea {font:inherit}
   --bs-btn-hover-color:var(--console-text);--bs-btn-hover-border-color:var(--console-border-strong);
   --bs-btn-active-color:var(--ink);--bs-btn-active-bg:var(--console-brand-soft);--bs-btn-active-border-color:var(--console-border);
   --bs-btn-disabled-bg:var(--side);--bs-btn-disabled-border-color:var(--console-border);--bs-btn-disabled-color:var(--console-muted);
-  display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:36px
+  display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:var(--button-height,36px)
 }
 .btn.btn-primary,.btn.btn-dark,.btn.btn-success {
   --bs-btn-bg:var(--console-brand);--bs-btn-color:var(--button-text);
@@ -110,11 +110,19 @@ kbd {background:var(--console-bg);border:1px solid var(--console-border);color:v
 .console-section-spacer {margin-bottom:18px}
 .console-main footer {color:var(--console-muted);font-size:11px;margin:40px 0 10px;text-align:right}
 .toast-container {bottom:0}
-.auth-shell {display:grid;grid-template-columns:1fr 1.35fr;align-items:center;max-width:1024px;margin:auto;padding:24px;gap:32px}
-.auth-shell .console-main {margin:0;padding:0}
-.auth-brand {display:grid;justify-content:center;gap:20px}
-.auth-brand .app-brand {font-size:28px}
-.auth-brand .app-brand b {width:62px;height:62px;font-size:24px;border-radius:18px}
+.auth-shell {display:grid;place-items:center;padding:24px;background:var(--console-bg)}
+.auth-panel {display:grid;grid-template-columns:minmax(0,1.05fr) minmax(0,.95fr);width:min(860px,100%);min-height:480px;overflow:hidden;border:1px solid var(--console-border-strong);border-radius:26px;background:var(--console-surface);box-shadow:0 32px 80px #0003}
+.auth-panel .console-main {display:flex;flex-direction:column;justify-content:center;gap:16px;min-width:0;margin:0;padding:40px 36px}
+.auth-brand {padding:36px;display:flex;flex-direction:column;justify-content:space-between;color:#f4f6fb;background:radial-gradient(360px 280px at 80% 85%,#7c8cff6b,transparent 68%),linear-gradient(145deg,#101526,#1a2142)}
+.auth-brand .app-brand {padding:0;color:#fff}
+.auth-brand h2 {margin:0 0 12px;line-height:1.18;font-size:32px;font-weight:750}
+.auth-brand .app-brand small,.auth-brand p {max-width:300px;color:#f4f6fbbf}
+.auth-brand>small {color:#f4f6fb99}
+.auth-panel .preferences {flex-wrap:wrap;justify-content:space-between;gap:6px}
+.login-form {display:grid;gap:16px}
+.login-form h1 {margin:0;font-size:26px;font-weight:750}
+.login-form label {display:block;color:var(--console-muted);font-size:13px;margin-bottom:6px}
+.login-form input,.login-form button[type=submit] {width:100%;min-height:44px}
 .console-auth-shell,.console-auth-shell>div {width:100%;margin:0!important}
 .mobile-only {display:none!important}
 @media(min-width:781px) {
@@ -124,6 +132,7 @@ kbd {background:var(--console-bg);border:1px solid var(--console-border);color:v
   .console-main {padding:20px}
 }
 @media(max-width:780px) {
+  :root {--button-height:44px}
   .mobile-only {display:flex!important}
   .app-side {width:min(310px,90vw)!important;padding-bottom:calc(16px + env(safe-area-inset-bottom))}
   .app-bar {padding:6px 14px;border-bottom:1px solid var(--console-border);background:var(--side)}
@@ -142,10 +151,10 @@ kbd {background:var(--console-bg);border:1px solid var(--console-border);color:v
   .app-nav .nav-link,.sub-links a,.spaces a {display:flex;align-items:center}
   .spaces a {justify-content:center}
   .toast-container {bottom:calc(66px + env(safe-area-inset-bottom))}
-  .auth-shell {grid-template-columns:minmax(0,1fr);align-content:center;gap:12px;padding:18px}
-  .auth-shell main {grid-row:1}
-  .auth-brand .app-brand {display:none}
-  .auth-brand {display:flex}
+  .auth-shell {grid-template-columns:minmax(0,1fr);padding:18px}
+  .auth-panel {grid-template-columns:minmax(0,1fr);max-width:440px;min-height:0}
+  .auth-panel .console-main {padding:30px 22px}
+  .auth-brand {display:none}
   .card {--bs-card-spacer-x:14px;--bs-card-spacer-y:14px}
   .table-responsive td:last-child {min-width:130px}
 }

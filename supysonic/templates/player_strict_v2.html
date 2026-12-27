@@ -90,6 +90,7 @@
     processedCommands: new Set(),
     contextSnapshots: new Map(),
     localMediaHandshakeGeneration: null,
+    offlineSelection: null,
     appliedControlVersions: new Map(),
     controlLeases: new Map(),
     controlTail: null,
@@ -115,6 +116,16 @@
   };
 
   function text(id, value) { document.getElementById(id).textContent = value; }
+  function renderConnection(connection) {
+    const label = document.getElementById('stage-network');
+    const [en,zh] = connection === 'ready' ? ['','']
+      : connection === 'protocol_error' ? ['Connection error','实时连接异常']
+      : ['disconnected','offline'].includes(connection) ? ['Disconnected','实时连接已断开']
+      : ['Connecting…','正在连接…'];
+    label.dataset.i18nEn = en;
+    label.dataset.i18nZh = zh;
+    label.textContent = window.i18nText?.(en,zh) ?? en;
+  }
   function formatMs(value) {
     const seconds = Math.max(0, Math.floor((Number(value) || 0) / 1000));
     return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
@@ -135,7 +146,11 @@
     element.classList.remove('d-none');
     log(message, 'error');
   }
-  function clearError() { document.getElementById('strict-player-error').classList.add('d-none'); }
+  function clearError() {
+    const error = document.getElementById('strict-player-error');
+    error.classList.add('d-none');
+    error.textContent = '';
+  }
   function updateCapabilityUi() {
     const ready = state.client && state.client.state === 'ready';
     const followEnabled = ready
@@ -222,6 +237,7 @@
   }
   function setContextId(value) {
     if (state.contextId !== (value || null)) {
+      state.offlineSelection = null;
       state.controlLeases.clear();
       state.controlTail = null;
     }
@@ -350,7 +366,21 @@
         && !state.followingContextId && !state.broadcastExecution) {
         await createContext();
       } else if (syncContext && state.contextId && !state.followingContextId && !state.broadcastExecution) {
-        await syncAuthorityQueue();
+        if (selection && state.client.state !== 'ready') {
+          state.offlineSelection = selection;
+        } else {
+          const generation = state.client.bootstrapGeneration;
+          try {
+            await syncAuthorityQueue();
+          } catch (error) {
+            if (!selection || state.localSelection !== selection
+                || generation === state.client.bootstrapGeneration) throw error;
+            // A lost status read is different from a selection not yet sent.
+            // Verify it on reconnect, never issue the same write again.
+            log(error.message,'warning');
+            state.offlineSelection = {...selection, interrupted:true};
+          }
+        }
       }
     } finally {
       if (state.localSelection === selection) state.localSelection = null;
@@ -361,7 +391,7 @@
 
   async function sendFeedback(playbackContextId = null, terminal = null, restoring = false) {
     if (state.followingContextId || (state.followStarting && !restoring)) return;
-    if (state.localSelection && !terminal && !restoring) return;
+    if ((state.localSelection || state.offlineSelection) && !terminal && !restoring) return;
     if (terminal?.isCurrent && !terminal.isCurrent()) return;
     if (!restoring && handoffBusy()) return;
     if (typeof playbackContextId !== 'string') {
@@ -495,7 +525,7 @@
   }
 
   async function syncAuthorityQueue(retry = true, proposed = null) {
-    await ensureContext();
+    if (!state.contextId) await ensureContext();
     if (!state.contextId) return;
     if (proposed && !currentTarget(proposed.guard)) throw new Error('Playback target changed');
     const queue = proposed?.queueSongIds || state.queue;
@@ -518,7 +548,10 @@
     };
     if (cursor.controlVersion) payload.baseControlVersion = cursor.controlVersion;
     try {
+      const selection = !proposed && state.localSelection;
       await state.client.request('queue.context.sync', payload);
+      if (selection) selection.accepted = true;
+      if (state.client.state !== 'ready') throw new Error('Connection lost after queue sync');
       return await state.client.refreshContext(payload.playbackContextId);
     } catch (error) {
       if (retry && error.code === 'stale_version') {
@@ -585,6 +618,55 @@
     renderQueue();
   }
 
+  async function reconcileLocalSelection(context, deviceStates) {
+    const selected = state.offlineSelection;
+    state.offlineSelection = null;
+    // A disconnected player may advance locally. Never replay its selection
+    // over another owner, a newer queue, or an intervening remote command.
+    const generation = state.client.bootstrapGeneration;
+    const canReconcile = snapshot => lock.acquired && state.client.state === 'ready'
+      && state.client.bootstrapGeneration === generation && state.client.userName === bootstrap.userName
+      && state.followLeaseKnown && !followBusy() && !state.handoffRecord && !handoffBusy()
+      && !state.activeBroadcastId && !state.pendingBroadcast && !state.controlLeases.size
+      && keepLocalMediaDuringHandshake(snapshot) && state.client.isCurrentContextSnapshot(snapshot);
+    if (!canReconcile(context) || audio.error || !playbackMediaMatches(selected)) return;
+    const id = context.playbackContextId;
+    if (selected.interrupted) {
+      if (!selected.accepted || selected.playbackContextId !== id || selected.epoch !== context.epoch
+          || selected.queueRevision + 1 !== context.queueRevision || !sameQueue(selected,context)
+          || selected.controlVersion + 1 !== context.controlVersion || context.trackId !== audio.dataset.trackId) {
+        showError(i18nText('Queue not confirmed. Check the player.','队列结果待核对，请检查播放器。'));
+        return;
+      }
+      state.appliedControlVersions.set(id,context.controlVersion);
+      return reportFeedback(id);
+    }
+    if (selected.playbackContextId !== id || selected.epoch !== context.epoch
+        || selected.queueRevision !== context.queueRevision || selected.controlVersion !== context.controlVersion
+        || state.appliedControlVersions.get(id) !== context.controlVersion
+        || api.stableStringify(selected.queueSongIds) !== api.stableStringify(context.queueSongIds)) {
+      return applyContext(context, deviceStates);
+    }
+    if (!sameQueue(selected, context)) {
+      state.localSelection = selected;
+      try {
+        const response = await syncAuthorityQueue(false);
+        const updated = response.payload.playbackContext;
+        // The new connection has no device observation yet. Only acknowledge
+        // our own accepted queue change, verified against the actual media.
+        if (!canReconcile(updated) || updated.epoch !== selected.epoch
+            || updated.queueRevision !== selected.queueRevision + 1 || !sameQueue(selected, updated)
+            || updated.controlVersion !== selected.controlVersion + 1 || updated.playbackContextId !== id
+            || state.localSelection !== selected
+            || !playbackMediaMatches(updated) || audio.error || audio.dataset.trackId !== updated.trackId) return;
+        state.appliedControlVersions.set(id, updated.controlVersion);
+      } finally {
+        if (state.localSelection === selected) state.localSelection = null;
+      }
+    }
+    await reportFeedback(id);
+  }
+
   async function restoreContext() {
     if (!state.contextId) return;
     try {
@@ -605,6 +687,7 @@
             && state.client.isCurrentContextSnapshot(context)) await reportFeedback();
         return;
       }
+      if (state.offlineSelection) return await reconcileLocalSelection(context, response.payload.deviceStates);
       if (!state.followingContextId && !keepLocalMediaDuringHandshake(context)) await applyContext(context);
     } catch (error) {
       if (['not_found', 'context_closed'].includes(error.code)) {
@@ -615,15 +698,16 @@
     }
   }
 
-  function replacingQueue(id) {
-    return Array.from(state.controlLeases.values()).some(lease => lease.replacing
-      && lease.contextId === id && lease.generation === state.client.bootstrapGeneration);
+  function executingControl(context) {
+    return Array.from(state.controlLeases.values()).some(lease => lease.executing
+      && lease.contextId === context?.playbackContextId && lease.generation === state.client.bootstrapGeneration
+      && (lease.replacing || context.controlVersion <= lease.version));
   }
 
   async function applyContext(context, deviceStates = []) {
-    // Until the player reports execution, a status fetch still returns the
-    // previous queue. Reloading that source would abort the pending play().
-    if (replacingQueue(context?.playbackContextId)) return;
+    // The command echo carries the previous transport state until this
+    // authority reports actual execution. Don't pause or reload that media.
+    if (executingControl(context)) return;
     if (!lock.acquired || (state.editing && context?.playbackContextId === state.editing.id)) return;
     if (followBusy() || handoffBusy() || state.broadcastExecution || state.pendingBroadcast) return;
     if (!context || typeof context.playbackContextId !== 'string') return;
@@ -671,7 +755,7 @@
       return;
     }
     await ensureMeta(context.queueSongIds);
-    if (!lock.acquired || state.editing || replacingQueue(expectedContextId)
+    if (!lock.acquired || state.editing || executingControl(context)
         || handoffBusy() || state.broadcastExecution || state.pendingBroadcast) return;
     if (followBusy() || state.contextId !== expectedContextId) return;
     if (snapshot) {
@@ -913,9 +997,7 @@
       const position = fact.positionMs + Math.floor(elapsed * fact.playbackRate);
       const seek = !playing || audio.paused || Math.abs(currentPositionMs() - position) > 1500;
       loadRequiredCurrent(position, seek, current);
-      if (audio.readyState < 2) await waitForPlayback(delivery, 8000, 'canplay');
-      if (!current()) return;
-      if (audio.seeking) await waitForPlayback(delivery, 8000, 'seeked');
+      await waitForMirrorMedia(delivery, current);
       if (!current()) return;
       if (!playbackMediaMatches(context) || audio.error || (seek && Math.abs(currentPositionMs() - position) > 1000)) {
         throw new Error('跟播曲目加载或定位失败');
@@ -1139,7 +1221,7 @@
     const generation = client.bootstrapGeneration;
     const receivedAt = client.monotonicNow();
     const previous = state.controlTail;
-    const lease = { generation, contextId: payload.playbackContextId };
+    const lease = { generation, contextId: payload.playbackContextId, version: commandControlVersion };
     let release;
     lease.done = new Promise((resolve) => { release = resolve; });
     state.controlTail = lease;
@@ -1190,6 +1272,7 @@
           positionMs += Math.floor(lateMs * audio.playbackRate);
         }
       }
+      lease.executing = true;
       if (message.action === 'queue.playItem') {
         lease.replacing = true;
         state.queue = payload.queueSongIds.slice();
@@ -1692,6 +1775,17 @@
     prepared.readySent = ready;
     log(`handoff_ready handoffId=${prepared.handoffId} ready=${ready} code=${errorCode || 'none'}`);
     return state.client.request('playback.ready', handoffReadyPayload(prepared, ready, errorCode));
+  }
+
+  async function waitForMirrorMedia(delivery, current) {
+    // Firefox can fire seeked before decoded data is available at the new
+    // position. A canplay event from before the seek isn't proof either.
+    const deadline = state.client.monotonicNow() + 8000;
+    while (current() && (audio.seeking || audio.readyState < 2)) {
+      const remaining = deadline - state.client.monotonicNow();
+      if (audio.error || remaining <= 0) throw new Error('media_load_failed');
+      await waitForPlayback(delivery, remaining, audio.seeking ? 'seeked' : 'canplay');
+    }
   }
 
   function waitForPlayback(prepared, delay, mediaEvent = null) {
@@ -2253,9 +2347,7 @@
       state.index = snapshot.currentIndex;
       if (!playing) audio.pause();
       loadRequiredCurrent(position, true, current);
-      if (audio.readyState < 2) await waitForPlayback(delivery, 8000, 'canplay');
-      if (!current()) return;
-      if (audio.seeking) await waitForPlayback(delivery, 8000, 'seeked');
+      await waitForMirrorMedia(delivery, current);
       if (!current()) return;
       checkClock();
       if (!playbackMediaMatches(snapshot) || audio.error) throw new Error('群播媒体未就绪');
@@ -2746,7 +2838,7 @@
         const unavailable = document.getElementById('strict-core-unavailable');
         if (unavailable && connectionState === 'ready') unavailable.hidden = true;
         text('strict-connection-state', connectionState);
-        text('stage-network', connectionState === 'ready' ? '' : connectionState);
+        renderConnection(connectionState);
         if (connectionState !== 'ready') {
           state.restored = null;
           window.dispatchEvent?.(new Event('emosonic:owner'));

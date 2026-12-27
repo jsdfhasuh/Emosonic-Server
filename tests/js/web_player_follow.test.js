@@ -75,6 +75,25 @@ async function setup(t, extra = {}) {
   return { ...page, options, click, node, start, stop, pushFact: push, stopSnapshots, updateCount, updates };
 }
 
+test('follow waits for media decoded after seeked, without leaving its lease', async t => {
+  const p = await setup(t);
+  await p.start();
+  p.audio.seeking = true;
+  await p.pushFact({positionMs:13000});
+  p.audio.readyState = 1;
+  p.audio.seeking = false;
+  p.audio.dispatch('seeked');
+  await p.flush();
+  assert.equal(p.snapshot().followLeasePhase,'active');
+  p.audio.readyState = 4;
+  p.audio.dispatch('canplay');
+  await p.flush();
+  assert.equal(p.audio.paused,false);
+  assert.equal(p.audio.currentTime,14.05);
+  assert.equal(p.snapshot().followingContextId,'source');
+  assert.deepEqual(p.stopSnapshots,[]);
+});
+
 test('follow-only negotiation, rate, sampled position, local controls and restore before stop', async t => {
   const p = await setup(t);
   assert.equal(p.client.registration.capabilities.effectiveAtPlayback, true);

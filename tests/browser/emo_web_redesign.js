@@ -74,6 +74,167 @@ async function snap(page, name) {
   }
 }
 
+async function dragPosition(page,selector,ratio) {
+  const range = page.locator(selector);
+  await range.scrollIntoViewIfNeeded();
+  const {x,y,width,height} = await range.boundingBox();
+  const point = fraction => x + 8 + (width-16)*fraction;
+  await page.mouse.move(point(Number(await range.inputValue())/1000),y+height/2);
+  await page.mouse.down();
+  await page.mouse.move(point(ratio),y+height/2,{steps:8});
+  const target = Number(await range.inputValue());
+  await page.waitForTimeout(650);
+  assert.equal(Number(await range.inputValue()),target);
+  await page.mouse.up();
+  return target * 95 / 1000;
+}
+
+async function verifyContinuity(home,player,control,playerId) {
+  await home.goto(base+'/playlist');
+  const row = home.locator('main .song-row').filter({hasText:'Playback continuity'});
+  await row.locator('[data-play=playPlaylist]').click();
+  await player.waitForFunction(()=>document.querySelectorAll('#strict-player-queue li').length === 3
+    && document.querySelector('audio').currentTime > 0 && document.querySelector('audio').duration === 4);
+  const version = await player.evaluate(()=>{
+    const audio = document.querySelector('audio');
+    window.naturalLoads = 0;
+    audio.addEventListener('loadstart',()=>window.naturalLoads++);
+    window.__emoStrictV2Acceptance.disconnectTransport();
+    return emoPlayer.capture().queue;
+  });
+  await player.waitForFunction(()=>!emoPlayer.ready() && emoPlayer.capture().index===1
+    && !document.querySelector('audio').paused && document.querySelector('audio').currentTime>0);
+  await player.evaluate(()=>scrollTo(0,0));
+  const visible = await player.locator('#strict-pause').evaluate(btn=>{
+    const r = btn.getBoundingClientRect();
+    return r.bottom < document.querySelector('.bottom-nav').getBoundingClientRect().top
+      && btn.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));
+  });
+  assert.ok(visible);
+  assert.equal(await player.locator('#stage-network').textContent(),'实时连接已断开');
+  if (output) await player.screenshot({path:path.join(output,'player-offline-long-title.png')});
+  await player.locator('#show-vinyl').click();
+  const cover = await player.locator('#stage-cover').boundingBox();
+  assert.equal(cover.width,cover.height);
+  await player.keyboard.press('Escape');
+  await player.locator('#exit-vinyl').waitFor({state:'hidden'});
+  await player.evaluate(()=>window.__emoStrictV2Acceptance.reconnectTransport());
+  await player.waitForFunction(()=>emoPlayer.ready());
+  await home.waitForFunction(async id=>{
+    const result = await emoMusic.read(document.body.dataset.summary);
+    return result.devices.some(d=>d.clientId===id && d.state==='playing' && d.title.startsWith('自然切歌 2'));
+  },playerId,{polling:500});
+  await control.goto(base+'/control');
+  await control.locator('#mixer-devices [data-client-id="'+playerId+'"] .open-player').click();
+  await control.waitForFunction(()=>document.querySelector('#strict-now-title').textContent.startsWith('自然切歌 2')
+    && document.querySelector('#strict-selected-state').dataset.state==='playing'
+    && document.querySelector('#strict-selected-state').textContent==='正在播放');
+  assert.deepEqual(await player.evaluate(()=>[naturalLoads,emoPlayer.capture().index,emoPlayer.capture().queue,
+    document.querySelectorAll('#strict-player-queue li').length,document.querySelector('#strict-player-error').textContent]),
+    [1,1,version+1,3,'']);
+  for (const width of [320,390,780,781,1024,1120,1121,1440]) {
+    await control.setViewportSize({width,height:width<=780?844:900});
+    await control.evaluate(()=>scrollTo(0,0));
+    const layout = await control.evaluate(()=>{
+      const play = document.querySelector('[data-control="player.play"]').getBoundingClientRect();
+      const panel = document.querySelector('.strict-context-panel');
+      return [document.documentElement.scrollWidth-innerWidth,panel.scrollWidth-panel.clientWidth,play.bottom];
+    });
+    log({width,precision:layout});
+    assert.deepEqual(layout.slice(0,2),[0,0]);
+    assert.ok(layout[2]>0 && layout[2] < (width<=780?780:900));
+  }
+  const verify = async (target,paused) => {
+    await player.bringToFront();
+    await player.waitForFunction(({target,paused})=>{
+      const a = document.querySelector('audio');
+      return !a.seeking && a.paused===paused && Math.abs(a.currentTime-target)<1.5;
+    },{target,paused},{polling:50,timeout:5000}).catch(async error=>{
+      log({seekFailure:await player.locator('audio').evaluate(a=>[a.currentTime,a.paused]),
+        control:await control.evaluate(()=>window.__emoStrictV2Acceptance.snapshot()),error:await control.locator('#strict-control-error').textContent()});
+      throw error;
+    });
+    const time = () => player.locator('audio').evaluate(a=>a.currentTime);
+    const start = await time();
+    await player.waitForTimeout(1300);
+    const [end,isPaused] = await player.locator('audio').evaluate(a=>[a.currentTime,a.paused]);
+    const badge = control.locator('#strict-selected-state');
+    const remoteState = await badge.getAttribute('data-state');
+    assert.equal(await badge.textContent(),paused ? '已暂停' : '正在播放');
+    log({seekTarget:target,paused,start,end,isPaused,remoteState});
+    assert.equal(isPaused,paused);
+    assert.ok(paused ? Math.abs(end-start)<.1 : end>start+.7);
+    assert.equal(remoteState,paused ? 'paused':'playing');
+  };
+  await verify(await dragPosition(control,'#remote-position',.54),false);
+  await control.bringToFront();
+  const before = await player.locator('audio').evaluate(a=>a.currentTime);
+  await control.locator('#strict-seek-forward').click();
+  await verify(before+15,false);
+  await verify(await dragPosition(player,'#strict-progress',.24),false);
+  await player.locator('#strict-pause').click();
+  await control.waitForFunction(()=>document.querySelector('#strict-selected-state').dataset.state==='paused'
+    && document.querySelector('#strict-selected-state').textContent==='已暂停');
+  await verify(await dragPosition(control,'#remote-position',.42),true);
+  assert.equal(await player.evaluate(()=>naturalLoads),1);
+  await player.locator('#strict-next').click();
+  await control.waitForFunction(()=>document.querySelector('#strict-now-title').textContent==='自然切歌 3'
+    && document.querySelector('#strict-selected-state').dataset.state==='playing'
+    && document.querySelector('#strict-selected-state').textContent==='正在播放');
+  // Lose the transport after the authoritative write but before its status read.
+  await player.evaluate(()=>{
+    const api = window.EmoStrictV2.StrictV2Client.prototype;
+    const request = api.request;
+    window.localWrites = 0;
+    api.request = async function (action,...args) {
+      const result = await request.call(this,action,...args);
+      if (action==='queue.context.sync' && ++window.localWrites===1) {
+        window.__emoStrictV2Acceptance.disconnectTransport();
+      }
+      return result;
+    };
+    window.restoreRequest = () => { api.request = request; };
+  });
+  await player.locator('#strict-prev').click();
+  await player.waitForFunction(()=>localWrites===1 && !emoPlayer.ready());
+  await player.evaluate(()=>window.__emoStrictV2Acceptance.reconnectTransport());
+  await player.waitForFunction(()=>emoPlayer.ready() && !document.querySelector('audio').paused);
+  await control.waitForFunction(()=>document.querySelector('#strict-now-title').textContent.startsWith('自然切歌 2')
+    && document.querySelector('#strict-selected-state').dataset.state==='playing');
+  assert.deepEqual(await player.evaluate(()=>{
+    window.restoreRequest();
+    return [localWrites,naturalLoads,emoPlayer.capture().index,emoPlayer.capture().queue,
+      document.querySelector('#strict-player-error').textContent];
+  }),[1,3,1,version+3,'']);
+  log({acceptedSelectionRestoredOnce:true});
+  log({naturalAdvance:true,reconnectWithoutReload:true,remoteAndLocalSeek:true});
+}
+
+async function verifyChineseForms(page) {
+  const submit = async (button,expected) => {
+    await Promise.all([page.waitForNavigation({waitUntil:'load'}),button.click()]);
+    assert.match(await page.locator('main .alert').first().innerText(),expected);
+  };
+  await page.goto(base+'/music-requests?status=pending');
+  const form = page.locator('main form:has(#artist-name)');
+  const send = form.locator('button[type=submit]');
+  await form.locator('#artist-name').fill('测试歌手');
+  await form.locator('[name=note]').fill('保留备注');
+  await submit(send,/请填写专辑名/);
+  assert.equal(await form.locator('[name=note]').inputValue(),'保留备注');
+  await form.locator('[name=album_name]').fill('测试专辑');
+  await submit(send,/已保存点歌请求/);
+  assert.equal(new URL(page.url()).searchParams.get('status'),'pending');
+  for (const [status,action,message] of [
+    ['pending','dismiss',/已忽略审阅任务/],['dismissed','reopen',/已重新打开审阅任务/]
+  ]) {
+    await page.goto(base+'/metadata?tab=inbox&status='+status);
+    await submit(page.locator('main form[action$="/'+action+'"] button').first(),message);
+    assert.equal(new URL(page.url()).searchParams.get('status'),status);
+  }
+  log({chineseRequestsAndReviews:true});
+}
+
 async function run(browser) {
   const home = await account(browser,'alice','Alic3');
   const context = home.context();
@@ -106,7 +267,11 @@ async function run(browser) {
   await home.locator('.alert .btn-close').first().click();
   await home.locator('#music-notice').evaluate(node=>node.replaceChildren());
   await smart.click();
-  await home.waitForFunction(()=>document.querySelector('#music-notice').textContent.includes('网页正在播放'));
+  await home.waitForFunction(()=>document.querySelector('#music-notice').textContent.includes('网页正在播放')).catch(async error=>{
+    log({warmNotice:await home.locator('#music-notice').textContent(),reads,log:(await player.locator('#strict-player-log').textContent()).split('\n').filter(line=>line.includes('error')).slice(-5),
+      playerError:await player.locator('#strict-player-error').textContent(),snapshot:await player.evaluate(()=>emoPlayer.capture())});
+    throw error;
+  });
   assert.equal(context.pages().length,2);
   assert.equal(reads,2);
   log({warm:true,reads});
@@ -154,6 +319,9 @@ async function run(browser) {
   const admin = await context.newPage();
   await admin.goto(base+'/devices');
   await home.evaluate(()=>emoMusic.refresh());
+  await home.waitForFunction(()=>document.querySelectorAll('#home-devices .summary-link').length===2);
+  const deviceNames = await home.locator('#home-devices .summary-link strong').allTextContents();
+  for (const id of [playerId,otherId]) assert.ok(deviceNames.some(name=>name.includes(id.slice(-8))));
   for (const [name,page] of Object.entries({home,player,control,admin})) {
     await page.bringToFront();
     await page.evaluate(async ()=>{
@@ -186,6 +354,8 @@ async function run(browser) {
     )).filter(item=>item.offsetWidth && (item.offsetHeight<44 || item.offsetWidth<44)).map(item=>item.outerHTML)),[]);
   }
   const queue = player.locator('#strict-player-queue li');
+  assert.ok(await queue.evaluateAll(rows=>rows.length>=6 && rows.every(row=>row.offsetHeight<100
+    && [...row.querySelectorAll('button')].every(b=>b.offsetWidth>=44&&b.offsetHeight>=44))));
   const current = await player.locator('audio').evaluate(audio=>{
     window.reloads = 0;
     audio.addEventListener('loadstart',()=>window.reloads++);
@@ -226,17 +396,32 @@ async function run(browser) {
   await home.bringToFront();
   await home.keyboard.press('Control+k');
   const query = home.locator('#library-search input[name=q]');
+  assert.equal(await home.locator('#search-heading').innerText(),'搜索音乐');
+  assert.equal(await query.getAttribute('placeholder'),'歌曲、艺人或心情…');
   await query.fill('夜航');
   await query.press('Enter');
   await home.locator('#library-results .song-row').first().waitFor();
   await home.keyboard.press('Escape');
   await home.locator('#music-search').waitFor({state:'hidden'});
+  await home.locator('[data-bs-target="#navigation"]').click();
+  await home.locator('.side-search').click();
+  await home.waitForFunction(()=>document.activeElement===document.querySelector('#library-search input'));
+  await home.keyboard.press('Escape');
+  await home.waitForFunction(()=>document.activeElement.matches('.app-bar [data-search-open], .app-bar [data-bs-target]'));
   await player.locator('#show-vinyl').click();
+  assert.ok(await player.locator('#stage-cover').evaluate(node=>{
+    const art = node.getBoundingClientRect();
+    return art.width===art.height && getComputedStyle(node.parentElement,'::before').content!=='none'
+      && document.querySelector('#strict-progress').getBoundingClientRect().top >
+         document.querySelector('.transport').getBoundingClientRect().bottom;
+  }));
   await player.keyboard.press('Escape');
   await player.locator('#exit-vinyl').waitFor({state:'hidden'});
   await queue.first().locator('[title="移除"]').click();
   await player.waitForFunction(()=>!document.querySelector('#strict-player-queue li') && document.querySelector('audio').paused);
   log({lastItemRemoved:true});
+  await verifyContinuity(home,player,control,playerId);
+  await verifyChineseForms(home);
   await home.goto(base+'/recommendations');
   await home.locator('#recommendation-agent-tab').click();
   await home.locator('[data-bs-target="#navigation"]').click();
@@ -246,6 +431,7 @@ async function run(browser) {
   await home.keyboard.press('Escape');
   if (await home.locator('#navigation.show:not(.hiding)').count()) await home.locator('#navigation .btn-close').click();
   await home.locator('#navigation').waitFor({state:'hidden'});
+  assert.equal(await home.locator('#search-heading').textContent(),'Search music');
   await home.locator('#recommendation-daily-tab').click();
   assert.deepEqual(generated,[]);
   await home.locator('[data-recommendation-skip]').first().click();
@@ -276,10 +462,54 @@ async function run(browser) {
     log({url,status:res.status(),overflow});
     assert.equal(res.status(),200);
     assert.equal(overflow,0);
+    if (url==='/playlist' || url==='/mood-playlists') {
+      assert.deepEqual(await home.locator('main .btn:visible').evaluateAll(list =>
+        list.filter(n=>n.offsetWidth<44 || n.offsetHeight<44).map(n=>n.innerText)),[]);
+      if (url==='/playlist') {
+        const missing = home.locator('main .song-row').filter({hasText:'Missing entry'});
+        assert.equal(await missing.locator('[data-play]').count(),0);
+        await missing.locator('a').click();
+        await home.locator('main .alert-warning').waitFor();
+        assert.equal(await home.locator('main .song-row').count(),3);
+        assert.equal(await home.locator('.heading-actions [data-play]').count(),0);
+        assert.deepEqual(await home.locator('.song-row button:visible').evaluateAll(list =>
+          list.filter(n=>n.offsetWidth<44 || n.offsetHeight<44).map(n=>n.outerHTML)),[]);
+      }
+    }
   }
-  await home.locator('.album-card').first().click();
+  const album = home.locator('.album-card').filter({hasText:'夜航'}).first();
+  await album.click();
   await home.locator('#preview-tracks li').first().waitFor();
+  await home.locator('#album-preview.show').waitFor();
+  await home.waitForFunction(()=>document.activeElement?.id==='album-preview');
   await home.keyboard.press('Escape');
+  await home.locator('#album-preview').waitFor({state:'hidden'});
+  await home.waitForFunction(()=>document.activeElement?.classList.contains('album-card'));
+  assert.ok(await album.evaluate(card=>card===document.activeElement));
+  await home.keyboard.press('Control+k');
+  await query.click();
+  await home.keyboard.press('Escape');
+  await home.locator('#music-search').waitFor({state:'hidden'});
+  await album.click();
+  await home.locator('#preview-tracks li').first().waitFor();
+  const tracks = await home.locator('#preview-tracks li').allTextContents();
+  await home.locator('#preview-play').click();
+  await player.waitForFunction(n=>document.querySelectorAll('#strict-player-queue li').length===n
+    && !document.querySelector('audio').paused && document.querySelector('audio').currentTime>0,tracks.length).catch(async error=>{
+      log({albumNotice:await home.locator('#music-notice').textContent(),tracks,
+        queue:await player.locator('#strict-player-queue strong').allTextContents(),pages:context.pages().length,
+        errors:(await player.locator('#strict-player-log').textContent()).split('\n').filter(line=>line.includes('error')).slice(-5),
+        message:await player.locator('#strict-player-error').textContent(),state:await player.evaluate(()=>emoPlayer.capture())});
+      throw error;
+    });
+  assert.deepEqual(await player.locator('#strict-player-queue strong').allTextContents(),
+    tracks.map(title=>title.slice(0,title.lastIndexOf(' · '))));
+  await album.click();
+  const editor = await home.locator('#preview-editor').getAttribute('href');
+  assert.ok(editor);
+  await home.locator('#preview-editor').click();
+  await home.waitForURL(new URL(editor,base).href);
+  log({albumPreviewFocus:true,albumPlayback:tracks.length,editorOpened:true});
   let polls = 0;
   await home.route('**/admin/tasks/data',route=>route.fulfill({json:{
     summary:{pending:0,completed:0,failed:0,total:0},tasks:[],
@@ -342,7 +572,16 @@ async function run(browser) {
     };
   });
   await direct.locator('#dispatch-candidate button').click();
-  await direct.waitForFunction(()=>document.querySelector('#music-notice').textContent.includes('已入队'));
+  await direct.waitForFunction(()=>document.querySelector('#music-notice').textContent.includes('已入队'))
+    .catch(async error=>{
+      log({directFailure:await direct.evaluate(()=>({
+        notice:document.querySelector('#music-notice').textContent,
+        error:document.querySelector('#strict-player-error').textContent,
+        target:emoPlayer.capture(),ready:emoPlayer.ready(),language:document.body.dataset.language,
+        paused:document.querySelector('audio').paused
+      }))});
+      throw error;
+    });
   const waiting = await direct.evaluate(()=>emoPlayer.capture().queue);
   await direct.locator('#strict-play').click();
   await direct.waitForFunction(()=>!document.querySelector('audio').paused);

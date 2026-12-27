@@ -39,6 +39,32 @@ async function source(t) {
   return { ...page, feedback, passive, command };
 }
 
+for (const paused of [false,true]) {
+  test('an in-flight seek echo cannot invert paused=' + paused, async t => {
+    const page = await source(t);
+    page.audio.paused = paused;
+    const sent = deferred();
+    const request = page.client.request.bind(page.client);
+    page.client.request = async (action, payload, options) => {
+      if (action === 'playback.update' && payload.origin === 'remoteCommand') await sent.promise;
+      return request(action, payload, options);
+    };
+    page.command('player.seek', 2, {positionMs:51300});
+    await page.advance(250);
+    page.push('playback.context.status', {
+      playbackContext:{...page.client.cursor(contextId), playbackContextId:contextId, version:2,
+        controlVersion:2, positionMs:51300, state:paused ? 'playing':'paused'},
+      deviceStates:[{clientId:'web-player-target',appliedControlVersion:1}],
+    });
+    await page.flush();
+    sent.resolve();
+    await page.flush();
+    assert.equal(page.audio.paused,paused);
+    assert.equal(page.audio.currentTime,51.3);
+    assert.equal(page.feedback[0].state,paused ? 'paused':'playing');
+  });
+}
+
 test('queue sync waits for actual device confirmation before sending passive updates', async (t) => {
   const page = await source(t);
   const next = { ...page.client.cursor(contextId), playbackContextId: contextId,

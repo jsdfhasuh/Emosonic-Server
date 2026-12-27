@@ -691,24 +691,6 @@ body[data-bs-theme="dark"] code {
   gap: 0.5rem;
 }
 
-.strict-context-signals {
-  grid-template-columns: minmax(220px, 2fr) repeat(2, minmax(120px, 1fr));
-}
-
-.strict-context-signals code {
-  display: block;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.strict-context-signals .console-signal-label {
-  font-size: 0.72rem;
-  letter-spacing: 0.04em;
-  white-space: nowrap;
-}
-
 .strict-queue-heading {
   display: flex;
   align-items: center;
@@ -954,7 +936,6 @@ body[data-bs-theme="dark"] code {
     margin: 0 auto;
   }
 
-  .strict-context-signals,
   .strict-control-button-grid {
     grid-template-columns: 1fr;
   }

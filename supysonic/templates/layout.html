@@ -122,7 +122,15 @@
     {% for i in [0,3,1,2] %}{{ nav_link(music[i], true) }}{% endfor %}
   </nav>
 {% else %}
-  <section class="auth-brand">{{ brand() }}{{ preferences() }}</section>
+  <div class="auth-panel">
+    <section class="auth-brand">
+      {{ brand() }}
+      <div>
+        <h2>{{ tr('Your library,','私人曲库，') }}<br>{{ tr('in tune with every room.','随情绪与房间流转。') }}</h2>
+        <p>{{ tr('Listen and control playback across your computer, phone and OpenWrt speaker.','连接电脑、OpenWrt 音箱与手机，随时听歌或遥控播放。') }}</p>
+      </div>
+      <small>Emosonic Server · {{ version }}</small>
+    </section>
 {% endif %}
 <main class="console-main {% block page_container_class %}{% endblock %}">
   {% if logged %}
@@ -131,17 +139,20 @@
     <div class="heading-actions">{% block page_actions %}{% endblock %}</div>
   </div>
   {% endif %}
+  {% from 'ui.html' import flash_text %}
   {% for category,message in get_flashed_messages(with_categories=true) %}
-    <div class="alert alert-{{ 'info' if category == 'message' else category }} alert-dismissible fade show" role="alert">{{ message }}<button class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button></div>
+    <div class="alert alert-{{ 'info' if category == 'message' else category }} alert-dismissible fade show" role="alert">{{ flash_text(message) }}<button class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button></div>
   {% endfor %}
   {% block body %}{% endblock %}
+  {% if not logged %}{{ preferences() }}{% endif %}
   {% if logged %}<footer>Emosonic Server · {{ version }} · <a href="{{ download_url }}/tree/{{ version }}">AGPLv3 · Source</a></footer>{% endif %}
 </main>
+{% if not logged %}</div>{% endif %}
 <div class="toast-container position-fixed end-0 p-3" aria-live="polite" id="app-toasts"></div>
+{% if logged %}{% include 'partials/music-search.html' %}{% endif %}
 <script src="{{ url_for('static', filename='js/bootstrap.bundle.min.js') }}"></script>
 <script src="{{ url_for('static', filename='js/supysonic.js') }}"></script>
 {% if logged %}
-  {% include 'partials/music-search.html' %}
   <script src="{{ url_for('static', filename='js/music.js') }}"></script>
 {% endif %}
 </body>

@@ -208,6 +208,11 @@
   function stateName(state) {
     return ({playing:t('Playing','正在播放'),paused:t('Paused','已暂停'),stopped:t('Stopped','已停止'),waiting:t('Waiting for source','等待原播放设备恢复'),member:t('Group member','群播成员')})[state] || t('Idle','待机');
   }
+  function deviceLabel(device, players, nameOf = item => item.name) {
+    const name = nameOf(device);
+    return players.some(other => other.clientId !== device.clientId && nameOf(other) === name)
+      ? name + ' (' + device.clientId.slice(-8) + ')' : name;
+  }
   function renderSummary() {
     const home = byId('home-devices'), side = byId('side-summary');
     const active = devices.filter(d => d.state === 'playing' || d.state === 'waiting');
@@ -221,7 +226,9 @@
         const row = el(stale ? 'div':'a','summary-link');
         if (!stale) row.href = controlUrl(d);
         const copy = el('span','song-copy');
-        copy.append(el('strong','',d.name),el('small','',[d.broadcastId ? t('Group','群播') : '',d.title,d.artist].filter(Boolean).join(' · ')));
+        const name = deviceLabel(d,devices);
+        row.title = name;
+        copy.append(el('strong','',name),el('small','',[d.broadcastId ? t('Group','群播') : '',d.title,d.artist].filter(Boolean).join(' · ')));
         row.append(art(d),copy);
         if (target === home) row.append(el('span','state-flag '+d.state,stateName(d.state)));
         else copy.prepend(el('small','',stateName(d.state)+' · '+t('Control','去中控')));
@@ -244,7 +251,7 @@
     renderSummary();
     window.dispatchEvent(new CustomEvent('emosonic:devices',{detail:{devices,groups,stale}}));
   }
-  window.emoMusic = {read,resolve,dispatch,controlUrl,notice,refresh,art,stateName,
+  window.emoMusic = {read,resolve,dispatch,controlUrl,notice,refresh,art,stateName,deviceLabel,
     orderedTarget: () => !invalid && owner?.until > Date.now() ? owner.proof : null};
   setInterval(refresh,byId('strict-control-root') ? 5000 : 30000);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) {refresh(); probe();} });
@@ -273,7 +280,13 @@
   }
   dialog.addEventListener('hide.bs.modal',cancelQuery);
   dialog.addEventListener('hidden.bs.modal', () => {
-    (trigger?.getClientRects().length ? trigger : document.querySelector('.app-bar [data-search-open]'))?.focus();
+    for (const candidate of [trigger,document.querySelector('.app-bar [data-search-open]'),document.querySelector('.side-search')]) {
+      if (!candidate || candidate === document.body || !candidate.getClientRects().length
+          || getComputedStyle(candidate).visibility !== 'visible') continue;
+      candidate.focus();
+      if (document.activeElement === candidate) break;
+    }
+    trigger = null;
   });
   form.addEventListener('compositionstart', () => composing = true);
   form.addEventListener('compositionend', () => composing = false);

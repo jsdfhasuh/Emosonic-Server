@@ -396,7 +396,9 @@ async function waitPlayingAuthority(control, afterControlVersion = -1) {
   await control.waitForFunction((previousVersion) => {
     const snapshot = window.__emoStrictV2Acceptance.snapshot();
     const reported = snapshot.authorityDeviceState;
-    return document.querySelector('#strict-selected-state')?.textContent === 'playing'
+    const badge = document.querySelector('#strict-selected-state');
+    return badge?.dataset.state === 'playing'
+      && badge.textContent === (document.body.dataset.language === 'zh' ? '正在播放' : 'playing')
       && reported?.state === 'playing'
       && reported.deviceSessionId === snapshot.authorityDeviceSessionId
       && snapshot.controlVersion > previousVersion
@@ -588,9 +590,11 @@ async function run() {
     logStep('verify Handoff rejects target without a user gesture');
     await playIfPaused(playerOne);
     await playerOne.waitForFunction(() => !document.querySelector('#strict-player-audio').paused);
-    await control.waitForFunction(() => (
-      document.querySelector('#strict-selected-state')?.textContent === 'playing'
-    ), null, { timeout: 15000 });
+    await control.waitForFunction(() => {
+      const badge = document.querySelector('#strict-selected-state');
+      return badge?.dataset.state === 'playing'
+        && badge.textContent === (document.body.dataset.language === 'zh' ? '正在播放' : 'playing');
+    }, null, { timeout: 15000 });
     const noGesturePrior = (await acceptanceSnapshot(control)).handoffId;
     await startHandoffTo(control, playerTwoIdentity.clientId);
     const noGesture = await waitHandoff(control, 'failed', noGesturePrior);
@@ -757,7 +761,7 @@ async function run() {
       });
       return audioElement.currentTime;
     });
-    await playerTwo.waitForTimeout(4500);
+    await playerTwo.waitForTimeout(10000);
     const followTrace = await playerTwo.evaluate(() => ({
       currentTime: document.querySelector('#strict-player-audio').currentTime,
       paused: document.querySelector('#strict-player-audio').paused,
@@ -765,11 +769,17 @@ async function run() {
       follow: window.__emoStrictV2Acceptance.snapshot(),
       seekEvents: window.__emoFollowSeekEvents.slice(),
     }));
-    assert.ok(followTrace.currentTime > followStartPosition + 3, JSON.stringify({
+    assert.ok(followTrace.currentTime > followStartPosition + 8, JSON.stringify({
       followStartPosition,
       followTrace,
     }));
     assert.deepEqual(followTrace.seekEvents, []);
+    assert.equal(followTrace.follow.followingContextId, sourceContextId);
+    assert.equal(followTrace.follow.followLeasePhase, 'active');
+    assert.equal(followTrace.paused, false);
+    assert.ok(followTrace.ready >= 2);
+    assert.equal(await playerTwo.locator('#strict-player-error').isVisible(),false);
+    logStep('follow playback advanced for ten seconds without a corrective seek');
     const authorityCursor = (await acceptanceSnapshot(control)).controlVersion;
     await playerOne.evaluate(() => (
       window.__emoStrictV2Acceptance.disconnectTransport()
@@ -941,6 +951,27 @@ async function run() {
       });
       await playerTwo.waitForFunction(()=>!document.querySelector('audio').paused);
       assert.equal((await acceptanceSnapshot(playerTwo)).activeBroadcastId,groupId);
+      const sample = player => player.locator('audio').evaluate(a => ({
+        time:a.currentTime, paused:a.paused, ready:a.readyState, track:a.dataset.trackId, error:a.error?.code,
+      }));
+      const first = await Promise.all([sample(playerOne),sample(playerTwo)]);
+      await control.waitForFunction(id => {
+        const group = window.__emoStrictV2Acceptance.snapshot();
+        const badge = document.querySelector('#strict-broadcast-participants .console-status');
+        return group.broadcastId === id && ['Synced','已同步'].includes(badge?.textContent)
+          && group.participantStates.some(p => p.online && p.syncStatus === 'applied'
+          && p.appliedBroadcastRevision === group.broadcastRevision && p.state === 'playing');
+      },groupId,{timeout:15000});
+      await playerTwo.waitForTimeout(1500);
+      const last = await Promise.all([sample(playerOne),sample(playerTwo)]);
+      logStep('recovered source and member audio ' + JSON.stringify({first,last}));
+      assert.equal(last[0].track,last[1].track);
+      assert.ok(Math.abs(last[0].time-last[1].time) < 1.5);
+      for (const [i, audio] of last.entries()) {
+        assert.equal(audio.paused,false);
+        assert.ok(!audio.error && audio.ready >= 2 && audio.time > first[i].time + 1);
+      }
+      assert.equal(await playerTwo.locator('#strict-player-error').isVisible(),false);
       await control.waitForFunction(id=>{
         const state = window.__emoStrictV2Acceptance.snapshot();
         return state.selectedContextId === id && state.authorityDeviceState?.state === 'playing'

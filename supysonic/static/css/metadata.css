@@ -138,7 +138,7 @@
     color: var(--console-muted);
 }
 
-.modal {
+#editModal {
     display: none;
     position: fixed;
     inset: 0;
@@ -148,11 +148,11 @@
     justify-content: center;
 }
 
-.modal.show {
+#editModal.show {
     display: flex;
 }
 
-.modal-content {
+#editModal > .modal-content {
     position: relative;
     background: var(--console-surface-strong);
     color: var(--console-text);

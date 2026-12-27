@@ -4,10 +4,16 @@
 {% block page_title %}{{ playlist.name }}{% endblock %}
 {% block page_actions %}
   <a class="btn" href="{{ url_for('frontend.playlist_export',uid=playlist.id) }}">{{ tr('Export M3U','导出 M3U') }}</a>
-  {% if items %}{{ play('playPlaylist',playlist.id,'Play all','全部播放','',true) }}{{ play('enqueuePlaylist',playlist.id,'Enqueue all','全部入队') }}{% endif %}
+  {% if items and not missing_count %}{{ play('playPlaylist',playlist.id,'Play all','全部播放','',true) }}{{ play('enqueuePlaylist',playlist.id,'Enqueue all','全部入队') }}{% endif %}
 {% endblock %}
 {% block body %}
 {{ playlist_nav() }}
+{% if missing_count %}
+<div class="alert alert-warning" role="status">
+  {{ tr(missing_count ~ ' unavailable. Play all and enqueue all are disabled.',missing_count ~ ' 首曲目不可用，暂时无法整单播放或入队。') }}
+  {{ tr('Remove the unavailable entries below or restore the tracks.', '请移除下方的失效条目，或恢复对应曲目。') if owner else tr('Ask the owner to update this playlist.', '请联系歌单所有者更新歌单。') }}
+</div>
+{% endif %}
 {% if owner %}
 <details class="mb-3"><summary>{{ tr('Edit playlist','编辑歌单') }}</summary>
   <form method="post" class="row-actions mt-2">{{ csrf() }}

@@ -86,6 +86,22 @@ for (const terminal of [false, true]) {
   });
 }
 
+test('a broadcast seeked event before decoded media cannot settle as failed or playing', async t => {
+  const {page} = await initial(t);
+  page.audio.seeking = true;
+  await play(page);
+  page.audio.readyState = 1;
+  page.audio.seeking = false;
+  page.audio.dispatch('seeked');
+  await page.flush();
+  assert.deepEqual(feedback(page), []);
+  page.audio.readyState = 4;
+  page.audio.dispatch('canplay');
+  await page.flush();
+  assert.equal(page.audio.paused, false);
+  assert.equal(feedback(page)[0].appliedBroadcastRevision, 1);
+});
+
 test('resync replaces the same revision delivery, projecting the unchanged playing anchor', async (t) => {
   const { page, options } = await initial(t);
   const pending = options.metaWait = deferred();

@@ -78,6 +78,12 @@ class PlaylistTestCase(FrontendTestBase):
         record.save()
         for route in ["/playlist",url,url + "/export"]:
             self.assertEqual(self.client.get(route).status_code, 200)
+        for route in ["/playlist", url]:
+            html = self.client.get(route).data
+            self.assertIn("1 unavailable", html)
+            self.assertNotIn('data-play="playPlaylist"', html)
+            self.assertNotIn('data-play="enqueuePlaylist"', html)
+        self.assertIn('value="remove"', self.client.get(url).data)
         self.assertEqual(self.client.get(f"/player/playlists/{self.playlistid}").status_code, 404)
         self.assertEqual(Playlist[self.playlistid].tracks, record.tracks)
 

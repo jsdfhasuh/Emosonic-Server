@@ -15,8 +15,12 @@
   {% for p in playlists if (p.user_id==request.user.id)==mine %}
     <div class="song-row">
       <span class="art">{{ icon('music-note-beamed') }}{% if p.items %}<img loading="lazy" src="{{ url_for('frontend.player_cover',eid=p.items[0].id,size=96) }}" alt="">{% endif %}</span>
-      <a class="song-copy" href="{{ url_for('frontend.playlist_details',uid=p.id) }}"><strong>{{ p.name }}</strong><small>{{ p.user.name }} · {{ p.items|length }} {{ tr('tracks','首') }} · {{ tr('Public','公开') if p.public else tr('Private','私有') }}</small></a>
-      {% if p.items %}{{ play('playPlaylist',p.id) }}{% endif %}
+      <a class="song-copy" href="{{ url_for('frontend.playlist_details',uid=p.id) }}">
+        <strong>{{ p.name }}</strong>
+        <small>{{ p.user.name }} · {{ p.items|length + p.missing_count }} {{ tr('tracks','首') }} · {{ tr('Public','公开') if p.public else tr('Private','私有') }}</small>
+        {% if p.missing_count %}<span class="text-warning-emphasis">{{ tr(p.missing_count ~ ' unavailable · Review playlist',p.missing_count ~ ' 首不可用，查看歌单') }}</span>{% endif %}
+      </a>
+      {% if p.items and not p.missing_count %}{{ play('playPlaylist',p.id) }}{% endif %}
     </div>
   {% else %}<p class="m-0 console-muted">{{ tr('No playlists yet.','暂时没有歌单。') }}</p>{% endfor %}
   </div>

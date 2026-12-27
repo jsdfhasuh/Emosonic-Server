@@ -1,10 +1,10 @@
 <div class="modal fade" id="music-search" tabindex="-1" aria-labelledby="search-heading">
   <div class="modal-dialog modal-lg modal-dialog-scrollable modal-fullscreen-sm-down">
     <div class="modal-content">
-      <div class="modal-header"><h2 class="h5 mb-0" id="search-heading">{{ tr('Search music','搜索音乐') }}</h2><button class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button></div>
+      <div class="modal-header"><h2 class="h5 mb-0" id="search-heading">{{ tr('Search music','搜索音乐') }}</h2><button class="btn-close" data-bs-dismiss="modal" aria-label="Close" data-i18n-attr="aria-label" data-i18n-en="Close" data-i18n-zh="关闭"></button></div>
       <div class="modal-body">
         <form class="input-group" id="library-search">
-          <select class="form-select flex-grow-0 w-auto" aria-label="Mode" name="mode"><option value="search" data-i18n-en="Library" data-i18n-zh="曲库">Library</option><option value="semantic-search" data-i18n-en="Mood" data-i18n-zh="语义">Mood</option></select>
+          <select class="form-select flex-grow-0 w-auto" aria-label="Mode" name="mode" data-i18n-attr="aria-label" data-i18n-en="Mode" data-i18n-zh="搜索方式"><option value="search" data-i18n-en="Library" data-i18n-zh="曲库">Library</option><option value="semantic-search" data-i18n-en="Mood" data-i18n-zh="语义">Mood</option></select>
           <input class="form-control" name="q" type="search" maxlength="256" required aria-label="Search" data-i18n-attr="placeholder,aria-label" data-i18n-en="Music, artist, mood…" data-i18n-zh="歌曲、艺人或心情…">
           <button class="btn btn-primary">{{ tr('Search','搜索') }}</button>
         </form>

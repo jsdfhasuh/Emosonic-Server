@@ -24,7 +24,10 @@ if re.fullmatch(r"[0-9a-f]{40}", server_build_commit) is None:
 
 from flask import abort, jsonify, request
 
-from supysonic.db import Album, Artist, Folder, Track, TrackMetadata, User, close_connection
+from supysonic.db import (
+    Album, AlbumArtist, AlbumReviewTask, Artist, Folder, Playlist, Track,
+    TrackArtist, TrackMetadata, User, close_connection,
+)
 from supysonic.emo.ws_store import (
     getPlaybackContextStateForUser,
     getPlaybackControlTransaction,
@@ -113,6 +116,13 @@ def _seed_discovery(state_dir: Path) -> None:
     for index, (title, scene, mood, tag, genre, energy) in enumerate(scenes):
         artist = Artist.create(name=["远山", "木星电台", "江屿", "风向标"][index])
         album = Album.create(name=title, artist=artist)
+        AlbumArtist.create(album_id=album, artist_id=artist, position=1)
+        if index == 0:
+            AlbumReviewTask.create(
+                album=album, task_type="metadata_review", status="pending", reason="missing_year",
+                snapshot_json=json.dumps({"album_name": title, "artist_name": artist.name,
+                                          "track_count": 6, "issues": ["missing_year"]}),
+            )
         for number in range(1, 7):
             path = state_dir / "media" / f"scene-{index}-{number}.wav"
             shutil.copyfile(state_dir / "media" / "strict-one.wav", path)
@@ -121,12 +131,29 @@ def _seed_discovery(state_dir: Path) -> None:
                 album=album, artist=artist, genre=genre, bitrate=128, play_count=7-number,
                 path=str(path), last_modification=1, root_folder=root, folder=root,
             )
+            TrackArtist.create(track_id=track, artist_id=artist, position=1)
             TrackMetadata.create(
                 track=track, track_last_modification=1, mood_json=json.dumps([mood]),
                 scene_json=json.dumps([scene]), tags_json=json.dumps([tag]),
                 language="yue" if index == 2 else "zh", energy=energy,
                 confidence=0.9, provider="llm", source="llm",
             )
+
+    owner = User.get(User.name == "alice")
+    ids = []
+    for number, seconds in enumerate((4, 95, 95), 1):
+        title = "自然切歌 " + str(number) + (" · WindowEchoLongTitle" * 6 if number == 2 else "")
+        album = Album.create(name="专辑 " + title, artist=artist)
+        path = state_dir / "media" / f"continuity-{number}.wav"
+        _write_tone(path, 330, seconds)
+        track = Track.create(
+            disc=1, number=number, title=title, duration=seconds, genre="test",
+            artist=artist, album=album, path=str(path), last_modification=1,
+            bitrate=128, root_folder=root, folder=root,
+        )
+        ids.append(str(track.id))
+    Playlist.create(name="Playback continuity", user=owner, tracks=",".join(ids))
+    Playlist.create(name="Missing entry", user=owner, tracks=",".join(ids[:2] + ["missing"]))
 
 
 def create_acceptance_application(state_dir: Path, port: int, discovery: bool = False):

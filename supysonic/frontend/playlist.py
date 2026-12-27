@@ -60,6 +60,7 @@ def playlist_index() -> str:
                       ordered_tracks([key for group in ids for key in group])))
     for playlist, group in zip(playlists, ids):
         playlist.items = [lookup[key] for key in group if lookup[key]]
+        playlist.missing_count = len(group) - len(playlist.items)
     return render_template("playlists.html", playlists=playlists)
 
 
@@ -96,9 +97,10 @@ def resolve_and_inject_playlist(func: Callable) -> Callable:
 @frontend.get("/playlist/<uid>")
 @resolve_and_inject_playlist
 def playlist_details(playlist: Playlist) -> str:
+    items = ordered_tracks(playlist_ids(playlist))
     return render_template(
         "playlist.html", playlist=playlist, revision=playlist_revision(playlist),
-        items=ordered_tracks(playlist_ids(playlist)),
+        items=items, missing_count=items.count(None),
     )
 
 

@@ -42,13 +42,36 @@
     stage.classList.toggle('vinyl',enabled);
     id('exit-vinyl').hidden = !enabled;
     document.body.style.overflow = enabled ? 'hidden' : '';
+    if (enabled) {
+      stage.setAttribute('role','dialog');
+      stage.setAttribute('aria-modal','true');
+      for (let node=stage;node!==document.body;node=node.parentElement) {
+        for (const sibling of node.parentElement.children) {
+          if (sibling===node || sibling.inert || sibling.tagName==='SCRIPT') continue;
+          sibling.inert = true;
+          sibling.dataset.vinylInert = '';
+        }
+      }
+    } else {
+      stage.removeAttribute('role');
+      stage.removeAttribute('aria-modal');
+      for (const sibling of document.querySelectorAll('[data-vinyl-inert]')) {
+        sibling.inert = false;
+        delete sibling.dataset.vinylInert;
+      }
+    }
     (enabled ? id('exit-vinyl') : id('show-vinyl')).focus();
   }
   id('show-vinyl').onclick = () => vinyl(true);
   id('exit-vinyl').onclick = () => vinyl(false);
   window.addEventListener('keydown', e => {
-    if (e.key === 'Escape' && stage.classList.contains('vinyl')) vinyl(false);
-  });
+    if (!stage.classList.contains('vinyl')) return;
+    if (e.key === 'Escape') vinyl(false);
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase()==='k') {
+      e.preventDefault();
+      vinyl(false);
+    }
+  },true);
   async function loadSimilar() {
     activeSearch?.abort();
     const box = id('similar-results');
@@ -75,6 +98,7 @@
     id('strict-now-playing').textContent = meta?.title || trackId || t('Nothing playing','尚未选择曲目');
     id('strict-now-playing').title = id('strict-now-playing').textContent;
     id('stage-artist').textContent = [meta?.artist,meta?.album].filter(Boolean).join(' · ');
+    id('stage-artist').title = id('stage-artist').textContent;
     id('queue-count').textContent = '(' + state.queue.length + ')';
     updateCover(meta);
     if (currentId !== trackId) {
