@@ -222,6 +222,39 @@ async function verifyContinuity(home,player,control,playerId) {
   log({naturalAdvance:true,reconnectWithoutReload:true,remoteAndLocalSeek:true});
 }
 
+async function verifyTrackReadFailures(home,player,smart) {
+  const before = await player.evaluate(()=>emoPlayer.capture());
+  const headers = {'X-Web-Account':await player.locator('body').getAttribute('data-account')};
+  let reads = 0;
+  const count = req=>{ if (req.url().endsWith('/player/smart-cards/night')) reads++; };
+  player.on('request',count);
+  for (const intercept of [
+    route=>route.abort('failed'),
+    route=>route.fulfill({status:503}),
+    route=>route.fulfill({headers,contentType:'application/json',body:'{'}),
+    route=>route.fulfill({headers,json:null})
+  ]) {
+    await player.route('**/player/smart-cards/night',intercept,{times:1});
+    await smart.click();
+    await home.locator('#music-notice button').waitFor();
+    for (const page of [home,player]) {
+      assert.match(await page.locator('#music-notice').innerText(),/曲目读取失败，请重新选择后重试/);
+      await page.locator('#music-notice button').click();
+    }
+    assert.deepEqual(await player.evaluate(()=>emoPlayer.capture()),before);
+    assert.ok(await player.locator('audio').evaluate(audio=>!audio.paused));
+  }
+  player.off('request',count);
+  assert.equal(reads,4);
+  assert.equal(await player.evaluate(async ()=>{
+    const cancel = new AbortController();
+    cancel.abort();
+    try { await emoMusic.resolve({kind:'playSmartCard',key:'night'},cancel.signal); }
+    catch (error) { return error.name; }
+  }),'AbortError');
+  log({trackReadErrors:reads,originalQueuePreserved:true,cancellationPreserved:true});
+}
+
 async function verifyHandoffConfirmation(control,player,playerId,otherId) {
   await player.locator('#strict-pause').click();
   await player.waitForFunction(()=>document.querySelector('audio').paused);
@@ -418,6 +451,7 @@ async function run(browser) {
   await home.locator('#music-notice button').click();
   await player.locator('#music-notice button').click();
   log({staleListRejected:true});
+  await verifyTrackReadFailures(home,player,smart);
   const otherHome = await account(browser,'alice','Alic3');
   const second = await otherHome.context().newPage();
   await second.goto(base+'/player');

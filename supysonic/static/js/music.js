@@ -46,24 +46,35 @@
     window.dispatchEvent(new Event('emosonic:account-changed'));
     notice(stopped(), null, true);
   }
-  async function read(url, signal) {
+  async function read(url, signal, failureMessage) {
     const response = await fetch(url, {signal, cache:'no-store', credentials:'same-origin'});
     const identity = response.headers.get('X-Web-Account');
     if (response.redirected || ((response.ok || identity) && identity !== account)) {
       invalidate();
       throw new Error(stopped());
     }
-    if (!response.ok || invalid) throw new Error(response.status === 404 ? stopped() : t('Unable to load. Try again.','读取失败，请重试。'));
+    if (invalid || response.status === 404) throw new Error(stopped());
+    if (!response.ok) throw new Error(failureMessage || t('Unable to load. Try again.','读取失败，请重试。'));
     return response.json();
   }
   async function resolve(intent, signal) {
     const {kind,key,revision} = intent;
     if (!Object.hasOwn(kinds,kind) || !key || !/^[\w-]+$/.test(key)) throw new Error(stopped());
     const single = kinds[kind] === 'track-meta';
-    const payload = await read(player + '/' + kinds[kind] + (single ? '?ids=' : '/') + encodeURIComponent(key), signal);
+    const failed = t('Unable to load tracks. Choose again to retry.','曲目读取失败，请重新选择后重试。');
+    const url = player + '/' + kinds[kind] + (single ? '?ids=' : '/') + encodeURIComponent(key);
+    let payload;
+    try {
+      payload = await read(url, signal, failed);
+    } catch (error) {
+      if (signal?.aborted || !(error instanceof TypeError || error instanceof SyntaxError)) throw error;
+      throw new Error(failed, {cause:error});
+    }
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw new Error(failed);
     if (!single && (payload.key !== key || (revision && revision !== payload.revision))) throw new Error(stopped());
     const tracks = single ? [payload[key]] : payload.tracks;
-    if (!tracks?.length || tracks.some(track => !track?.id || !track.streamUrl)) throw new Error(stopped());
+    if (!Array.isArray(tracks)) throw new Error(failed);
+    if (!tracks.length || tracks.some(track => !track?.id || !track.streamUrl)) throw new Error(stopped());
     return tracks;
   }
   function clearCandidate() {
