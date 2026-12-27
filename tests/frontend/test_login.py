@@ -35,6 +35,8 @@ class LoginTestCase(FrontendTestBase):
         # Login with a valid admin user
         rv = self._login("alice", "Alic3")
         self.assertIn("Logged in", rv.data)
+        self.assertIn("Admin", rv.data)
+        rv = self.client.get("/devices")
         self.assertIn("Users", rv.data)
         self.assertIn("Folders", rv.data)
 
@@ -53,7 +55,7 @@ class LoginTestCase(FrontendTestBase):
         rv = self.client.get("/", follow_redirects=True)
         self.assertIn("alice", rv.data)
         self.assertIn("Log out", rv.data)
-        self.assertIn("Overview", rv.data)
+        self.assertIn("Discover", rv.data)
 
     def test_root_with_non_valid_session(self):
         # Root with a no-valid session

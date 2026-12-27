@@ -28,7 +28,7 @@ class ShareTrackTestCase(FrontendTestBase):
         )
 
     def test_create_share_requires_login(self):
-        rv = self.client.get(f"/track/{self.track.id}/share", follow_redirects=True)
+        rv = self.client.post(f"/track/{self.track.id}/share", follow_redirects=True)
         self.assertIn("Please login", rv.data)
 
     def test_create_and_open_share_link(self):
@@ -57,7 +57,7 @@ class ShareTrackTestCase(FrontendTestBase):
         self.assertIn("Shared tracks", rv.data)
         self.assertIn(link.token, rv.data)
 
-        rv = self.client.get(f"/share/track/{link.token}/disable", follow_redirects=True)
+        rv = self.client.post(f"/share/track/{link.token}/disable", follow_redirects=True)
         self.assertIn("disabled", rv.data)
         self.assertFalse(SharedTrackLink.get_by_id(link.id).enabled)
 

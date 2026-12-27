@@ -14,19 +14,19 @@
 {% block page_title %}<span data-i18n-en="Recommendations" data-i18n-zh="推荐">Recommendations</span>{% endblock %}
 {% block page_subtitle %}<span data-i18n-en="AI-assisted outside-library artist discovery from playback history." data-i18n-zh="基于播放记录发现曲库外歌手。">AI-assisted outside-library artist discovery from playback history.</span>{% endblock %}
 {% block body %}
-{% if request.user and request.user.name == config["ALBUM_DISCOVERY"].get("target_user") %}
+{% if show_discovery %}
 <p><a class="btn btn-outline-primary" href="{{ url_for('frontend.album_discovery_index') }}"><span data-i18n-en="Album discovery" data-i18n-zh="专辑发现">Album discovery</span></a></p>
 {% endif %}
 <div class="recommendation-workspace console-section-spacer">
   <div class="recommendation-summary-strip" aria-label="Recommendation summary">
     <div class="recommendation-summary-item">
       <span class="recommendation-summary-label" data-i18n-en="Recommended" data-i18n-zh="推荐歌曲">Recommended</span>
-      <strong>{{ summary.trackCount }}</strong>
+      <strong data-visible-count="trackCount">{{ summary.trackCount }}</strong>
       <span data-i18n-en="Tracks" data-i18n-zh="首">Tracks</span>
     </div>
     <div class="recommendation-summary-item">
       <span class="recommendation-summary-label" data-i18n-en="Artists" data-i18n-zh="覆盖艺人">Artists</span>
-      <strong>{{ summary.artistCount }}</strong>
+      <strong data-visible-count="artistCount">{{ summary.artistCount }}</strong>
       <span data-i18n-en="Unique" data-i18n-zh="位">Unique</span>
     </div>
     <div class="recommendation-summary-item">
@@ -44,26 +44,19 @@
     </div>
     <div class="recommendation-summary-item">
       <span class="recommendation-summary-label" data-i18n-en="Total duration" data-i18n-zh="总时长">Total duration</span>
-      <strong>{{ summary.totalDuration }}</strong>
+      <strong data-visible-count="totalDuration">{{ summary.totalDuration }}</strong>
       <span data-i18n-en="Visible set" data-i18n-zh="当前集合">Visible set</span>
     </div>
   </div>
 
-  <ul class="nav nav-tabs recommendation-tabs" id="recommendation-workspace-tabs" role="tablist">
-    <li class="nav-item" role="presentation">
-      <button class="nav-link active" id="recommendation-agent-tab" data-bs-toggle="tab" data-bs-target="#recommendation-agent-panel" type="button" role="tab" aria-controls="recommendation-agent-panel" aria-selected="true">
-        <span data-i18n-en="AI Agent" data-i18n-zh="AI Agent">AI Agent</span>
-      </button>
-    </li>
-    <li class="nav-item" role="presentation">
-      <button class="nav-link" id="recommendation-daily-tab" data-bs-toggle="tab" data-bs-target="#recommendation-daily-panel" type="button" role="tab" aria-controls="recommendation-daily-panel" aria-selected="false">
-        <span data-i18n-en="Daily Recommendations" data-i18n-zh="每日推荐">Daily Recommendations</span>
-      </button>
-    </li>
-  </ul>
+  <nav class="nav nav-pills mb-3" id="recommendation-workspace-tabs" role="tablist">
+    <button class="nav-link active" id="recommendation-daily-tab" data-bs-toggle="tab" data-bs-target="#recommendation-daily-panel" type="button" role="tab" aria-selected="true">{{ tr('Daily Recommendations','每日推荐') }}</button>
+    <button class="nav-link" id="recommendation-agent-tab" data-bs-toggle="tab" data-bs-target="#recommendation-agent-panel" type="button" role="tab" aria-selected="false">{{ tr('AI Agent','AI 推荐') }}</button>
+  </nav>
 
   <div class="tab-content recommendation-tab-content" id="recommendation-workspace-tab-content">
-    <section class="tab-pane fade show active" id="recommendation-agent-panel" role="tabpanel" aria-labelledby="recommendation-agent-tab" tabindex="0">
+    <section class="tab-pane fade" id="recommendation-agent-panel" role="tabpanel" aria-labelledby="recommendation-agent-tab" tabindex="0">
+      <details class="card mb-3 p-3"><summary>{{ tr('Listen later','待听') }}</summary><div id="agent-later"></div></details>
       <div class="card recommendation-agent-card recommendation-agent-workspace" data-recommendation-agent data-agent-url="{{ url_for('frontend.recommendation_agent') }}" data-agent-stream-url="{{ url_for('frontend.recommendation_agent_stream') }}" data-agent-health-url="{{ url_for('frontend.recommendation_agent_health') }}" data-agent-feedback-url="{{ url_for('frontend.recommendation_feedback') }}" data-agent-starter-url="{{ url_for('frontend.recommendation_agent_starter_playlist') }}" data-agent-session-clear-url="{{ url_for('frontend.recommendation_agent_session_clear') }}">
         <div class="card-header recommendation-agent-header">
           <div>
@@ -71,7 +64,8 @@
             <small data-agent-model data-i18n-en="Model pending" data-i18n-zh="模型待响应">Model pending</small>
           </div>
           <div class="recommendation-agent-actions">
-            <span class="console-chip" data-agent-status data-i18n-en="Loading" data-i18n-zh="加载中">Loading</span>
+            <span class="console-chip" data-agent-status></span>
+            <button class="btn" data-agent-stop hidden>{{ tr('Stop receiving','停止接收') }}</button>
             <button class="btn btn-sm btn-outline-secondary" type="button" data-agent-retry data-i18n-en="Retry" data-i18n-zh="重试">Retry</button>
             <button class="btn btn-sm btn-outline-secondary" type="button" data-agent-clear data-i18n-en="Clear" data-i18n-zh="清空">Clear</button>
           </div>
@@ -128,7 +122,7 @@
       </div>
     </section>
 
-    <section class="tab-pane fade" id="recommendation-daily-panel" role="tabpanel" aria-labelledby="recommendation-daily-tab" tabindex="0">
+    <section class="tab-pane fade show active" id="recommendation-daily-panel" role="tabpanel" aria-labelledby="recommendation-daily-tab" tabindex="0">
       <div class="row g-3">
         <div class="col-xl-4">
           <div class="card recommendation-context-card h-100">
@@ -153,11 +147,11 @@
                 </li>
                 <li>
                   <span data-i18n-en="Albums" data-i18n-zh="专辑">Albums</span>
-                  <strong>{{ summary.albumCount }}</strong>
+                  <strong data-visible-count="albumCount">{{ summary.albumCount }}</strong>
                 </li>
                 <li>
                   <span data-i18n-en="Total duration" data-i18n-zh="总时长">Total duration</span>
-                  <strong>{{ summary.totalDuration }}</strong>
+                  <strong data-visible-count="totalDuration">{{ summary.totalDuration }}</strong>
                 </li>
                 <li>
                   <span data-i18n-en="Playlist" data-i18n-zh="歌单">Playlist</span>
@@ -188,38 +182,18 @@
             </div>
             <div class="card-body p-0">
               {% if tracks %}
-              <div class="table-responsive">
-                <div class="recommendation-feedback-status" data-recommendation-feedback-status hidden></div>
-                <table class="table table-hover align-middle mb-0 recommendation-track-table" data-recommendation-feedback-url="{{ url_for('frontend.recommendation_feedback') }}">
-                  <thead>
-                    <tr>
-                      <th>#</th>
-                      <th data-i18n-en="Song" data-i18n-zh="歌曲">Song</th>
-                      <th data-i18n-en="Artist" data-i18n-zh="艺人">Artist</th>
-                      <th data-i18n-en="Album" data-i18n-zh="专辑">Album</th>
-                      <th data-i18n-en="Genre" data-i18n-zh="流派">Genre</th>
-                      <th data-i18n-en="Reason" data-i18n-zh="推荐原因">Reason</th>
-                      <th data-i18n-en="Duration" data-i18n-zh="时长">Duration</th>
-                      <th data-i18n-en="Plays" data-i18n-zh="播放">Plays</th>
-                      <th data-i18n-en="Actions" data-i18n-zh="操作">Actions</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {% for track in tracks %}
-                    <tr data-recommendation-row data-track-id="{{ track.id }}" data-artist-id="{{ track.artist.id if track.artist else '' }}" data-album-id="{{ track.album.id if track.album else '' }}" data-genre="{{ track.genre or '' }}">
-                      <td><span class="console-chip">{{ loop.index }}</span></td>
-                      <td>
-                        <div class="console-table-title">{{ track.title }}</div>
-                        <small class="console-muted">{{ track.suffix()|upper }} · {{ track.bitrate }} kbps</small>
-                      </td>
-                      <td>{{ track.artist.get_artist_name() if track.artist else '-' }}</td>
-                      <td>{{ track.album.name if track.album else '-' }}</td>
-                      <td>{{ track.genre or '-' }}</td>
-                      <td class="recommendation-reason-cell">{{ trackReasons.get(track.id|string, '-') }}</td>
-                      <td>{{ track.duration_str() }}</td>
-                      <td>{{ track.play_count }}</td>
-                      <td>
-                        <div class="recommendation-row-actions">
+              <div class="toast position-fixed bottom-0 end-0 p-3 m-3" role="status" data-recommendation-feedback-status hidden></div>
+              <div class="px-3" data-recommendation-feedback-url="{{ url_for('frontend.recommendation_feedback') }}">
+                {% from 'music_rows.html' import track_row with context %}
+                {% for track in tracks %}
+                  <div data-recommendation-row data-track-id="{{ track.id }}" data-artist-id="{{ track.artist.id if track.artist else '' }}" data-album-id="{{ track.album.id if track.album else '' }}" data-genre="{{ track.genre or '' }}" data-seconds="{{ track.duration or 0 }}" class="daily-song">
+                    {{ track_row(track, trackReasons.get(track.id|string, '')) }}
+                    <div class="row-actions">
+                      <button class="btn" data-similar="{{ track.id }}">{{ tr('Similar','相似') }}</button>
+                      <button class="btn" data-recommendation-feedback-action="like_more" data-feedback-target-type="song" data-feedback-target-id="{{ track.id }}" data-feedback-restore-action="restore_song">{{ tr('Like','喜欢') }}</button>
+                      <button class="btn" data-recommendation-skip>{{ tr('Skip','跳过') }}</button>
+                      <div class="dropdown"><button class="btn dropdown-toggle" data-bs-toggle="dropdown" aria-expanded="false">{{ tr('More','更多') }}</button>
+                        <div class="dropdown-menu dropdown-menu-end p-2">
                           <button class="btn btn-sm btn-outline-secondary" type="button" data-recommendation-why data-i18n-en="Why?" data-i18n-zh="为什么？">Why?</button>
                           <button class="btn btn-sm btn-outline-secondary" type="button" data-recommendation-feedback-action="dislike_song" data-feedback-target-type="song" data-feedback-target-id="{{ track.id }}" data-feedback-restore-action="restore_song" data-feedback-hide="row" data-i18n-en="Hide" data-i18n-zh="不再推荐">Hide</button>
                           <button class="btn btn-sm btn-outline-secondary" type="button" data-recommendation-feedback-action="like_more" data-feedback-target-type="song" data-feedback-target-id="{{ track.id }}" data-feedback-restore-action="restore_song" data-i18n-en="More Like This" data-i18n-zh="多推荐类似">More Like This</button>
@@ -233,11 +207,10 @@
                           <button class="btn btn-sm btn-outline-secondary" type="button" data-recommendation-feedback-action="not_this_style" data-feedback-target-type="genre" data-feedback-target-id="{{ track.genre }}" data-feedback-restore-action="restore_style" data-feedback-hide="genre" data-i18n-en="Less Style" data-i18n-zh="少推荐该风格">Less Style</button>
                           {% endif %}
                         </div>
-                      </td>
-                    </tr>
+                      </div>
+                    </div>
+                  </div>
                     {% endfor %}
-                  </tbody>
-                </table>
               </div>
               {% else %}
               <div class="p-4 text-body-secondary" data-i18n-en="No recommendation tracks available." data-i18n-zh="暂无可用的推荐歌曲。">No recommendation tracks available.</div>
@@ -263,31 +236,7 @@ document.addEventListener('DOMContentLoaded', function () {
     return language() === 'zh' ? zh : en;
   }
 
-  function initRecommendationTabs() {
-    const tabs = Array.from(document.querySelectorAll('#recommendation-workspace-tabs [data-bs-toggle="tab"]'));
-    const panels = Array.from(document.querySelectorAll('#recommendation-workspace-tab-content .tab-pane'));
-    tabs.forEach(function (tabButton) {
-      tabButton.addEventListener('click', function (event) {
-        event.preventDefault();
-        const target = document.querySelector(tabButton.getAttribute('data-bs-target'));
-        if (!target) {
-          return;
-        }
-        tabs.forEach(function (button) {
-          const selected = button === tabButton;
-          button.classList.toggle('active', selected);
-          button.setAttribute('aria-selected', selected ? 'true' : 'false');
-        });
-        panels.forEach(function (panel) {
-          const selected = panel === target;
-          panel.classList.toggle('active', selected);
-          panel.classList.toggle('show', selected);
-        });
-      });
-    });
-  }
-
-  initRecommendationTabs();
+  // Recommendation interactions
 
   const recommendationRows = Array.from(document.querySelectorAll('[data-recommendation-row]'));
   const recommendationTable = document.querySelector('[data-recommendation-feedback-url]');
@@ -311,6 +260,11 @@ document.addEventListener('DOMContentLoaded', function () {
     }
 
     const visibleRows = visibleRecommendationRows();
+    const unique = key => new Set(visibleRows.map(row => row.dataset[key]).filter(Boolean)).size;
+    const seconds = visibleRows.reduce((count,row) => count + Number(row.dataset.seconds),0);
+    const counts = {trackCount:visibleRows.length,artistCount:unique('artistId'),albumCount:unique('albumId'),
+      totalDuration:[Math.floor(seconds/3600),Math.floor(seconds/60)%60,seconds%60].map(n=>String(n).padStart(2,'0')).join(':')};
+    document.querySelectorAll('[data-visible-count]').forEach(node => node.textContent = counts[node.dataset.visibleCount]);
     const totalPages = Math.max(1, Math.ceil(visibleRows.length / recommendationPageSize));
     recommendationPage = Math.min(recommendationPage, totalPages - 1);
     const start = recommendationPage * recommendationPageSize;
@@ -337,15 +291,11 @@ document.addEventListener('DOMContentLoaded', function () {
       renderRecommendationPage();
     });
     nextPageButton.addEventListener('click', function () {
-      const totalPages = Math.max(1, Math.ceil(recommendationRows.length / recommendationPageSize));
+      const totalPages = Math.max(1, Math.ceil(visibleRecommendationRows().length / recommendationPageSize));
       recommendationPage = Math.min(totalPages - 1, recommendationPage + 1);
       renderRecommendationPage();
     });
-    document.querySelectorAll('[data-language-toggle]').forEach(function (button) {
-      button.addEventListener('click', function () {
-        window.setTimeout(renderRecommendationPage, 0);
-      });
-    });
+    window.addEventListener('emosonic:language-change',renderRecommendationPage);
     renderRecommendationPage();
   }
 
@@ -391,11 +341,16 @@ document.addEventListener('DOMContentLoaded', function () {
       undo.className = 'btn btn-sm btn-outline-secondary';
       undo.textContent = text('Undo', '撤销');
       undo.addEventListener('click', function () {
-        sendRecommendationFeedback(undoConfig, true);
+        if (undoConfig.restoreRow) {
+          delete undoConfig.restoreRow.dataset.recommendationHidden;
+          renderRecommendationPage();
+          bootstrap.Toast.getOrCreateInstance(feedbackStatusNode).hide();
+        } else sendRecommendationFeedback(undoConfig, true);
       });
       feedbackStatusNode.appendChild(undo);
     }
     feedbackStatusNode.hidden = false;
+    bootstrap.Toast.getOrCreateInstance(feedbackStatusNode,{delay:8000}).show();
   }
 
   async function postRecommendationFeedback(config) {
@@ -403,7 +358,7 @@ document.addEventListener('DOMContentLoaded', function () {
     if (!feedbackUrl) {
       throw new Error('feedback endpoint unavailable');
     }
-    const response = await fetch(feedbackUrl, {
+    const response = await webFetch(feedbackUrl, {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({
@@ -473,7 +428,7 @@ document.addEventListener('DOMContentLoaded', function () {
 
   function showRecommendationReason(button) {
     const row = button.closest('[data-recommendation-row]');
-    const reasonNode = row ? row.querySelector('.recommendation-reason-cell') : null;
+    const reasonNode = row?.querySelector('.tags');
     const reason = reasonNode ? reasonNode.textContent.trim() : '';
     setFeedbackStatus(
       reason && reason !== '-'
@@ -482,6 +437,14 @@ document.addEventListener('DOMContentLoaded', function () {
     );
   }
 
+  document.querySelectorAll('[data-recommendation-skip]').forEach(button => {
+    button.onclick = () => {
+      const restoreRow = button.closest('[data-recommendation-row]');
+      restoreRow.dataset.recommendationHidden = 'true';
+      renderRecommendationPage();
+      setFeedbackStatus(text('Skipped for this visit','本次已跳过'),{restoreRow});
+    };
+  });
   document.querySelectorAll('[data-recommendation-why]').forEach(function (button) {
     button.addEventListener('click', function () {
       showRecommendationReason(button);
@@ -633,7 +596,7 @@ document.addEventListener('DOMContentLoaded', function () {
       return;
     }
     try {
-      const response = await fetch(agentHealthUrl, {
+      const response = await webFetch(agentHealthUrl, {
         credentials: 'same-origin'
       });
       renderAgentHealth(await readResponsePayload(response));
@@ -813,6 +776,31 @@ document.addEventListener('DOMContentLoaded', function () {
     );
   }
 
+  const laterKey = 'emosonic.recommendationAgent.listenLater.' + document.body.dataset.account;
+  function renderLater() {
+    const list = document.getElementById('agent-later');
+    list.replaceChildren();
+    try {
+      const saved = JSON.parse(localStorage.getItem(laterKey) || '[]');
+      saved.forEach((artist,index) => {
+        const row = document.createElement('div');
+        row.className = 'row-actions mt-2';
+        row.textContent = artist.name;
+        const remove = document.createElement('button');
+        remove.className = 'btn';
+        remove.textContent = text('Remove','移除');
+        remove.onclick = () => {
+          saved.splice(index,1);
+          localStorage.setItem(laterKey,JSON.stringify(saved));
+          renderLater();
+        };
+        row.append(remove);
+        list.append(row);
+      });
+      if (!saved.length) list.textContent = text('No saved artists','暂无待听艺人');
+    } catch { list.textContent = text('Local storage unavailable','本地存储不可用'); }
+  }
+
   function saveAgentArtist(artist, button) {
     const savedArtist = {
       name: artist.name || '',
@@ -824,7 +812,7 @@ document.addEventListener('DOMContentLoaded', function () {
       return;
     }
     try {
-      const key = 'emosonic.recommendationAgent.listenLater';
+      const key = laterKey;
       const current = JSON.parse(window.localStorage.getItem(key) || '[]');
       const filtered = Array.isArray(current)
         ? current.filter(function (item) {
@@ -833,6 +821,7 @@ document.addEventListener('DOMContentLoaded', function () {
         : [];
       filtered.unshift(savedArtist);
       window.localStorage.setItem(key, JSON.stringify(filtered.slice(0, 40)));
+      renderLater();
       if (button) {
         button.disabled = true;
         button.textContent = text('Saved', '已加入');
@@ -843,7 +832,7 @@ document.addEventListener('DOMContentLoaded', function () {
     }
   }
 
-  async function createAgentStarterPlaylist(artist, button) {
+  async function createAgentStarterPlaylist(artist, button, registerRequest = false) {
     if (!agentStarterUrl || !artist || !artist.name) {
       return;
     }
@@ -862,17 +851,25 @@ document.addEventListener('DOMContentLoaded', function () {
       button.disabled = true;
     }
     try {
-      const response = await fetch(agentStarterUrl, {
+      const response = await webFetch(agentStarterUrl, {
         method: 'POST',
         credentials: 'same-origin',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({
           artistName: artist.name,
+          registerRequest,
           starterTracks,
           genres: Array.isArray(artist.genres) ? artist.genres.slice(0, 6) : []
         })
       });
       const payload = await readResponsePayload(response);
+      if (payload.mode === 'registration_required') {
+        button.disabled = false;
+        if (!registerRequest && window.confirm(artist.name + ' · ' + text('No local match. Register a music request?', '曲库中没有匹配歌曲，是否登记点歌？'))) {
+          await createAgentStarterPlaylist(artist,button,true);
+        }
+        return;
+      }
       if (payload.mode === 'playlist') {
         if (button) {
           button.textContent = payload.reused
@@ -1316,7 +1313,7 @@ document.addEventListener('DOMContentLoaded', function () {
     const message = options.message || '';
     const resetMessages = options.resetMessages;
     const sequence = options.sequence;
-    const response = await fetch(method === 'GET'
+    const response = await webFetch(method === 'GET'
       ? agentRequestUrl(agentUrl, options.forceRefresh)
       : agentUrl, {
       method,
@@ -1350,7 +1347,7 @@ document.addEventListener('DOMContentLoaded', function () {
       messagesNode.replaceChildren();
     }
     let streamMessage = appendMessage('agent', streamStatusText('thinking'));
-    const response = await fetch(method === 'GET'
+    const response = await webFetch(method === 'GET'
       ? agentRequestUrl(agentStreamUrl, options.forceRefresh)
       : agentStreamUrl, {
       method,
@@ -1489,7 +1486,7 @@ document.addEventListener('DOMContentLoaded', function () {
     try {
       await requestAgentStream(options);
     } catch (error) {
-      if (error && error.fallbackToJson) {
+      if (error && error.fallbackToJson && options.sequence === loadSequence) {
         await requestAgentJson(options);
         return;
       }
@@ -1497,54 +1494,27 @@ document.addEventListener('DOMContentLoaded', function () {
     }
   }
 
-  async function loadAgent(forceRefresh) {
-    const sequence = loadSequence + 1;
-    loadSequence = sequence;
-    if (loadController) {
-      loadController.abort();
-    }
-    loadController = typeof AbortController === 'function'
-      ? new AbortController()
-      : null;
+  const stop = agentRoot.querySelector('[data-agent-stop]');
+  let lastQuestion = '';
+  stop.onclick = () => {
+    ++loadSequence;
+    loadController?.abort();
+    loadController = null;
+    stop.hidden = true;
+    retryButton.disabled = input.disabled = false;
+    setStatus('Stopped receiving. Generation may continue upstream.', '已停止接收，上游可能仍在生成。');
+    input.focus();
+  };
 
-    setStatus('Loading', '加载中');
-    retryButton.disabled = true;
-    try {
-      await requestAgent({
-        method: 'GET',
-        forceRefresh: Boolean(forceRefresh),
-        resetMessages: true,
-        sequence
-      });
-    } catch (error) {
-      if (error && error.name === 'AbortError') {
-        return;
-      }
-      if (sequence !== loadSequence) {
-        return;
-      }
-      messagesNode.replaceChildren();
-      renderSessionHistory(knownAgentSessions || []);
-      latestRecommendedArtists = latestSessionRecommendedArtists(knownAgentSessions);
-      appendMessage('agent', formatErrorMessage(error));
-      setModelLabel(null);
-      setStatus('Model unavailable', '模型不可用');
-      input.disabled = false;
-    } finally {
-      if (sequence === loadSequence) {
-        loadController = null;
-        retryButton.disabled = false;
-      }
-    }
-    loadAgentHealth();
-  }
-
-  async function sendMessage(message) {
+  async function sendMessage(message, forceRefresh = false) {
     const trimmed = String(message || '').trim();
-    if (!trimmed) {
+    if (!trimmed || clearButton.disabled) {
       return;
     }
 
+    lastQuestion = trimmed;
+    stop.hidden = false;
+    retryButton.disabled = true;
     appendMessage('user', trimmed);
     input.value = '';
     input.disabled = true;
@@ -1562,6 +1532,7 @@ document.addEventListener('DOMContentLoaded', function () {
       await requestAgent({
         method: 'POST',
         message: trimmed,
+        forceRefresh,
         resetMessages: false,
         sequence
       });
@@ -1578,6 +1549,8 @@ document.addEventListener('DOMContentLoaded', function () {
     } finally {
       if (sequence === loadSequence) {
         loadController = null;
+        retryButton.disabled = false;
+        stop.hidden = true;
         input.disabled = false;
         input.focus();
       }
@@ -1594,9 +1567,11 @@ document.addEventListener('DOMContentLoaded', function () {
       loadController = null;
     }
     loadSequence += 1;
+    lastQuestion = '';
+    stop.hidden = true;
     clearButton.disabled = true;
     try {
-      const response = await fetch(agentSessionClearUrl, {
+      const response = await webFetch(agentSessionClearUrl, {
         method: 'POST',
         credentials: 'same-origin'
       });
@@ -1619,13 +1594,13 @@ document.addEventListener('DOMContentLoaded', function () {
       appendMessage('agent', formatErrorMessage(error));
     } finally {
       clearButton.disabled = false;
-      retryButton.disabled = false;
+      retryButton.disabled = true;
       input.disabled = false;
     }
   }
 
   retryButton.addEventListener('click', function () {
-    loadAgent(true);
+    sendMessage(lastQuestion,true);
   });
   if (clearButton) {
     clearButton.addEventListener('click', clearAgentSessions);
@@ -1636,18 +1611,15 @@ document.addEventListener('DOMContentLoaded', function () {
     sendMessage(input.value);
   });
 
-  document.querySelectorAll('[data-language-toggle]').forEach(function (button) {
-    button.addEventListener('click', function () {
-      window.setTimeout(function () {
-        loadAgent(false);
-      }, 0);
-    });
-  });
+  // Recommendation interactions
 
   loadAgentHealth();
   renderSessionHistory(knownAgentSessions || []);
   latestRecommendedArtists = latestSessionRecommendedArtists(knownAgentSessions);
-  loadAgent(false);
+  setStatus('Ready','就绪');
+  retryButton.disabled = true;
+  renderLater();
+  window.addEventListener('emosonic:language-change',renderLater);
 });
 </script>
 {% endblock %}

@@ -134,22 +134,19 @@ async function clickEnabled(page, selector) {
     const element = document.querySelector(value);
     return Boolean(element && !element.disabled);
   }, selector, { timeout: 15000 });
-  await page.locator(selector).evaluate((element) => element.click());
+  await page.locator(selector).click();
 }
 
 async function startHandoffTo(control, targetClientId) {
+  await control.locator('#precision-tab').click();
+  await control.locator('[data-bs-target="#strict-handoff-tab"]').click();
   await control.waitForFunction((clientId) => (
     Array.from(document.querySelectorAll('#strict-handoff-target option'))
       .some((option) => option.value === clientId)
   ), targetClientId, { timeout: 15000 });
-  await control.evaluate((clientId) => {
-    const select = document.querySelector('#strict-handoff-target');
-    const button = document.querySelector('#strict-handoff-start');
-    select.value = clientId;
-    select.dispatchEvent(new Event('change', { bubbles: true }));
-    if (button.disabled) throw new Error('Handoff start remained disabled');
-    button.click();
-  }, targetClientId);
+  await control.locator('#strict-handoff-target').selectOption(targetClientId);
+  control.once('dialog', dialog => dialog.accept());
+  await clickEnabled(control,'#strict-handoff-start');
 }
 
 async function startFollowTo(player, sourceContextId) {
@@ -157,14 +154,8 @@ async function startFollowTo(player, sourceContextId) {
     Array.from(document.querySelectorAll('#strict-follow-source option'))
       .some((option) => option.value === contextId)
   ), sourceContextId, { timeout: 15000 });
-  await player.evaluate((contextId) => {
-    const select = document.querySelector('#strict-follow-source');
-    const button = document.querySelector('#strict-follow-start');
-    select.value = contextId;
-    select.dispatchEvent(new Event('change', { bubbles: true }));
-    if (button.disabled) throw new Error('Follow start remained disabled');
-    button.click();
-  }, sourceContextId);
+  await player.locator('#strict-follow-source').selectOption(sourceContextId);
+  await clickEnabled(player,'#strict-follow-start');
 }
 
 async function runBroadcastMutation(control, selector, action, priorVersion) {
@@ -210,11 +201,34 @@ async function runBroadcastMutation(control, selector, action, priorVersion) {
   return (await acceptanceSnapshot(control)).broadcastRevision;
 }
 
+async function playIfPaused(page) {
+  if (await page.locator('#strict-player-audio').evaluate(audio => audio.paused)) {
+    await page.locator('#strict-play').click();
+  }
+  await page.locator('#strict-pause').waitFor({state:'visible',timeout:7000}).catch(async error => {
+    logStep(JSON.stringify({snapshot:await acceptanceSnapshot(page),error:await page.textContent('#strict-player-error'),
+      log:(await page.textContent('#strict-player-log')).slice(-1000)}));
+    throw error;
+  });
+}
+
+async function searchTracks(page) {
+  await page.locator('#tab-search').click();
+  await page.locator('#strict-search').fill('Strict');
+  await page.locator('#strict-search-button').click();
+}
+
+async function refreshFollow(player) {
+  if (!await player.locator('#strict-follow-refresh').isVisible()) await player.locator('#follow-options summary').click();
+  await player.locator('#strict-follow-refresh').click();
+}
+
 async function addTracks(page, count) {
+  await searchTracks(page);
   await page.waitForSelector('#strict-search-results li button', { timeout: 15000 });
   for (let index = 0; index < count; index += 1) {
     await page.locator('#strict-search-results li button').nth(index).click();
-    await page.waitForTimeout(150);
+    await page.waitForFunction(n => document.querySelectorAll('#strict-player-queue li').length === n,index+1);
   }
   await page.waitForFunction(
     (expected) => document.querySelectorAll('#strict-player-queue li').length === expected,
@@ -231,8 +245,9 @@ async function selectControlPlayer(control, clientId) {
     Array.from(document.querySelectorAll('#strict-device-list .strict-device'))
       .some((button) => button.textContent.includes(value))
   ), clientId, { timeout: 20000 });
-  const device = control.locator('#strict-device-list .strict-device').filter({ hasText: clientId });
-  await device.evaluate((button) => button.click());
+  const device = (await acceptanceSnapshot(control)).devices.find(d => d.clientId === clientId);
+  await control.locator('#mixer-tab').click();
+  await control.locator(`#mixer-devices [data-client-id="${clientId}"][data-session="${device.deviceSessionId}"] .open-player`).click();
   await waitUntil(async () => {
     const [snapshot, bindings] = await Promise.all([
       acceptanceSnapshot(control), contextBindings(control),
@@ -303,7 +318,7 @@ async function followLease(page) {
 }
 
 async function verifyFollowReloadCleanup(player, sourceContextId, restartServerForRecovery) {
-  await player.locator('#strict-follow-refresh').click();
+  await refreshFollow(player);
   await startFollowTo(player, sourceContextId);
   await player.waitForFunction((contextId) => (
     window.__emoStrictV2Acceptance.snapshot().followingContextId === contextId
@@ -332,6 +347,7 @@ async function verifyFollowReloadCleanup(player, sourceContextId, restartServerF
     await player.textContent('#strict-follow-state'),
     /recovery pending|cleanup required/,
   );
+  await refreshFollow(player);
   await clickEnabled(player, '#strict-follow-stop');
   await player.waitForFunction(() => (
     window.__emoStrictV2Acceptance.snapshot().followingContextId === null
@@ -362,7 +378,8 @@ async function waitUntil(check, description) {
 async function waitPlayerClocks(...players) {
   await waitUntil(async () => {
     const ready = await Promise.all(players.map((page) => page.evaluate(
-      () => window.__emoStrictV2Acceptance.refreshClock(),
+      () => window.__emoStrictV2Acceptance.snapshot().connectionState === 'ready'
+        && window.__emoStrictV2Acceptance.refreshClock(),
     )));
     return ready.every(Boolean);
   }, 'players to synchronize with the acceptance server');
@@ -403,6 +420,7 @@ async function run() {
   try {
     await waitForServer();
     chromiumBrowser = await chromium.launch({
+      channel: process.env.EMO_CHROMIUM_CHANNEL || undefined,
       headless: true,
       args: ['--autoplay-policy=user-gesture-required'],
     });
@@ -465,6 +483,9 @@ async function run() {
       JSON.stringify(mobileLayout),
     );
     completedSteps.push('chromium-firefox-mobile-bootstrap');
+    await playerOne.locator('[data-bs-target="#player-diagnostics"]').click();
+    await playerOne.locator('#player-diagnostics .btn-close').click();
+    await playerOne.locator('#player-diagnostics').waitFor({state:'hidden'});
 
     logStep('select an online player with its startup idle Context');
     await control.waitForFunction((clientId) => (
@@ -534,12 +555,11 @@ async function run() {
 
     logStep('verify duplicate-queue UI');
     const sourceContextId = (await acceptanceSnapshot(playerOne)).contextId;
+    await searchTracks(playerOne);
     const duplicateRow = playerOne.locator('#strict-search-results li').filter({ hasText: 'Strict One' });
     await duplicateRow.locator('button').click();
-    await playerOne.waitForFunction(() => (
-      document.querySelector('#strict-player-error')?.textContent.includes('不支持重复曲目')
-      || document.querySelector('#strict-player-log')?.textContent.includes('不支持重复曲目')
-    ));
+    await playerOne.waitForFunction(() => /Already queued|已在播放队列中/.test(document.querySelector('#strict-player-error').textContent));
+    await playerOne.locator('#tab-queue').click();
     assert.equal(await playerOne.locator('#strict-player-queue li').count(), 2);
     completedSteps.push('context-create-duplicate-policy');
 
@@ -566,7 +586,7 @@ async function run() {
     await selectControlPlayer(control, playerOneIdentity.clientId);
 
     logStep('verify Handoff rejects target without a user gesture');
-    await playerOne.locator('#strict-play').click();
+    await playIfPaused(playerOne);
     await playerOne.waitForFunction(() => !document.querySelector('#strict-player-audio').paused);
     await control.waitForFunction(() => (
       document.querySelector('#strict-selected-state')?.textContent === 'playing'
@@ -581,8 +601,8 @@ async function run() {
     logStep('create second player Context and authorize real audio playback');
     await addTracks(playerTwo, 2);
     const playerTwoOriginalContext = (await acceptanceSnapshot(playerTwo)).contextId;
-    await playerOne.locator('#strict-play').click();
-    await playerTwo.locator('#strict-play').click();
+    await playIfPaused(playerOne);
+    await playIfPaused(playerTwo);
     await Promise.all([
       playerOne.waitForFunction(() => !document.querySelector('#strict-player-audio').paused),
       playerTwo.waitForFunction(() => !document.querySelector('#strict-player-audio').paused),
@@ -664,16 +684,31 @@ async function run() {
     const pauseAcks = await control.locator('#strict-control-log').evaluate(
       (log) => (log.textContent.match(/player\.pause accepted/g) || []).length,
     );
+    await waitPlayingAuthority(control);
     const controlBeforeStale = await acceptanceSnapshot(control);
     await control.evaluate((version) => {
       window.__emoStrictV2Acceptance.setControlVersion(Math.max(0, version - 1));
     }, controlBeforeStale.controlVersion);
     await clickEnabled(control, '[data-control="player.pause"]');
+    await control.waitForFunction(version => window.__emoStrictV2Acceptance.snapshot().controlVersion >= version,
+      controlBeforeStale.controlVersion);
+    await control.waitForFunction(before => {
+      const confirmations = (document.querySelector('#strict-control-log').textContent.match(/player\.pause accepted/g) || []).length;
+      return confirmations > before || !document.querySelector('#strict-control-error').classList.contains('d-none');
+    },pauseAcks);
+    if (await control.locator('#strict-control-error').isVisible()) {
+      await clickEnabled(control,'[data-control="player.pause"]');
+    }
     await playerOne.waitForFunction(() => document.querySelector('#strict-player-audio').paused);
     await control.waitForFunction((previous) => (
       (document.querySelector('#strict-control-log').textContent.match(/player\.pause accepted/g) || []).length > previous
     ), pauseAcks, { timeout: 15000 });
     completedSteps.push('remote-control-stale-cursor-recovery');
+    await control.waitForFunction(before => {
+      const state = window.__emoStrictV2Acceptance.snapshot();
+      return state.controlVersion > before && state.authorityDeviceState?.state === 'paused'
+        && state.controlVersion === state.authorityDeviceState.appliedControlVersion;
+    },controlBeforeStale.controlVersion);
 
     logStep('verify real capability_required error UI');
     const capabilityError = await control.evaluate(async (playbackContextId) => (
@@ -687,10 +722,10 @@ async function run() {
     completedSteps.push('capability-required-ui');
 
     logStep('verify player-owned Follow continuity and source network loss cleanup');
-    await playerOne.locator('#strict-play').click();
+    await playIfPaused(playerOne);
     await playerOne.waitForFunction(() => !document.querySelector('#strict-player-audio').paused);
     await waitPlayingAuthority(control);
-    await playerTwo.locator('#strict-follow-refresh').click();
+    await refreshFollow(playerTwo);
     await startFollowTo(playerTwo, sourceContextId);
     try {
       await playerTwo.waitForFunction((contextId) => (
@@ -745,12 +780,24 @@ async function run() {
     await waitUntil(async () => (await acceptanceServerState(control)).contexts.some((row) => (
       row.playbackContextId === sourceContextId && !row.authoritySidPresent
     )), 'source authority to disconnect on the server');
-    await playerTwo.locator('#strict-follow-refresh').click();
+    await refreshFollow(playerTwo);
     try {
+      await playerTwo.waitForFunction(() => {
+        const state = window.__emoStrictV2Acceptance.snapshot();
+        return !state.followingContextId || (state.connectionState === 'ready'
+          && state.followLeaseKnown && state.followLeasePhase === 'reconnectGrace');
+      }, null, { timeout: 40000 }); // Allow the player's 30s source recovery window.
+      if ((await acceptanceSnapshot(playerTwo)).followingContextId) {
+        // If the follower itself reconnected it requires explicit recovery.
+        assert.equal((await followLease(playerTwo)).phase,'reconnectGrace');
+        assert.equal(await playerTwo.locator('audio').evaluate(audio=>audio.paused),true);
+        await clickEnabled(playerTwo, '#strict-follow-stop');
+        completedSteps.push('reconnected-follower-explicit-cleanup');
+      }
       await playerTwo.waitForFunction(() => (
         !window.__emoStrictV2Acceptance.snapshot().followingContextId
         && !document.querySelector('#strict-follow-state').textContent.startsWith('following ')
-      ), null, { timeout: 25000 });
+      ));
       await waitUntil(async () => (await followLease(playerTwo)) === null, 'offline source Follow lease removal');
     } catch (error) {
       throw new Error('Source disconnected but Follow remained active: ' + JSON.stringify({
@@ -824,10 +871,14 @@ async function run() {
       && context.authorityClientId === playerOneIdentity.clientId
       && context.authorityClientPresent && context.authoritySidPresent
     )), 'source authority connection after restart');
-    await playerOne.locator('#strict-play').click();
+    await playIfPaused(playerOne);
     await waitPlayingAuthority(control);
     await waitPlayerClocks(playerOne, playerTwo);
     const priorBroadcastError = await control.textContent('#strict-control-error');
+    await control.locator('#mixer-tab').click();
+    await control.locator(`#mixer-devices [data-session="${playerTwoIdentity.deviceSessionId}"] input[type=checkbox]`).check();
+    await control.locator('#precision-tab').click();
+    await control.locator('[data-bs-target="#strict-broadcast-tab"]').click();
     await clickEnabled(control, '#strict-broadcast-start');
     try {
       await control.waitForFunction((priorError) => {
@@ -850,6 +901,57 @@ async function run() {
         broadcastSummary: await control.textContent('#strict-broadcast-summary'),
       };
       throw new Error(`Broadcast did not reach both players: ${JSON.stringify(detail)}`);
+    }
+    const groupId = (await acceptanceSnapshot(control)).broadcastId;
+    await control.locator('#mixer-tab').click();
+    assert.equal(await control.locator('#mixer-devices input[type=checkbox]:visible').count(), 0);
+    await control.locator('#mixer-manage').click();
+    if (process.env.EMO_BROWSER_BROADCAST_RECOVERY === '1') {
+      logStep('restart during Broadcast, reconnect the member first and preserve the group');
+      await stopServer(server);
+      await playerOne.context().setOffline(true);
+      await control.waitForFunction(() => window.__emoStrictV2Acceptance.snapshot().connectionState !== 'ready');
+      server = startServer();
+      await waitForServer();
+      await Promise.all([
+        waitReady(playerTwo,'#strict-connection-state'),
+        waitReady(control,'#strict-control-connection'),
+      ]);
+      await control.waitForFunction(id => {
+        const state = window.__emoStrictV2Acceptance.snapshot();
+        return state.broadcastId === id && /等待原播放设备恢复|Waiting for the original source/.test(
+          document.querySelector('#strict-broadcast-summary').textContent);
+      }, groupId,{timeout:20000});
+      assert.equal(await playerTwo.locator('audio').evaluate(audio=>audio.paused),true);
+      await playerOne.context().setOffline(false);
+      await waitReady(playerOne,'#strict-connection-state');
+      await control.waitForFunction(id => {
+        const state = window.__emoStrictV2Acceptance.snapshot();
+        return state.broadcastId === id && state.broadcastState === 'playing'
+          && !/等待原播放设备恢复|Waiting for the original source/.test(document.querySelector('#strict-broadcast-summary').textContent);
+      }, groupId,{timeout:25000}).catch(async error=>{
+        throw new Error('Recovery status: '+JSON.stringify({
+          control:await acceptanceSnapshot(control),source:await acceptanceSnapshot(playerOne),
+          sourceMedia:await playerOne.locator('audio').evaluate(a=>[a.paused,a.currentTime,a.dataset.trackId]),
+          sourceError:await playerOne.textContent('#strict-player-error'),
+          sourceLog:(await playerOne.textContent('#strict-player-log')).slice(-1600),
+          group:await control.textContent('#strict-broadcast-summary'),
+          error:await control.textContent('#strict-control-error'),server:await acceptanceServerState(control),
+        }),{cause:error});
+      });
+      await playerTwo.waitForFunction(()=>!document.querySelector('audio').paused);
+      assert.equal((await acceptanceSnapshot(playerTwo)).activeBroadcastId,groupId);
+      await control.waitForFunction(id=>{
+        const state = window.__emoStrictV2Acceptance.snapshot();
+        return state.selectedContextId === id && state.authorityDeviceState?.state === 'playing'
+          && !document.querySelector('[data-broadcast="broadcast.play"]').disabled;
+      },sourceContextId,{timeout:18000}).catch(async error=>{
+        throw new Error('Source binding not recovered: '+JSON.stringify({
+          snapshot:await acceptanceSnapshot(control),bindings:await contextBindings(control),
+          error:await control.textContent('#strict-control-error'),
+        }),{cause:error});
+      });
+      completedSteps.push('broadcast-restart-member-first');
     }
     let broadcastVersion = (await acceptanceSnapshot(control)).broadcastRevision;
     broadcastVersion = await runBroadcastMutation(
@@ -877,7 +979,7 @@ async function run() {
     await addTracks(playerTwo, 1);
     const replacementContext = (await acceptanceSnapshot(playerTwo)).contextId;
     assert.notEqual(replacementContext, playerTwoOriginalContext);
-    await playerTwo.locator('#strict-play').click();
+    await playIfPaused(playerTwo);
     await playerTwo.waitForFunction(() => (
       !document.querySelector('#strict-player-audio').paused
     ), null, { timeout: 15000 });

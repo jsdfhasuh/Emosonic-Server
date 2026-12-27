@@ -12,7 +12,7 @@ from flask import (
     session,
     url_for,
 )
-from peewee import fn
+from peewee import DatabaseError, fn
 
 from ..config import get_current_config
 from ..daemon.client import DaemonClient
@@ -30,6 +30,11 @@ from ..db import (
 )
 from ..lastfm import LastFm
 from ..listenbrainz import ListenBrainz
+from ..llm_client import LlmConfigError
+from ..metadata_budget import BudgetUnavailable, MetadataBudget
+from ..track_metadata_background import budget_is_configured
+from ..track_metadata_config import get_track_metadata_llm_config
+from ..track_metadata_quality import has_semantic_track_metadata
 from ..logging_utils import format_log_event
 from ..managers.user import UserManager
 from ..scanner_func.scanner_review_tasks import (
@@ -710,6 +715,35 @@ def getArtistMetadataRequestData():
     return request.form.to_dict(), artistPhoto
 
 
+def metadata_budget_status() -> dict:
+    try:
+        settings = get_track_metadata_llm_config(get_current_config())
+        if not budget_is_configured(settings):
+            return {"status": "unconfigured"}
+        snapshot = MetadataBudget(settings).snapshot()
+    except (BudgetUnavailable, LlmConfigError, DatabaseError, ValueError, OSError):
+        return {"status": "unavailable"}
+    periods = []
+    restricted = snapshot["blocked"]
+    for period in ("day", "month"):
+        values = {k: snapshot[f"{period}_{k}_micro_usd"]
+                  for k in ("limit", "spent", "reserved", "remaining")}
+        restricted |= not values["remaining"]
+        periods.append(dict(values, period=period,
+                            reset=snapshot[f"{period}_reset_at"][:16].replace("T", " ")))
+    return {"status": "restricted" if restricted else "normal", "periods": periods,
+            "buffer": snapshot["safety_buffer_micro_usd"]}
+
+
+def metadata_coverage() -> tuple[int, int]:
+    # Reuse list parsing and quality rules even for malformed legacy JSON.
+    rows = (TrackMetadata.select(
+        TrackMetadata.mood_json, TrackMetadata.scene_json, TrackMetadata.tags_json,
+        TrackMetadata.energy, TrackMetadata.valence, TrackMetadata.danceability,
+    ).join(Track).iterator())
+    return sum(has_semantic_track_metadata(row) for row in rows), Track.select().count()
+
+
 @frontend.route("/metadata")
 @admin_only
 def metadata():
@@ -745,6 +779,11 @@ def metadata():
 
     return render_template(
         "metadata-workspace.html",
+        coverage=metadata_coverage(),
+        budget=metadata_budget_status(),
+        album_reviews={str(task.entity_id): url_for("frontend.metadata_review_task", task_id=task.id)
+                       for task in listMetadataReviewTasks(status="pending")
+                       if task.entity_type == "album"} if activeTab == "albums" else {},
         activeTab=activeTab,
         inboxTasks=inbox_tasks,
         albumInboxTasks=album_inbox_tasks,

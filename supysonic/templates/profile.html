@@ -28,7 +28,7 @@
 <link rel="stylesheet" href="{{ url_for('static', filename='css/listening-home.css') }}">
 <div class="listening-home">
   {% include "profile_listening_home.html" %}
-  <details class="listening-panel listening-settings"{% if request.user.id != user.id or request.method == 'POST' %} open{% endif %}>
+  <details id="account" class="listening-panel listening-settings"{% if request.user.id != user.id or request.method == 'POST' %} open{% endif %}>
     <summary><span data-i18n-en="Account settings" data-i18n-zh="账号设置">Account settings</span></summary>
 <div class="row row-cols-1 row-cols-md-4 g-3 console-section-spacer">
   <div class="col">
@@ -108,7 +108,7 @@
         {% if api_key != None %}
           {% if user.lastfm_session %}
           <div class="console-status status-{{ 'playing' if user.lastfm_status else 'paused' }}" data-i18n-en="{{ 'Linked' if user.lastfm_status else 'Invalid session' }}" data-i18n-zh="{{ '已关联' if user.lastfm_status else '会话无效' }}">{{ 'Linked' if user.lastfm_status else 'Invalid session' }}</div>
-          <a href="{% if request.user.id == user.id %}{{ url_for('frontend.lastfm_unreg', uid = 'me') }}{% else %}{{ url_for('frontend.lastfm_unreg', uid = user.id) }}{% endif %}" class="btn btn-outline-dark btn-sm"><span data-i18n-en="Unlink Last.fm" data-i18n-zh="解除 Last.fm 关联">Unlink Last.fm</span></a>
+          <form method="post" class="d-inline" action="{% if request.user.id == user.id %}{{ url_for('frontend.lastfm_unreg', uid = 'me') }}{% else %}{{ url_for('frontend.lastfm_unreg', uid = user.id) }}{% endif %}"><input type="hidden" name="_csrf" value="{{ web_csrf }}"><button type="submit" class="btn btn-outline-dark btn-sm"><span data-i18n-en="Unlink Last.fm" data-i18n-zh="解除 Last.fm 关联">Unlink Last.fm</span></button></form>
           {% else %}
           <div class="console-status status-unknown" data-i18n-en="Unlinked" data-i18n-zh="未关联">Unlinked</div>
           <a href="https://www.last.fm/api/auth/?api_key={{ api_key }}&cb={% if request.user.id == user.id %}{{ request.url_root[:-(request.script_root|length+1)] + url_for('frontend.lastfm_reg', uid = 'me') }}{% else %}{{ request.url_root[:-(request.script_root|length+1)] + url_for('frontend.lastfm_reg', uid = user.id) }}{% endif %}" class="btn btn-outline-dark btn-sm"><span data-i18n-en="Link Last.fm" data-i18n-zh="关联 Last.fm">Link Last.fm</span></a>
@@ -125,12 +125,12 @@
       <div class="card-body d-flex flex-column gap-3">
         {% if user.listenbrainz_session %}
         <div class="console-status status-{{ 'playing' if user.listenbrainz_status else 'paused' }}" data-i18n-en="{{ 'Linked' if user.listenbrainz_status else 'Invalid token' }}" data-i18n-zh="{{ '已关联' if user.listenbrainz_status else '令牌无效' }}">{{ 'Linked' if user.listenbrainz_status else 'Invalid token' }}</div>
-        <a href="{% if request.user.id == user.id %}{{ url_for('frontend.listenbrainz_unreg', uid = 'me') }}{% else %}{{ url_for('frontend.listenbrainz_unreg', uid = user.id) }}{% endif %}" class="btn btn-outline-dark btn-sm"><span data-i18n-en="Unlink ListenBrainz" data-i18n-zh="解除 ListenBrainz 关联">Unlink ListenBrainz</span></a>
+        <form method="post" class="d-inline" action="{% if request.user.id == user.id %}{{ url_for('frontend.listenbrainz_unreg', uid = 'me') }}{% else %}{{ url_for('frontend.listenbrainz_unreg', uid = user.id) }}{% endif %}"><input type="hidden" name="_csrf" value="{{ web_csrf }}"><button type="submit" class="btn btn-outline-dark btn-sm"><span data-i18n-en="Unlink ListenBrainz" data-i18n-zh="解除 ListenBrainz 关联">Unlink ListenBrainz</span></button></form>
         {% else %}
-        <form>
+        <form method="post"><input type="hidden" name="_csrf" value="{{ web_csrf }}">
           <label class="form-label" for="listenbrainz"><span data-i18n-en="Auth token" data-i18n-zh="认证令牌">Auth token</span></label>
           <div class="input-group">
-            <input type="text" class="form-control" name="token" id="listenbrainz" placeholder="Insert auth token" maxlength="36" aria-label="ListenBrainz auth token" data-i18n-en="Insert auth token" data-i18n-zh="输入认证令牌" data-i18n-attr="placeholder">
+            <input type="password" autocomplete="off" required class="form-control" name="token" id="listenbrainz" placeholder="Insert auth token" maxlength="36" aria-label="ListenBrainz auth token" data-i18n-en="Insert auth token" data-i18n-zh="输入认证令牌" data-i18n-attr="placeholder">
             <button class="btn btn-dark" type="submit" formaction="{% if request.user.id == user.id %}{{ url_for('frontend.listenbrainz_reg', uid = 'me') }}{% else %}{{ url_for('frontend.listenbrainz_reg', uid = user.id) }}{% endif %}"><span data-i18n-en="Link" data-i18n-zh="关联">Link</span></button>
           </div>
         </form>
@@ -145,7 +145,7 @@
   <div class="card-header"><span data-i18n-en="Client preferences" data-i18n-zh="客户端偏好">Client preferences</span></div>
   <div class="card-body">
     <p class="console-muted" data-i18n-en="Set fallback transcoding and bitrate rules for clients that do not explicitly request them." data-i18n-zh="为未显式声明请求参数的客户端设置默认转码与码率规则。">Set fallback transcoding and bitrate rules for clients that do not explicitly request them.</p>
-    <form method="post">
+    <form method="post"><input type="hidden" name="_csrf" value="{{ web_csrf }}">
       <div class="table-responsive">
         <table id="clients" class="table table-hover align-middle mb-0">
           <thead>

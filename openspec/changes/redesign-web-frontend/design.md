@@ -1,105 +1,129 @@
-# Technical Design: Redesign Emosonic Web Frontend
+# Technical Design: 让用户在服务器网页选歌、播放和控制设备
 
 ## Context
 
-以 `master@2234cd3ce5920602b0ccbc9eff1e536d2f43be16` 为源码核查基线。Web 端沿用 Flask + Jinja2 MPA、Bootstrap 5.3 和原生 JS。基线中的播放器与控制台仍有协议选择逻辑。本设计将两个网页入口与浏览器初始化数据统一为 `strict_v2`。目标部署的实际配置、就绪状态和真实设备能力仍待核实。
-
-已确认可复用的源码（实施前按当前 HEAD 复核）：
-
-| 现有位置 | 复用点 |
-| --- | --- |
-| `static/js/emo_strict_v2_client.js` | `PlayerOwnerLock`（Web Locks 或租约）、`StrictV2Client`、队列校验、游标、重连 |
-| `templates/player_strict_v2.html` | `addTrack`、`runQueueMutation`、`ensureContext`、`syncAuthorityQueue`、`playIndex`、`safePlay`、`applyContext`、`applyControl` |
-| `templates/control_strict_v2.html` | `sendControl`、`prepareInitialQueue`、`startBroadcast`、`renderContext`、`projectedPosition`、已有 capability 与意图处理 |
-| `emo/strict_v2_contract.py`、`emo/ws.py`、`emo/ws_store.py` | `queue.playItem` 可选 `queueSongIds`、replacement queue 暂存与权威反馈提交；`listUserPlaybackContexts`、`getPlaybackContextWithDeviceStates` 等只读接口 |
-| `frontend/__init__.py` | `_emo_browser_bootstrap`、`_player_track_payload`、`_player_query_limit`、`/player/search`、`/player/track-meta`、现有登录与管理员装饰器；在 `getDeviceMonitorRows` 接入 V2 注册身份与 Context 读接口 |
-| `api/playlists.py`、`db_layer/playlists.py` | `create_playlist`/`update_playlist`/`delete_playlist` 现有业务、`Playlist.tracks` 有序 CSV、`add`/`remove_at_indexes`/`clear` |
-| `recommend.py`、`mood_scene_playlist_service.py` | `non_recommended_playlist_where`、`non_system_mood_scene_playlist_where`、`is_system_mood_scene_playlist`、今日场景与保存副本 |
-| `natural_language_track_search.py`、`similar_tracks.py` | `search_tracks_by_natural_language`、`get_similar_tracks` |
-| `recommendations.html` | 已有 `AbortController`、`loadSequence`、`saveAgentArtist`（`emosonic.recommendationAgent.listenLater`）以及入门歌单/点歌板逻辑 |
-| `metadata_budget.py`、`track_metadata_background.py`、`track_metadata_quality.py` | `MetadataBudget.snapshot`、`budget_is_configured`、`has_semantic_track_metadata`；使用现有预算配置解析 |
-| `layout.html`、`static/js/supysonic.js` | `getLanguage`、`i18nText`、主题存储、Bootstrap 组件 |
+仓库已有同名变更。此稿保留原包五个阶段、四份规格、双主题和全屏黑胶屏，并补回仓库版中关于投递结果未知、丢锁、空队列、设备权限和真实设备验收的约束。实施前以当前代码和 r21 契约复核。
 
 ## Goals / Non-Goals
 
-- 网页播放、远控及设备监控仅使用 `strict_v2`。复用已有权限、服务端就绪判定、能力协商和部署方式，提供网页听歌、歌单、设备协同、智能发现与管理操作。
-- 跨标签操作不打断主播放器中不应被改变的音频；用户主动替换队列/立即播放本来就可能切歌。
-- MPA 的网页播放器依赖所在文档存活；不引入 SPA/PJAX/隐藏 iframe/Service Worker 音频引擎，不保证同标签离开页面、刷新或关闭后的连续播放。控制其他在线设备仍由 `/control` 和现有协议完成。
-- 不为单一测试桩、新的视觉样式或可选浏览器 API 引入通用架构。本文所列范围以 `proposal.md` 的 Deferred / Optional 为准。
+首个可用版本就应让用户在首页看清哪台设备正在播放、点歌会在哪台播放，以及操作是否生效。管理员随时可去管理台，普通用户直接进入听歌空间。保留多页架构、现有所有权及回执机制。
 
-## Decisions
+<a id="components"></a>
+## 组件分工
 
-### Decision 1: 单通道点播桥与明确的冷启动边界
+**成熟组件优先。** `layout.html` 已加载本地 `bootstrap.min.css`、`bootstrap.bundle.min.js` 5.3.3 和 `supysonic.js`。沿用现有版本和打包路径。按需复用 Jinja 宏、局部模板及浏览器标准控件。通用控件委托组件管理键盘、焦点、展开收起、遮罩与生命周期。页面只绑定业务事件和数据，不建另一套 UI 库。
 
-在公共 JS（优先 `supysonic.js`，确有需要可为点播桥单独文件）中提供小型 `EmosonicPlayerDispatch`；统一使用同源 `BroadcastChannel('emosonic.webPlayer.dispatch.v1')`。已有 `PlayerOwnerLock` 是唯一所有权依据，不新增 localStorage ping/ack、独立租约、heartbeat、注册或持久消息队列。不假设 Web Locks 路径会写租约心跳。
+| 场景 | 首选实现 | 项目负责的部分 |
+| --- | --- | --- |
+| 主导航、底栏和双空间 | [Bootstrap Nav](https://getbootstrap.com/docs/5.3/components/navs-tabs/) + 同一组 Jinja 链接，手机菜单用 [Offcanvas](https://getbootstrap.com/docs/5.3/components/offcanvas/) | `url_for`、角色、当前页 `aria-current`、780px 布局断点和安全区 |
+| 播放队列、相似、搜索、每日推荐、AI、混音台与精控 | Bootstrap Tab / Pills | 一个组件管选中态。移除 `recommendations.html` 中 `initRecommendationTabs` 重复切换逻辑。切栏只显示内容，不触发 AI 或销毁播放 |
+| 诊断、手机菜单、设备详情 | Bootstrap Offcanvas，简单折叠用原生 `details/summary` | 展示诊断信息、错误原因与重试入口。保留验收节点，后台更新不抢焦点 |
+| 全局搜索、专辑预览、操作确认 | [Bootstrap Modal](https://getbootstrap.com/docs/5.3/components/modal/) + Input Group、Form Control、List Group，窄屏可用全屏变体 | 搜索结果渲染、命令目标、加载和空态。确认框按对象绑定表单，预览和搜索不绑定删除行为。不同弹窗顺序打开 |
+| 更多操作、主题、语言和用户菜单 | [Dropdown](https://getbootstrap.com/docs/5.3/components/dropdowns/)、Button Group、原生单选框、现有 `account_avatar` | 偏好读写、权限与入口。实际跳页用链接，同页区块切换才用 Tab |
+| 操作提示、加载、失败与撤销 | [Toast](https://getbootstrap.com/docs/5.3/components/toasts/)、Alert、Spinner、Placeholder、Badge | 预置 `aria-live` 容器。可撤销项保证有时间完成操作。结果待核对、离线或权限错误保留在操作处，不能只闪过一条消息 |
+| 进度、设备音量、群播勾选 | 原生 `input[type=range]` + [Form Range](https://getbootstrap.com/docs/5.3/forms/range/)，Form Check、Switch，原有 `audio` | 时间、单位、禁用原因、防回弹、按目标提交和反馈校验。保留键盘、触摸和现有音频对象 |
+| 登录、歌单、资料与审阅表单 | Form、Input Group、Validation、Form Select，艺人提示复用 `artist-autocomplete.js` | 服务端错误、非敏感输入保留、过期响应隔离和权限校验。多操作曲目结果用独立按钮，不嵌套在另一个按钮中 |
+| 曲目、封面、推荐与设备卡 | Grid / Flex、Card、List Group、Ratio、Badge，复用 Jinja 局部模板 | 封面拼图、目标名、状态和控制。按现有页面适量抽取重复标记，不为每张卡造组件类 |
+| 设备、任务、预算、日志 | [Table Responsive](https://getbootstrap.com/docs/5.3/content/tables/)、Pagination、[Progress / Progress Stacked](https://getbootstrap.com/docs/5.3/components/progress/)、原生 `details` | 数字口径、分段占比、筛选、滚动和展开保留。窄表按钮可达，避免行内菜单被滚动容器裁掉 |
+| 图标与动态色 | [Bootstrap Icons](https://icons.getbootstrap.com/) 按使用范围自托管 SVG，[Fast Average Color](https://github.com/fast-average-color/fast-average-color) 优先复用其浏览器实现 | 图标名称和无障碍标签、按封面键取色、主题回退与局部 CSS 变量。图像算法无需另写 |
+| 歌单排序 | 本期用 Bootstrap 按钮上下移。需要拖拽时优先 [SortableJS](https://github.com/SortableJS/Sortable) | 仍保留键盘按钮。按曲目在歌单中的位置提交，服务端确认前不覆盖原顺序。无拖拽需求不加载该依赖 |
 
-- 登录后的 `/player` 使用 `player_strict_v2.html`，以 `player` 角色注册；`/control` 使用 `control_strict_v2.html`，以 `controller` 角色注册。两者共用的 `_emo_browser_bootstrap()` 固定声明 `strict_v2`，沿用会话身份、CSRF、端点和现有可选 profile 配置。网页路由移除协议选择分支、切换链接和查询参数覆写；带历史参数的书签仍进入相应的 V2 入口。
-- 服务端按有效 core readiness 向网页提供可用状态。未就绪时，两个入口说明原因，点播、入队和远控操作禁用，不发起实时命令；歌单等浏览功能照常可用。就绪后由各听歌页面传递当前登录账号标识及 `url_for` 生成的路径；注册完成后按当前角色、协商能力与目标状态启用具体操作。
-- 先发送不改变播放状态的轻量探测；仅拥有锁且身份匹配的播放器响应其就绪/忙碌状态。已存在但未就绪或正在准备 Handoff 的主播放器不被当作不存在。确认可执行后，发送包含 `requestId`、账号标识、操作和曲目/歌单引用的单次意图；播放器在现有串行入口内执行，返回对应结果，发送页只在实际完成后提示成功。
-- 通过短生命周期的请求 ID 关联回复、合并同一请求的重复接收；不新增持久幂等表、跨页面可靠消息服务或自动重试链。接收时验证账号、当前所有权、连接与协议能力；不信任发送页附带的曲目元数据/URL 或歌单权限。由播放器通过现有登录态请求获取曲目或经授权歌单列表。锁丢失或账号不一致时停止处理，沿用原有断连/恢复路径并防止旧 owner 继续发命令。登出和切换账号不得复用旧账号的待消费意图。
-- 探测无回复不等于无 owner：尚未发出变更请求时允许进入独立冷启动候选 `/player?playTrack=<id>`、`?enqueueTrack=<id>`、`?playPlaylist=<id>`，由原有锁决定能否消费。若浏览器不允许自动开新页，提供用户明确点击的打开播放器链接；不导航或刷新已有 owner。候选未取得锁只显示“播放器已在其他标签页运行”，不得执行/抢占；保留可操作的回到播放器/重新发起入口。只有取得锁、连接就绪、身份与资源校验通过后消费；恢复原有 Context 后再执行，成功或明确拒绝后用 `history.replaceState` 清除点播参数，已发出但结果未知也清除自动执行参数、展示需核对的状态，避免刷新自动重放。
-- 区分 **已执行 / 明确失败 / 结果未知**；命令已发出但 ACK 超时、断线时不自动重新发送或用 URL 重放。浏览器阻止起播时展示曲目已就绪、等待用户点击，不能报告正在播放。无法使用 BroadcastChannel 时退化为显式打开播放器/手动执行，仍由现有锁保护；不再建兼容通信总线。
-- 支持直接访问 `/player` 控制本机播放器（无播放时也可打开）、直接访问 `/control` 控制其他设备。导航旁提示保留独立播放器标签页可跨页不中断；不把网页端点播默认重定向到某个远端设备。
+- 新增资源按项目方式保存固定版本的静态文件和许可，记录来源，随包验证。全局只加载公共依赖，颜色库仅播放器使用。首屏不依赖外网 CDN，不改现有 CI，不需要 npm 构建步骤。
+- 引入专用组件前核对本地发行文件、兼容性、中文输入、键盘、触摸和无外网表现。组件未覆盖的音乐布局、封面氛围与播放目标逻辑留给项目。前端组件无权绕过服务端检查。
+- `layout.html` 的 bundle 目前在内容块之后。用数据属性、DOMContentLoaded 或有序的脚本块初始化。动态打开用 `getOrCreateInstance`，离开或替换节点前按组件生命周期释放。一次点击只产生一次动作。禁止对全部 `.modal` 绑定删除逻辑。后台刷新不重建正在操作的控件。
+- 搜索框在 `shown.bs.modal` 后聚焦，`hidden.bs.modal` 时取消旧查询、回到原触发点。先关闭当前浮层，再打开下一个。标题、设备别名和 AI 文本按普通文本或项目已有安全渲染方式处理。
 
-### Decision 2: 队列编辑复用权威操作，UI 不维护第二份 canonical state
+## 1. 布局、主题与权限
 
-- 复用 `runQueueMutation()` 串行执行所有新增队列操作、`ensureContext()` 与 `syncAuthorityQueue()` 同步、`playIndex()` / `safePlay()` 播放、`applyContext()` 恢复。延续 `baseQueueRevision`、`baseControlVersion`、authority、epoch 等现有约束。既有 `addTrack()` 拒绝重复、Follow/Broadcast 与 Handoff 的限制不得被新入口绕过；重用或集中必要的现有门禁，执行时重新核对，而不是仅依赖 disabled UI。
-- strict_v2 播放队列有效曲目 ID 互异且最多 1000 项；普通持久歌单的重复项/顺序不改变。派发歌单或批量追加时保序去重，选择曲目映射到去重后索引，超限给出明确提示，不静默截断或建立第二套播放队列。
-- 删除非当前曲目或重新排序时保持当前 trackId、播放/暂停状态及位置，重算索引且不重载音频。删除当前曲目时选择原位置的下一首；若删最后一首但仍有曲目，选择剩余最后一首；延续原播放/暂停状态，空队列按既有 close/idle 语义处理。追加/移除/排序/替换遵守现有 canonical 规则，提交失败或状态不明时刷新权威状态并与音频一致，不用未经确认的本地队列覆盖服务端。已有 stale_version 恢复仅在能证明仍适用时使用；不盲目重放相对索引操作。
-- UI 保留音频元素、封面/曲目信息、播放暂停、上一首/下一首、进度/音量、队列与搜索；折叠协议诊断（含原有验收字段）而非移除。拖动进度时暂缓 `timeupdate` 对滑块的写入，释放/取消后恢复；进度和音量键盘操作可用；断线状态、自动播放受限通过已有机制提示。手机端控制区可见且不挡内容，不承诺常驻全站播放栏。
-- 保留已有可操作性测试所依赖的稳定 ID（如 `#strict-connection-state`、`#strict-context-state`、`#strict-follow-state`、`#strict-broadcast-state`、`#strict-handoff-state`、`#strict-player-audio`、`#strict-player-queue`、`#strict-search`、`#strict-search-button`、`#strict-search-results`、`#strict-control-connection`）及 `window.__emoStrictV2Acceptance` 的验收含义。保留原先搜索结果首个加入队列按钮等有意义的兼容点；若抽离脚本，更新 `web_player_handoff_harness.js` 加载实际脚本及必要 DOM 桩。生产代码不为测试要求单内联脚本，不对保证存在的 DOM 全量判空。
+桌面左栏 244px。普通用户有首页、网页播放器、家庭中控、歌单、推荐五个直接入口。歌单下含情绪歌单，推荐下含点歌板和获授权的专辑发现。个人头像通向 `/user/me`，保留账号设置、语言、主题和退出。管理员可切换到设备、元数据、文件夹、用户、任务与按配置展示的日志。登录注册使用单独的双栏布局，窄屏先显示表单。访客分享页独立，不初始化用户摘要和控制器。
 
-### Decision 3: 复用 Bootstrap、主题与语言机制
+手机宽度 ≤780px 时底栏固定为「首页 / 歌单 / 播放 / 中控」，分别指向 `/`、`/playlist`、`/player`、`/control`。第二项直达「我的歌单」，旁边保留「情绪歌单」链接到 `/mood-playlists`，两个页面与所属详情均高亮同一底栏项。首页精选旁提供「全部推荐」直达 `/recommendations`，顶部抽屉也保留推荐、画像和有权限的管理页。没有精选时仍有推荐入口。用 `url_for` 生成链接，复用同一份导航定义。
 
-`layout.html` 已有语言引导；将主题读取和语言初始化在首屏绘制前集中完成（必要时先设 documentElement，再同步 body 以兼容现有选择器），共享同一解析规则，保留 `getLanguage`、`i18nText`、存储键与系统偏好。语言变更用一次现有处理流程和 `emosonic:language-change` 事件通知动态文本更新，不重复启动播放、请求、订阅或刷新整个 Agent 会话。
+应用布局自行协调 780px 断点。主按钮、底栏项和滑块触控区至少 44×44 CSS 像素。底栏预留安全区，正文、Toast、播放器控制条和弹层均不被盖住。390×844 首屏必须看见可点击的主播控。长歌名换行或省略并可查看完整内容。
 
-- 主导航 6 项听歌入口，管理员下拉按已有 `request.user.admin` 与 `mount_emosonic` 展示，`url_for` 保留实际路由；首页同样区分角色。实际 `/user/me`、`/user`、`/folder`、`/share/track/<token>` 等路径以已注册 endpoint 为准。
-- 优先 Bootstrap 现有语义变量与状态色，补齐实际不适配的自定义样式；恢复 `.table-responsive` 的横向滚动，避免裁切菜单/操作；不引入完整新设计 token 或图标系统。不强行提高所有 modal z-index，用 Bootstrap 层级和滚动布局解决实际遮挡。仅确认弹窗处理 `data-href`/目标表单，编程式或非确认 modal 安全跳过。
-- 将两个 `strict_v2` 网页入口的 Socket.IO 4.7.5 CDN 引用换为同源静态资源，核对发布来源、版本与许可，验证 wheel/sdist 或现有部署包中的资源可访问。
+主题沿用 `theme` 的 `auto/dark/light`、`language`、`getLanguage`、`i18nText` 与 `emosonic:language-change`。在 head 先为 html 设置语言与 `data-bs-theme`，兼容既有 body 选择器。仅自动模式跟随系统变化。将原型的背景、表面、文字、边框、间距、圆角与各操作状态映射到 Bootstrap 及组件变量。深色用 #0a0c12 / #0e111a 背景与 #7c8cff / #3dd6c6 强调色，浅色用 #f4f2ec / #ece8de 背景、白色卡片、#141311 正文和 #e04622 强调色。核对控件文字对比度。
 
-### Decision 4: 局部刷新及现有设备协同契约
+<a id="visual-baseline"></a>
+### 视觉与排版验收基线
 
-- `/control` 将进度投影/时间文本、状态与选中曲目高亮、设备及队列结构分开。`playback.update` 不应重建未变化的队列，只有 Context 或 queueRevision/实际队列变化时重绘；currentIndex/trackId 变化独立更新高亮/曲目信息，封面 URL 不变则不重载。延续现有异步 selection/render generation 防止旧选择覆盖新选择，拖拽期间不回弹。远程 seek 使用现有 `player.seek`、当前目标/游标与能力门禁，禁止在协议未就绪/不允许时直接改写状态。
-- 群播允许在现有 `startBroadcast()` 的可用参与者范围内勾选目标，排除 authority，保存当前选择而非每次刷新全选；沿用 `intentId`、已有 capability、准备/反馈与恢复。不能绕过 follower 发起约束、Handoff、effectiveAt/活动 Broadcast 的协议边界。
-- 普通远控替换并点播复用 `specs/2026-11-24-remote-queue-replacement.md`。基线已含 `queue.playItem` 可选 `queueSongIds` schema、`ws.py` 的 replacement 参数传递和 `ws_store.py` 的暂存/提交逻辑；Web 控制台尚需接入，不改这些 wire 语义。目标必须是选定的同用户在线 authority、可用 Context、`canPlay`、当前 `baseQueueRevision`/`baseControlVersion`、无冲突准备/控制事务，发送有序互异 1–1000 ID 和合法 `queueIndex`。无 Context 时仅走已有可用的 context prepare/ensure 流程，失败则告知用户，不自建 Context 协议。ACK 仅代表已接受；等待对应 authority `remoteCommand committed` 及 canonical 队列/索引/版本核对后才显示成功。失败、超时、断线、重启不将候选队列视为已提交；结果未知刷新状态，不丢字段重试旧队列。注册 2.9.0 与 `canPlay` 不能单独证明支持该增补；仅为部署中已确认保序兼容的目标开放（可用现有能力/部署约束；无可靠识别时明确兼容性提示并保守关闭，待真实设备核查，不新建 capability）。不提供远端追加、插队、任意调序或改写群播队列。对支持端做端到端验收，缺少真实客户端时只记录服务端/浏览器已测范围，不声称全部远端可用。
-- `/devices` 的页面与数据端点均保留管理员门禁。设备列表、计数和详情统一取自 V2 注册身份和 V2 Context/设备反馈，按 user、clientId/deviceSessionId 及明确绑定匹配，区分 canonical authority 队列、设备反馈、Follow/Broadcast 及 stale/offline 状态。已注册但未绑定 Context 的设备显示无上下文；V2 查询成功且无设备时显示空状态。只读聚合，不新增持久缓存或推送协议。卡片事件委托一次绑定，保留当前选择、避免旧请求覆盖新选择，刷新异常保持最后有效数据并显示不可用/过期。直达 `/control` 时仅预选当前登录账号可控制且身份匹配的目标。
+以用户提供的 `~/.gemini/antigravity-cli/brain/6fe8cc5a-458e-4415-86b9-ca14a4b4270a/scratch/emosonic-redesign-prototype.html` 为准。完整评审包内的 `reference/emosonic-redesign-prototype.html` 是原样副本，SHA-256 为 `3b42b6967a5d1af535b6bbd921c6d6725a1e9258a99e96c051a75b9b0cc609c0`。仅比对应用区。忽略演示工具栏、说明、模拟数据与脚本。手机底栏、触控面积、真实设备状态、权限与长文本适配按本计划执行。原型无需部署。
 
-### Decision 5: 歌单与现有智能能力仅做薄适配
+| 范围 | 必须完成的变化 | 验收时检查 |
+| --- | --- | --- |
+| 全站页头 | 从 `layout.html` 移除 `.console-hero`，从 `supysonic.css` 移除对应样式和 `.console-hero::after` 模糊蓝块。取消全局宣传文案和占位空白 | 用紧凑标题行承载页面操作。桌面标题按原型 28px，可选一句短说明。首页、中控、歌单和管理页的首屏直接出现业务内容 |
+| 卡片与按钮 | 淘汰旧浅蓝渐变、全局半透明毛玻璃与重阴影。卡片跟随两套主题。用统一按钮尺寸、圆角、焦点与禁用态 | 每组最多一个突出的主动作，次要动作统一为弱边框或图标，危险操作单独标识。同级不得混用黑、蓝、灰三套描边。允许封面附近的局部氛围色 |
+| 首页 | 移除首屏三张统计大卡、重复蓝紫 `.stats` 方块和运维介绍。艺人、专辑、曲目数量只保留一处紧凑摘要，运维入口移至管理台 | 保留有实际播放动作的精选区。桌面精选与设备摘要按原型约 1.35∶0.9 排列，间距 18px。情绪区桌面四列，每项为 2×2 封面拼图 |
+| 播放器 | 移除 `player_strict_v2.html` 的 `.strict-card` 内联白底和固定浅色边框。左侧居中舞台，右侧队列，桌面两列约 1.12∶0.88，间距 20px | 默认封面 244×244px，圆角 22px。曲名、艺人、进度、上一首、单个 58px 圆形播放/暂停主控、下一首居中。深色无白色大块，协议与日志默认收进抽屉 |
+| 推荐理由 | 用当前语言展示如「适合深夜」「粤语」等标签。没有可靠映射时省略对应标签或用自然语言理由 | 首页、情绪歌单、推荐与播放器的日常视图及无障碍名称均不泄露 `mood:`、`energy:`、`scene:`、`language:`、`scene_key` 等规则串。保留排障所需的原始数据 |
 
-- Web 读权限统一（列表、详情、导出、播放列表解析及新增读入口）：拥有者、公开歌单、管理员（与已有 `getPlaylist` 读策略一致）；普通用户不得读取他人私有歌单；普通首页仍只列自己的普通歌单及他人的公开歌单，不额外枚举管理员可直接授权读取的他人私有歌单。Web 写权限保持现有 owner-only；不扩大 Subsonic API 原有管理员规则。对于每日推荐和系统情绪歌单，沿用已有分类函数与专用入口，普通列表排除、普通编辑/删除拒绝，授权的专用入口仍可播放或保存普通副本。不要通过隐藏 UI 代替服务端检查。
-- 使用现有 `Playlist.tracks`（有序 CSV）与 `add`、`remove_at_indexes`、`clear` 等方法；基于 `api/playlists.py` 已有语义复用或小幅提取共同业务函数，不直接在 Flask view 中调用依赖 API formatter 的路由函数，也不新增 Repository、数据库表。创建、追加、移除、调序校验曲目存在性、索引、所有权，在必要的事务中更新；持久歌单允许已有的重复项，按位置处理。过期的索引/顺序拒绝或重新载入页面，不对错误位置删除。PRG 或明确的 JSON 结果；导出保留 M3U 兼容与中文编码。未实现导入入口隐藏、路由友好返回。
-- 自然语言查询调用 `search_tracks_by_natural_language(query, ..., user=request.user)`，相似曲目调用 `get_similar_tracks(..., user=request.user)`；按已有签名/结果格式适配 `_player_track_payload`，保留 limit 上限与分页契约（若已有），不重新实现评分、embedding、LLM 调用、后台索引或普通搜索算法。相似歌曲先展示，用户明确操作后通过现有队列入口一次批量追加非重复项（不承诺持续自动电台）。
-- 推荐页默认每日推荐；保留现有反馈类型/撤销语义，收纳菜单。已有 AI 历史与 health 读取可继续，但不在打开页面、切换语言、仅进入 Agent Tab 时触发生成。用户显式提交/重试才请求；复用 AbortController 与 loadSequence 停止接收/更新，恢复按钮状态，旧请求不覆盖新会话。不承诺服务端或上游取消计费，不新增取消任务服务。按需将较长 JS 抽离为静态文件，模板通过安全 JSON 或 data 属性传入配置；不因行数强制全面重写。
-- 待听清单复用已有 `emosonic.recommendationAgent.listenLater` 的列表及 40 项限制，显示/移除并按当前账号隔离新数据，旧无归属数据不自动暴露给其他用户；不新增云同步表。待听表示收藏歌手，只有用户明确需要且本地无匹配时沿用已有入门歌单/点歌板登记逻辑，避免自动重复登记。分享页保留 token 访问边界与现有公开能力，不扩展可访问封面/曲目范围。
+宽度 ≤1120px 时首页与播放舞台改为单列，情绪区两列，≤780px 时情绪区一列。小屏可缩小封面和间距，优先保留主控和安全区。播放与暂停可将 `#strict-play`、`#strict-pause` 两个真实动作按状态互斥显示在同一位置，切换时保持键盘焦点和可读名称。测试操作当时可见的控件，禁止用无功能的隐藏按钮满足断言。
 
-### Decision 6: 管理页面只读可观测与轻量安全修复
+验收用真实模板渲染首页、播放器、中控和一页管理列表，分别在桌面 1440×900、手机 390×844 的深浅两色截图对照。另在 780/781px 和 1120/1121px 检查切换。对照表逐项检查页面结构、实际样式和可见文字，再核对缺图、长标题、空列表与双语切换。只切换配色、仍保留旧横幅或旧播放器布局均判定未通过。
 
-- `/metadata` 使用与后台一致的 `get_track_metadata_llm_config`、`budget_is_configured` 和 `MetadataBudget.snapshot()`，不新建计量、预算重置、调度器或汇总账本。以 micro USD 转换展示日/月实际消耗、预留、有效上限、安全缓冲与剩余，按已有 Asia/Shanghai 重置时间。已知预算耗尽/blocked 才显示受限与相应重置，不把重置日期承诺为其他故障恢复时间。未配置、读取失败/配置错误、正常、受限明确区分。覆盖率以当前有效曲库中满足现有 `has_semantic_track_metadata` 语义的曲目数 / 当前曲目总数（零曲目显示暂无）为准，优先复用现有统计或等价聚合，避免每次页面刷新逐曲 N+1。不触发补全或外部 API。
-- 元数据收件箱的浏览器表单确认/忽略/重新打开复用已有处理函数、PRG 或现有异步入口；保留 JSON 调用方，不把所有响应强制改成 HTML。审阅未保存字段只在真实 dirty 时提示，成功保存后清除；使用服务端保存后的问题状态，不提前宣称可确认。专辑预览调用已有曲目/审阅数据，缺少对应 review task 时提供明确入口或说明，不创建第二套编辑器或自动生成审核任务。触屏标题常驻。
-- 后台任务轮询复用 `admin-tasks.html` 的既有数据端点，以已有稳定运行 ID（无则用可靠组合键）恢复 `<details open>`，提供手动暂停；不新增日志传输协议。设备与控制台也沿用现有刷新周期，不为每个页面独立建立调度框架。高级日志阅读功能可后续补充。
-- 对本 change 新增或修改的会话认证 Web 状态变更（歌单、元数据审阅、情绪歌单操作、点歌板、分享停用、用户/文件夹删除及扫描、ListenBrainz 等）落实真实服务端 CSRF 检查，优先复用项目已有通用机制；无通用机制时使用简单 session token + 表单隐藏字段/同源 fetch header，统一一个校验入口，不重复建立每模块实现。先清点受影响表单/脚本，迁移需同步，保持 `emo_browser_auth_password` 现有 token/origin 语义，不改变 Subsonic API、Socket.IO 和 OAuth 回调。原危险 GET 不得继续变更；GET 可返回只读确认页或 405。必要权限检查在服务端执行，目标名确认只改善 UX，不替代权限/CSRF。ListenBrainz Token 不进入 URL/日志，成功后 PRG。只清理已确认的示例凭据/误入静态文件，不把大规模安全框架建设纳入范围。
+## 2. 正在播放与网页点播
+
+**设备显示与按钮绑定。** 设备名、曲目、按钮、状态来自同一份匹配结果。展示“Windows · 正在播放”代表该设备报告播放，不能据此断言扬声器一定听得见。暂停和待机单独显示。多台独立播放时列出目标供选择，不把最新反馈或当前浏览器当成用户的选择。同一个群播以组和来源展示，成员音量按设备操作。
+
+- 普通页面通过 `GET /emo/active-playback-summary` 读取当前账号的精简状态。复用 `getConnectedDevices(user_name=…)` 和现有活动 Context 及设备反馈查询。`listUserPlaybackContexts` 会包含关闭的记录，必须过滤并结合在线身份。按账号、clientId、deviceSessionId 和对应活动 Context 匹配，不混入另一会话、其他账号、纯控制器或历史队列。只发当前项及必要标识、时间和展示字段，避免逐页加载完整队列。保留管理员全局监控在 `/devices`。
+- 登录后首屏、回到前台时更新摘要，可见时低频刷新，避免并发重复请求。保留上次成功时间，失败显示过期状态，失效目标不能自动换成本机。网页 owner 可通过同账号频道同步更及时的本机信息。不同设备的标题与状态不可拼接。普通页面不新建全站控制器。
+- 仅本机 owner 或当前页面已有的授权控制器明确匹配时显示快捷暂停。普通页远端展示“去中控 · 客厅音箱”，预选后复核，不能暗中切回本机。搜索和首页的远端点播先携带选择进入中控，标明“替换客厅音箱队列并播放 N 首”，用户确认后发送。仅 URL 预选不发送远控。
+- `/player` 保持独立标签。已持锁并正在播放时，去首页、歌单、中控等站内导航默认在另一个标签打开，避免销毁音频。向现有播放器发消息不会刷新该页。用户主动关闭或离开播放器文档时，明确提示本机播放的生命周期限制。
+
+**点播流程。** 复用现有 `PlayerOwnerLock`，为跨页点播增加一个 `BroadcastChannel('emosonic.webPlayer.dispatch.v1')`。频道只传探测、意图和结果，不接管锁与播放状态。每个请求带账号标识和 requestId。接收、异步取数后、串行写入前复核当前账号、所有权、连接代次、Context 及协同限制。服务端以当前会话重新验证权限，不能信任消息中的用户名。
+
+| 情况 | 处理 |
+| --- | --- |
+| 同账号 owner 已就绪 | 先只读探测，确认后发送一次。owner 将动作经 `runQueueMutation` 串行化，回应匹配的请求 |
+| 探测无回复 | 页面可见时提前做只读探测。若点击时没有已确认就绪的播放器，在该次用户手势内用真实链接打开独立候选页，不等异步超时再开窗。由原锁裁决，已有持锁者时二级页不抢占。无频道或被阻止打开新页时提供可点击的显式入口 |
+| 冷启动 | 使用 `url_for` 生成候选页，兼容 `playTrack`、`enqueueTrack`、`playPlaylist`、`playSmartCard` 及专辑、场景等受限引用。URL 只预选。仅同账号、来自站内明确操作且能关联原请求时自动消费。正常点播不弹确认框，无法确认来源时只显示候选和显式操作 |
+| 成功、拒绝、超时、刷新 | 执行前先移除自动执行参数，保留本页内存中的待处理目标。明确失败允许重新选择。已发出结果未知时提示核对原播放器，不通过超时、跳页、刷新或重连再发一遍 |
+| 播放被浏览器限制 | 区分“已入队”和“正在播放”。保留目标，用户点击继续时只恢复播放，不重复入队 |
+| 登录切换、锁丢失、旧页恢复 | 忽略旧请求与结果。失去播放所有权时撤销旧页控制和本机音频，不能把单纯网络重连当成丢锁 |
+
+<a id="smart-card-playback"></a>
+### 一次点击播放首页精选
+
+1. **首页绑定真实卡片。** 直接从 `build_home_smart_cards(request.user)` 的结果取得 `card.key` 和有序曲目。按钮、可见曲目和数量使用同一份结果。“今晚适合听”使用 `night`。`tonight` 无定义，`healing` 与其场景键 `relax` 也不等同。当前默认最多三张、每张六首，按实际返回展示。缺少目标时不借用其他卡片。
+2. **点击只带轻量引用。** 同账号的现有播放器已就绪时，经上面的点播频道发送一次。没有就绪播放器时使用 `/player?playSmartCard=night&requestId=<id>`，由 `url_for` 生成。只放卡片键与本次点击的关联号，不带账号、曲目清单或凭据。首页在内存保留本次请求的账号、键、列表版本和请求号。持锁的新播放器就绪后经同一频道认领，首页只向匹配的播放器投递一次。已投递后超时不得再开冷启动路径。无法核对的链接只预选，不能替换现有队列。
+3. **播放器按当前会话取数。** 计划新增 `@login_only` 的 `GET /player/smart-cards/<key>`，响应 `Cache-Control: no-store`。只接受已定义的卡片键。与首页使用同一个构建函数、相同数量参数、候选范围和跨卡去重顺序，按精确的 `key` 选中本账号可见卡。返回 `{key, revision, tracks}`，曲目复用 `_player_track_payload`。首页和接口用同一函数根据当前账号、卡片键和有序曲目 ID 生成稳定的 `revision`，排除文案和封面等纯展示变化。版本通过点播频道传递，仅用于核对列表归属和内容。读取不改变队列、写入歌单或触发 AI。
+4. **同一批直接播。** 冷启动与已有播放器走同一逻辑。持锁者核对原请求账号、当前会话、卡片键、版本、权限和可播性。列表非空且匹配时，清除地址栏中的本次点播参数，经 `runQueueMutation` 一次替换并从第一首播放，不要求再次确认。浏览器禁止自动播放时显示「已入队，点击播放」，手势只恢复音频。远端音箱仍须用户明确选择并确认。
+5. **变化时保留原队列。** 不存在、不可见或已下架返回 404。列表、顺序或权限变化、身份无法复核、网络错误时终止本次操作，清除自动消费参数，原地提示刷新或重选。禁止改播第一张、另一个场景或仅剩的几首。手动复制链接、重复回执、刷新、回退、重连和切换账号均不得复用已消费请求。
+
+**队列。** 普通歌单持久化允许重复。网页播放按首次出现顺序去重，按所选歌曲重新映射索引。追加排除现有曲目，整批校验后一次提交。空结果给出原因，超过 1000 首不截断、不部分写入。删除非当前项或调序不重载当前音频，删除当前项选下一首或末首并保持播放意图，仅余一首时走 `closeContext` / idle。明确拒绝或结果未知时重新核对权威快照和音频，不能把本地预览当成已提交队列。
+
+复用 `ensureContext`、`syncAuthorityQueue`、`playIndex`、`safePlay` 和 `applyContext`。不因新 UI 让本机播放、拖动或自然切歌额外等待 Socket。保留 `#strict-*` 与 `window.__emoStrictV2Acceptance` 的实际操作能力。封面、曲名、进度和主按钮优先。相似和搜索按需加载。取色复用已加载封面，同一封面不重复处理，切歌后迟到结果丢弃。全屏黑胶只改变显示，保持原音频对象，尊重减少动态效果偏好，支持 ESC 和显式退出。
+
+## 3. 多设备控制
+
+`/control` 为 controller，`/player` 为 player。共用现有 `StrictV2Client` 代码，混音台与精控在同一控制台页共享一个实例。两个页面均保留 core、注册 ACK、浏览器凭据和可选 profile 检查。握手失败可重试，缺少能力时就地说明。
+
+- **多卡片。** 当前 `selectPlayer` 会取消上一次完整订阅，`applyStatus` 只接受当前选择。混音台用同账号设备摘要与已匹配的实时事件更新概览，保留精控单目标完整订阅。执行需要 Context 的动作时，捕获所点设备身份和当前绑定，在同一控制器上取得有效游标并复核。相同 clientId 换会话、多个候选绑定、来源变化或切换选择时不默认操作第一台。进度反馈不重建未变化的列表，不重载相同封面。结构变化按 Context、epoch、queueRevision 和实际队列判断，当前项和计时独立更新。
+- **音量。** 按 `(账号, clientId, deviceSessionId)` 隔离预览、节流定时器、待发值和在途反馈。请求为 `device.setVolume`，负载含 `targetClientId`、`targetDeviceSessionId`、`volume`。实测用 `device.volume.update`，核对来源、设备会话和顺序。无 Context 的在线设备按协商的 `remoteVolumeControl` / `canSetVolume` 独立判定。实测未知显示“待回报”，不伪造默认值。不可用时禁用，并丢弃失效的待发操作。
+- **群播。** 显式选源，显示“用书房电脑同步播放到客厅音箱”。源须正在播放且反馈已确认。启动前选择 1–20 台其他合格播放器，刷新保留有效勾选，空选不发请求。用 `broadcast.start` 传非空参与者集合与绑定本次意图的 intentId。展示实际成员、跳过设备、待确认和失败。开始后成员固定，允许既有组控制或停止。变更成员必须先明确停止并确认结束，再由用户另启。不得隐式停止后重建。成员音量仍可单独调节。
+- **群播恢复。** 按 `af9441e` 及 `06c-broadcast-feedback-and-recovery.md` 对齐。服务重启后，若服务端报告 `waitingForSource`，展示「等待原播放设备恢复」，保留原 `broadcastId`、源和成员，镜像处于暂停。由服务端等原 `clientId` 与 `deviceSessionId` 的新连接完成绑定并提交有效的新 `playback.update`。只收到注册、队列确认或旧快照不能判已恢复。按恢复后的真实曲目、位置和播放或暂停状态显示，晚到成员按服务端重同步。普通断连等待 30 秒，服务重启恢复窗口为 120 秒，由服务端裁决，不在网页续期或自行推算。中控不重建群播、不暂停或重载源端。超时或明确停止后按服务端终态结束。
+- **接力与跟播。** 接力展示源、目标、曲目、进度和后果。r21 允许有合法确认的暂停/停止源交接，提示“目标将开始播放”。空队列与不合格目标不可用。仅看见完成状态才切换归属，失败或取消保留原状态。跟播需由实际 follower 发起，远程控制器不能冒充。
+- **远控替换。** 保留空队列初始化流程。仅对已确认支持完整有序替换的唯一在线 authority 开放。`2.11.0`、`canPlay` 或在线本身均不足以证明兼容。无可靠依据则只开放已支持的控制并说明原因。复核目标和双游标，提交 `queue.playItem`、`queueSongIds`、`queueIndex`、`baseQueueRevision`、`baseControlVersion` 和 `playbackContextId`。ACK 只表示受理，等待实际执行反馈以及匹配的队列、索引、曲目、queueRevision 和已执行控制版本，允许乱序到达。超时或断线显示待核对。不可直接沿用单机命令刷新后递归重试的逻辑，不对新选择或旧队列重发。
+- **设备监控。** 沿用 `getDeviceMonitorRows` 当前 V2 聚合和管理员门禁。只修缺失的区分、交互和指标。`recentlyUpdated` 表示在线行中有队列或播放状态记录的数量，卡片显示“有状态记录的设备”，表头另放最后成功刷新时间。日志和管理页不替代家庭中控。
+
+## 4. 歌单、发现与推荐
+
+- 普通歌单列表为本人及公开的普通歌单。详情、导出、解析和点播统一 owner / public / admin 读策略。普通写入仅 owner 且仅普通歌单。复用分类函数保护每日推荐和系统场景，维持 Subsonic 原权限。用现有事务或条件更新比对用户打开时的有序列表，拒绝过期编辑。`Playlist.get_tracks()` 会逐项读取并可能清理无效 ID，展示只读路径要避免隐式保存和重复查询。批量取数后按原顺序和重复位置重组。
+- 首页按 [精选点播](design.md#smart-card-playback) 处理临时集合。使用已有 `build_home_smart_cards` 结果和可用元数据生成可读标签，普通文本说明作为回退。情绪歌单区分已生成、预览和空，按完整授权列表播放，不能把封面前四首当成整单。
+- 封面使用 `/player/cover/<eid>?size=…` 的缩略图能力，按使用场景选少数尺寸，缺图降级，屏外延迟加载。拼图优先取不同专辑，减少同一封面重复。避免首页对每个未生成场景反复装载全曲库，优先读取已生成内容并复用现有候选集。
+- `Ctrl+K` / `Cmd+K` 与点击入口使用同一弹窗。`/player/search` 保持原样。`/player/semantic-search` 复用 `search_tracks_by_natural_language`，展示匹配原因和回退状态。`/player/similar-tracks/<eid>` 复用 `get_similar_tracks`。两者传当前用户、限制结果数并适配 `_player_track_payload`。相似默认会遍历候选，仅在用户打开面板或明确查询时加载，旧结果不得覆盖新歌。中文输入法选词时不提前提交。
+- 推荐页首选每日推荐。沿用现有反馈和撤销，过滤后修正分页。AI 只在提问或明确重试时生成，打开页面、切语言、切标签只读历史与健康信息。停止接收使用 `AbortController` 和 `loadSequence`，不承诺上游同步停费。本地待听按账号隔离，不将无归属旧内容分给下一账号。登记曲库外音乐需要独立明确动作，沿用现有入门歌单与登记逻辑。
+- 保留 `album_discovery` 目标账号限制、地区与预演确认语义，未授权用户不展示入口。切换主题、语言或空间不产生派单、扫描或生成请求。个人画像、资料与公开分享保留现有认证和访问范围。
+
+## 5. 管理台和提交边界
+
+普通会话写入统一处理表单字段和同源 fetch 的 CSRF 校验。清点分享创建与停用、删除、扫描、凭据绑定和解绑、歌单、推荐反馈与生成、会话清空、点歌板和审阅等调用方。原写入型 GET 改只读确认或拒绝，显式写入用 POST，表单成功后重定向。保留 `/emo/browser-auth-password` 的原有来源和令牌校验，头像、专辑发现已有专用校验继续有效。保留 Last.fm 外部回调，站内解绑单独处理。Web 不改变 Subsonic 和 Socket.IO 契约。
+
+元数据预算用 `get_track_metadata_llm_config`、`budget_is_configured` 和 `MetadataBudget.snapshot()`。按 micro USD 换算展示，保留日/月消耗、预留、有效上限、安全缓冲、余额及上海时区重置日期。未配置、不可读、正常和受限分别呈现。语义覆盖按 `has_semantic_track_metadata` 的等价聚合，空库显示暂无。收件箱保留筛选和 JSON 调用方。审阅按实际改动提示，保存后以服务端当前问题决定确认态。专辑预览复用已有编辑路径。任务日志按稳定运行标识保留展开和阅读位置。
 
 ## Risks / Trade-offs
 
-- **MPA / owner 生命周期**：不把“未响应”当作“没有 owner”，不自动重复已发出的变更；真实浏览器验证双标签、冷启动、浏览器拒绝 autoplay、owner 关闭/账号切换。旧 owner 在丢锁后应停止音频及接收新指令，沿用已有释放路径并补齐必要 UI 生命周期。
-- **协议回归**：涉及队列和协同的 UI 通过现有 strict_v2 命令与反馈执行。按目标端实际能力独立验证远控替换队列增补；支持情况未知时保持该操作禁用。
-- **测试耦合**：保留稳定行为/验收 hooks，允许更新对旧 DOM 结构的脆弱断言与测试 harness。不是每个 CSS 属性或可选按钮都要一个测试。只新增能验证用户可见流程、权限或协议边界的用例。
-- **兼容旧 Web 路由**：只读 URL 和明确支持的外部接口保留；危险 GET 关闭变更语义。变更 CSRF、POST 与模板调用同步，保留 JSON/HTML 原有调用约定。
+多页浏览会销毁当前音频元素，独立播放标签需要清楚提示。只读摘要可能比设备实际状态滞后，操作前重新确认目标。浏览器模拟无法替代 Windows 和 OpenWrt 联动。组件主题覆盖要在真实暗色表格、长列表、窄屏和键盘操作中检查。未确认的设备能力不应通过界面暗示已经可用。
 
 ## Migration Plan
 
-一个 change，五个依赖清晰、可验证的里程碑；不要求每阶段单独 PR，不做数据迁移。
-
-1. 网页入口与 bootstrap 统一至 V2，落实就绪状态、权限/CSRF、离线依赖与通用壳子。
-2. 播放器 + 跨标签点播 + 首页/普通/情绪歌单完整闭环。
-3. 控制台 + 现有远控替换契约 + 设备监控。
-4. 语义搜索/相似歌曲 + 推荐/AI/待听 + 点歌板/分享基础体验。
-5. 元数据观测、审阅/专辑、任务日志与集中回归。
-
-每阶段运行受影响的现有测试；最终按 tasks.md 集中验证 CI、Node 与真实浏览器。网页协议验收覆盖两个 V2 入口和 bootstrap 一致、core 未就绪时禁用操作、注册角色与协商能力、设备列表/详情和已确认目标的控制反馈。真实设备结果单独记录。使用实际项目环境，不依赖某台机器的 Python 路径。可选项不作为主线完成门禁。
-
-## Open Questions / Implementation Checks
-
-- 实施时核实目标部署的 V2 core readiness、可选 profile 和哪些真实远端客户端支持 2026-11-24 增补。本次设计修订未切换部署，也未验证真实设备。
-- 检查所有被改动的浏览器表单、静态资源打包路径、现有 Playwright 运行前置条件及实际 HEAD；若已有通用实现，直接复用。没有真实浏览器/设备环境时明确记录未验证场景，不以模拟结果代替实际验收。
-- 当前仓库基线未发现 OpenSpec 主规范目录；本 change 保持原压缩包的四个 ADDED 能力增量，实施时使用项目实际 OpenSpec 工具验证，不补造无关规范。
+依次按 [任务清单](tasks.md) 的五个阶段推进。每阶段包含可复现的核心流程。先完成权限与控件，再打通首页与网页播放，随后改进中控、发现和管理台。全屏展示在基础播放功能稳定后接入。保留可工作的旧入口，尚未接入的动作不显示假成功。无数据库迁移。

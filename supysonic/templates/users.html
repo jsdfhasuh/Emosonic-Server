@@ -94,7 +94,7 @@
   </div>
 </div>
 
-<div class="modal fade" id="confirm-delete" data-bs-backdrop="static" data-bs-keyboard="false" tabindex="-1" aria-labelledby="confirm-delete-label" aria-hidden="true">
+<div class="modal fade" id="confirm-delete" data-bs-backdrop="static" tabindex="-1" aria-labelledby="confirm-delete-label" aria-hidden="true">
   <div class="modal-dialog">
     <div class="modal-content">
       <div class="modal-header">
@@ -106,7 +106,7 @@
       </div>
       <div class="modal-footer">
         <button type="button" class="btn btn-secondary" data-bs-dismiss="modal"><span data-i18n-en="Cancel" data-i18n-zh="取消">Cancel</span></button>
-        <a type="button" class="btn btn-danger btn-ok"><span data-i18n-en="Delete user" data-i18n-zh="删除用户">Delete user</span></a>
+        <form method="post" data-confirm-form><input type="hidden" name="_csrf" value="{{ web_csrf }}"><button type="submit" disabled class="btn btn-danger btn-ok"><span data-i18n-en="Delete user" data-i18n-zh="删除用户">Delete user</span></button></form>
       </div>
     </div>
   </div>

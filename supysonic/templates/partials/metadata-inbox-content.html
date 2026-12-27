@@ -29,12 +29,18 @@
         <p class="mb-3 text-body-secondary"><span data-i18n-en="Expires" data-i18n-zh="过期时间">Expires</span> <strong>{% if task.expires_at %}{{ task.expires_at.strftime('%Y-%m-%d %H:%M:%S') }}{% else %}<span data-i18n-en="No expiry" data-i18n-zh="无过期时间">No expiry</span>{% endif %}</strong></p>
         <div class="d-flex flex-wrap gap-2">
           <a class="btn btn-sm btn-primary" href="/metadata/review-tasks/{{ task.id }}"><span data-i18n-en="Review" data-i18n-zh="审核">Review</span></a>
-          <form method="post" action="{{ url_for('frontend.confirm_metadata_review_task', task_id=task.id) }}">
+          {% if task.status == 'pending' %}
+          <form method="post" action="{{ url_for('frontend.confirm_metadata_review_task', task_id=task.id) }}"><input type="hidden" name="_csrf" value="{{ web_csrf }}"><input type="hidden" name="_inbox" value="{{ selectedInboxStatus|default('') }}">
             <button type="submit" class="btn btn-sm btn-outline-success"><span data-i18n-en="Confirm" data-i18n-zh="确认">Confirm</span></button>
           </form>
-          <form method="post" action="{{ url_for('frontend.dismiss_metadata_review_task', task_id=task.id) }}">
+          <form method="post" action="{{ url_for('frontend.dismiss_metadata_review_task', task_id=task.id) }}"><input type="hidden" name="_csrf" value="{{ web_csrf }}"><input type="hidden" name="_inbox" value="{{ selectedInboxStatus|default('') }}">
             <button type="submit" class="btn btn-sm btn-outline-secondary"><span data-i18n-en="Dismiss" data-i18n-zh="忽略">Dismiss</span></button>
           </form>
+          {% else %}
+          <form method="post" action="{{ url_for('frontend.reopen_metadata_review_task', task_id=task.id) }}"><input type="hidden" name="_csrf" value="{{ web_csrf }}"><input type="hidden" name="_inbox" value="{{ selectedInboxStatus|default('') }}">
+            <button type="submit" class="btn btn-sm btn-outline-secondary"><span data-i18n-en="Reopen" data-i18n-zh="重新打开">Reopen</span></button>
+          </form>
+          {% endif %}
         </div>
       </div>
     </div>

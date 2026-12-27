@@ -109,7 +109,57 @@
   </div>
 </div>
 
+{% from 'ui.html' import tr %}
+<div class="modal fade" id="album-preview" tabindex="-1" aria-labelledby="preview-heading">
+  <div class="modal-dialog modal-dialog-scrollable">
+    <div class="modal-content">
+      <div class="modal-header"><h2 class="h5 text-break" id="preview-heading"></h2><button class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button></div>
+      <div class="modal-body"><ol id="preview-tracks" class="list-group list-group-numbered list-group-flush"></ol></div>
+      <div class="modal-footer">
+        <small id="preview-no-editor">{{ tr('No pending review for this album','该专辑暂无待审任务') }}</small>
+        <a class="btn" id="preview-editor">{{ tr('Edit metadata','编辑元数据') }}</a>
+        <button class="btn btn-primary" id="preview-play" disabled>{{ tr('Play album here','在网页播放整专') }}</button>
+      </div>
+    </div>
+  </div>
+</div>
 <script>
+const albumReviews = {{ album_reviews|default({})|tojson }};
+const preview = document.getElementById('album-preview');
+let previewRequest;
+preview.addEventListener('hidden.bs.modal',() => previewRequest?.abort());
+async function previewAlbum(album,card) {
+    const id = String(album.id).replace(/^al-/,'');
+    const editor = document.getElementById('preview-editor');
+    editor.hidden = !albumReviews[id];
+    document.getElementById('preview-no-editor').hidden = !editor.hidden;
+    if (!editor.hidden) editor.href = albumReviews[id];
+    const play = document.getElementById('preview-play');
+    play.disabled = true;
+    document.getElementById('preview-heading').textContent = album.name;
+    const list = document.getElementById('preview-tracks');
+    list.textContent = i18nText('Loading…','加载中…');
+    previewRequest?.abort();
+    const request = previewRequest = new AbortController();
+    const modal = bootstrap.Modal.getOrCreateInstance(preview);
+    preview.addEventListener('hidden.bs.modal', () => card.focus(), {once:true});
+    modal.show(card);
+    try {
+        const tracks = await emoMusic.resolve({kind:'playAlbum',key:id},request.signal);
+        if (request.signal.aborted) return;
+        list.replaceChildren();
+        for (const track of tracks) {
+            const row = document.createElement('li');
+            row.className = 'list-group-item text-break';
+            row.textContent = track.title + ' · ' + track.artist;
+            list.append(row);
+        }
+        play.disabled = false;
+        play.onclick = () => { emoMusic.dispatch('playAlbum',id); modal.hide(); };
+    } catch (error) {
+        if (!request.signal.aborted) list.textContent = error.message;
+    }
+}
 all_album = []
 let isLoading = false;
 let offset = 0;
@@ -214,9 +264,10 @@ function renderPage(albumArray) {
     }
 
     for (const album of albumArray) {
-        const card = document.createElement('div');
+        const card = document.createElement('button');
+        card.type = 'button';
         card.className = 'album-card';
-        card.onclick = () => openEditModal(album);
+        card.onclick = () => window.emoMusic ? previewAlbum(album,card) : openEditModal(album);
         const imgContainer = document.createElement('div');
         imgContainer.className = 'image-container';
         const placeholder = document.createElement('div');
@@ -226,6 +277,7 @@ function renderPage(albumArray) {
         imgContainer.appendChild(placeholder);
         const img = document.createElement('img');
         img.className = 'artist-image';
+        img.loading = 'lazy';
         img.src = album.image;
         img.alt = album.name;
         img.onload = () => { placeholder.style.display = 'none'; };

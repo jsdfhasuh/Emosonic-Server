@@ -1,5 +1,6 @@
 import unittest
 from datetime import timedelta
+from unittest.mock import patch
 
 from flask import current_app
 
@@ -65,6 +66,40 @@ class MetadataInboxTestCase(FrontendTestBase):
             root_folder=root,
             folder=folder,
         )
+
+    def test_budget_and_coverage_show_real_usage_and_distinct_empty_states(self) -> None:
+        url = "/metadata?tab=inbox"
+        with patch("supysonic.frontend.metadata.get_track_metadata_llm_config") as config, \
+                patch("supysonic.frontend.metadata.MetadataBudget") as budget:
+            config.return_value = {}
+            empty = self.client.get(url)
+            self.assertIn("Not configured", empty.data)
+            self.assertIn("No tracks yet", empty.data)
+            budget.assert_not_called()
+            config.return_value = {"monthly_budget_usd": "2.00"}
+            read = budget.return_value.snapshot
+            read.side_effect = OSError("unavailable")
+            self.assertIn("Unavailable", self.client.get(url).data)
+            read.side_effect = None
+            snapshot = {"blocked": False, "safety_buffer_micro_usd": 50000}
+            for period in ("day", "month"):
+                snapshot.update({
+                    f"{period}_reset_at": "2026-12-28T00:00:00+08:00",
+                    f"{period}_limit_micro_usd": 100000,
+                    f"{period}_spent_micro_usd": 30001,
+                    f"{period}_reserved_micro_usd": 20000,
+                    f"{period}_remaining_micro_usd": 49999,
+                })
+            read.return_value = snapshot
+            for title, mood in (("Tagged", '["calm"]'), ("Empty", '[]')):
+                track = self._create_track(title)
+                TrackMetadata.create(track=track, mood_json=mood, provider="local",
+                                     track_last_modification=track.last_modification)
+            page = self.client.get(url)
+            for text in ("Normal", "$0.030001", "$0.020000", "$0.049999", "50.0%"):
+                self.assertIn(text, page.data)
+            snapshot["blocked"] = True
+            self.assertIn("Restricted", self.client.get(url).data)
 
     def test_metadata_inbox_renders_pending_review_task(self):
         artist = Artist.create(name="Review Artist")

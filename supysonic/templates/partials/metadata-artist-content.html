@@ -116,7 +116,7 @@ async function loadArtistMetadataForModal(artist) {
     photoPreview.style.display = 'block';
 
     try {
-        const response = await fetch(`${artistInfoUrl}?f=json&id=${artist.id}${password}`);
+        const response = await webFetch(`${artistInfoUrl}?f=json&id=${artist.id}${password}`);
         if (!response.ok) {
             return;
         }
@@ -335,7 +335,7 @@ document.getElementById('editForm').onsubmit = async function(e) {
         if (artistPhoto) {
             requestData.append('artist_photo', artistPhoto);
         }
-        const response = await fetch('/artists', {
+        const response = await webFetch('/artists', {
             method: 'POST',
             body: requestData
         });

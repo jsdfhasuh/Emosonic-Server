@@ -135,7 +135,7 @@ class WebStrictV2FrontendTestCase(FrontendTestBase):
             "runQueueMutation(resetDevice)",
             "state.playbackState = 'paused'",
             "broadcast.",
-            "strict-v2 队列不支持重复曲目",
+            "Array.from(new Set([...(append ? state.queue : [])",
             "autoplay_blocked",
         ):
             self.assertIn(evidence, response.data)
@@ -152,8 +152,8 @@ class WebStrictV2FrontendTestCase(FrontendTestBase):
         response = self.client.get("/player")
 
         self.assertEqual(response.status_code, 200)
-        self.assertIn("const contextAlreadyExists = Boolean(state.contextId)", response.data)
-        self.assertIn("if (contextAlreadyExists) await syncAuthorityQueue()", response.data)
+        self.assertIn("if (!guard.id)", response.data)
+        self.assertIn("await syncAuthorityQueue(false, proposed)", response.data)
         self.assertNotIn("if (state.queue.length > 1) await syncAuthorityQueue()", response.data)
         self.assertIn("const currentTrackId = state.queue[state.index]", response.data)
         self.assertIn(

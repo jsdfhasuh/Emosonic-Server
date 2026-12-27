@@ -101,7 +101,7 @@
               <button type="button" class="btn btn-primary" data-review-task-action="{{ url_for('frontend.confirm_metadata_review_task', task_id=reviewTask.id) }}" data-review-task-label="confirm"><span data-i18n-en="Confirm Task" data-i18n-zh="确认任务">Confirm Task</span></button>
               <button type="button" class="btn btn-outline-secondary" data-review-task-action="{{ url_for('frontend.dismiss_metadata_review_task', task_id=reviewTask.id) }}" data-review-task-label="dismiss"><span data-i18n-en="Dismiss Task" data-i18n-zh="忽略任务">Dismiss Task</span></button>
             {% else %}
-              <form method="post" action="{{ url_for('frontend.reopen_metadata_review_task', task_id=reviewTask.id) }}?redirect=1&amp;section={{ activeReviewTab }}">
+              <form method="post" action="{{ url_for('frontend.reopen_metadata_review_task', task_id=reviewTask.id) }}?redirect=1&amp;section={{ activeReviewTab }}"><input type="hidden" name="_csrf" value="{{ web_csrf }}"><input type="hidden" name="_inbox" value="{{ selectedInboxStatus|default('') }}">
                 <button type="submit" class="btn btn-warning"><span data-i18n-en="Reopen Task" data-i18n-zh="重新打开任务">Reopen Task</span></button>
               </form>
             {% endif %}
@@ -113,6 +113,7 @@
 </div>
 
 <script src="{{ url_for('static', filename='js/artist-autocomplete.js') }}"></script>
+<script src="{{ url_for('static', filename='js/review-edits.js') }}"></script>
 <script>
   (function() {
     const tabButtons = document.querySelectorAll('[data-review-tab]');
@@ -283,12 +284,12 @@
         artistForm.addEventListener('submit', async function(event) {
           event.preventDefault();
           const requestData = new FormData(artistForm);
-          const response = await fetch(artistForm.action, {
+          const options = {
             method: 'POST',
             body: requestData,
-          });
+          };
           try {
-            const payload = await parseReviewResponse(response, 'Failed to save artist changes');
+            const payload = await reviewEdits.save(artistForm, options);
             applyArtistFormChanges(payload, artistForm);
             syncIssueStatusFromResponse(payload);
             if (primaryArtistAutocomplete && typeof primaryArtistAutocomplete.clear === 'function') {
@@ -311,7 +312,7 @@
           if (!window.confirm(confirmRemoveArtistMessage)) {
             return;
           }
-          const response = await fetch(button.dataset.reviewArtistRemoveAction, {
+          const response = await webFetch(button.dataset.reviewArtistRemoveAction, {
             method: 'POST',
             headers: {'Content-Type': 'application/json'},
           });
@@ -332,6 +333,7 @@
       }
       const artistsPanelHtml = payload.artists_panel_html;
       artistsPanelNode.innerHTML = artistsPanelHtml;
+      reviewEdits.scan();
       if (typeof payload.related_artist_count === 'number') {
         updateRelatedArtistCount(payload.related_artist_count);
       }
@@ -532,13 +534,13 @@
           year: document.getElementById('review-album-year').value,
         };
 
-        const response = await fetch(albumForm.action, {
+        const options = {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
           body: JSON.stringify(payload),
-        });
+        };
         try {
-          const payload = await parseReviewResponse(response, 'Failed to save album changes');
+          const payload = await reviewEdits.save(albumForm, options);
           applyAlbumFormChanges(payload);
           syncIssueStatusFromResponse(payload);
           replaceArtistsPanel(payload);
@@ -580,13 +582,13 @@
           artist_name: row.querySelector('[data-track-artist]').value,
         }));
 
-        const response = await fetch(tracksForm.action, {
+        const options = {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
           body: JSON.stringify({tracks}),
-        });
+        };
         try {
-          const payload = await parseReviewResponse(response, 'Failed to save track changes');
+          const payload = await reviewEdits.save(tracksForm, options);
           applyTrackFormChanges(payload);
           syncIssueStatusFromResponse(payload);
           showReviewFeedback(payload.message || 'Track changes saved', false);
@@ -615,7 +617,7 @@
           return;
         }
         const activeTab = getActiveReviewTab();
-        const response = await fetch(`${button.dataset.reviewTaskAction}?section=${activeTab}`, {
+        const response = await webFetch(`${button.dataset.reviewTaskAction}?section=${activeTab}`, {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
         });

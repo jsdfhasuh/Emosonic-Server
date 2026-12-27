@@ -99,7 +99,7 @@
             <td class="text-break text-danger small">{{ run.error if run.error else "—" }}</td>
             <td class="text-break small">
               {% if run.logs %}
-              <details>
+              <details data-run="{{ [run.job_name, run.started_at|string, run.run_id|default('')|string]|tojson|forceescape }}">
                 <summary>{{ run.logs|length }} <span data-i18n-en="lines" data-i18n-zh="行">lines</span></summary>
                 <pre class="small mb-0">{% for log in run.logs %}[{{ log.timestamp_display }}] {{ log.level }} {{ log.logger }} {{ log.message }}
 {% endfor %}</pre>
@@ -157,6 +157,7 @@
         <div class="console-metric-caption mb-2" data-i18n-en="All known task results in this process." data-i18n-zh="当前进程中记录的所有任务结果。">All known task results in this process.</div>
         <div class="small text-body-secondary" id="last-refresh" data-i18n-en="just now" data-i18n-zh="刚刚">just now</div>
         <button type="button" class="btn btn-light btn-sm mt-2" id="refresh-now"><span data-i18n-en="Refresh now" data-i18n-zh="立即刷新">Refresh now</span></button>
+        <button type="button" class="btn mt-2" id="pause-tasks">{{ tr('Pause','暂停刷新') }}</button>
       </div>
     </div>
   </div>
@@ -212,6 +213,24 @@
     var refreshSeconds = 5;
     var countdown = refreshSeconds;
     var timer = null;
+    let inFlight = null;
+    const pause = document.getElementById('pause-tasks');
+    const showMode = () => {
+      pause.textContent = timer ? i18nText('Pause','暂停刷新') : i18nText('Resume','恢复刷新');
+    };
+    window.addEventListener('emosonic:language-change',showMode);
+    pause.onclick = function () {
+      if (timer) {
+        clearInterval(timer);
+        timer = null;
+        inFlight?.abort();
+        inFlight = null;
+      } else {
+        timer = window.setInterval(tick,1000);
+        fetchData();
+      }
+      showMode();
+    };
 
     function escapeHtml(val) {
       return String(val).replace(/[&<>"']/g, function (c) {
@@ -356,7 +375,38 @@
           "<td class=\"text-break small\">" + formatRunLogs(run.logs) + "</td>" +
           "</tr>";
       }
-      schedulerRunsTbody.innerHTML = rows;
+      const old = new Map();
+      schedulerRunsTbody.querySelectorAll('details[data-run]').forEach(node => {
+        const pre = node.querySelector('pre');
+        old.set(node.dataset.run, {node,top:pre.scrollTop,left:pre.scrollLeft,
+          y:node.getBoundingClientRect().top,focused:node.contains(document.activeElement)});
+      });
+      const content = document.createElement('tbody');
+      content.innerHTML = rows;
+      const restored = [];
+      Array.from(content.rows).forEach((row,index) => {
+        const details = row.querySelector('details');
+        if (!details) return;
+        const run = runs[index];
+        const key = JSON.stringify([run.job_name,String(run.started_at),String(run.run_id ?? '')]);
+        details.dataset.run = key;
+        const original = old.get(key);
+        if (!original) return;
+        original.node.replaceChildren(...details.childNodes);
+        details.replaceWith(original.node);
+        restored.push(original);
+      });
+      schedulerRunsTbody.replaceChildren(...content.children);
+      let anchored = false;
+      for (const {node,top,left,y,focused} of restored) {
+        if (focused) node.querySelector('summary').focus({preventScroll:true});
+        if (!node.open) continue;
+        node.querySelector('pre').scrollTo(left,top);
+        if (!anchored && y < innerHeight && y + node.offsetHeight > 0) {
+          window.scrollBy(0,node.getBoundingClientRect().top-y);
+          anchored = true;
+        }
+      }
     }
 
     function updateScheduler(scheduler) {
@@ -373,20 +423,25 @@
     }
 
     function fetchData() {
+      if (inFlight) return;
+      const request = inFlight = new AbortController();
       countdown = refreshSeconds;
       countdownEl.textContent = countdown;
 
-      fetch(dataUrl)
-        .then(function (r) { return r.json(); })
+      fetch(dataUrl,{signal:request.signal})
+        .then(function (r) { if (!r.ok) throw Error(); return r.json(); })
         .then(function (data) {
+          if (request.signal.aborted) return;
+          if (!data.summary || !Array.isArray(data.tasks)) throw Error();
           updateSummary(data.summary);
           updateTable(data.tasks);
           updateScheduler(data.scheduler);
           lastRefreshEl.textContent = i18nText("just now", "刚刚");
         })
         .catch(function () {
+          if (request.signal.aborted) return;
           lastRefreshEl.textContent = i18nText("refresh failed", "刷新失败");
-        });
+        }).finally(() => { if (inFlight === request) inFlight = null; });
     }
 
     function tick() {

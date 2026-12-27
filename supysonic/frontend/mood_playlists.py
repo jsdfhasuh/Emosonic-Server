@@ -1,4 +1,7 @@
-from flask import current_app, flash, redirect, render_template, request, url_for
+from flask import abort, current_app, flash, redirect, render_template, request, url_for
+
+from ..home_smart_cards import _build_home_smart_card_context
+from .playlist import ordered_tracks, playlist_ids
 
 from ..mood_scene_playlist_service import (
     DEFAULT_MOOD_SCENE_DAILY_PLAYLIST_LIMIT,
@@ -52,6 +55,8 @@ def mood_playlists_refresh_all():
 
 @frontend.route("/mood-playlists/<scene_key>/refresh", methods=["POST"])
 def mood_playlists_refresh_scene(scene_key):
+    if scene_key not in SCENE_PLAYLISTS:
+        abort(404)
     result = create_or_update_daily_mood_scene_playlist_for_user(
         request.user,
         scene_key,
@@ -70,6 +75,8 @@ def mood_playlists_refresh_scene(scene_key):
 
 @frontend.route("/mood-playlists/<scene_key>/save", methods=["POST"])
 def mood_playlists_save_scene(scene_key):
+    if scene_key not in SCENE_PLAYLISTS:
+        abort(404)
     day = getRecommendationDay()
     source = get_daily_mood_scene_playlist_for_user(request.user, scene_key, day=day)
     if source is None:
@@ -93,14 +100,18 @@ def mood_playlists_save_scene(scene_key):
     return redirect(url_for("frontend.playlist_details", uid=playlist.id))
 
 
-def _build_mood_playlist_cards(user, day: str, limit: int) -> list:
+def _build_mood_playlist_cards(user: object, day: str, limit: int, *, home: bool = False,
+                               only: str | None = None) -> list:
     cards = []
+    candidates = None
     preview_limit = min(MOOD_SCENE_PAGE_TRACK_LIMIT, limit)
-    for scene_key in list_mood_scene_playlist_keys():
+    for scene_key in ([only] if only else list_mood_scene_playlist_keys()):
+        if home and len(cards) == 4:
+            break
         scene = SCENE_PLAYLISTS[scene_key]
         playlist = get_daily_mood_scene_playlist_for_user(user, scene_key, day=day)
         if playlist is not None:
-            tracks = playlist.get_tracks()
+            tracks = [track for track in ordered_tracks(playlist_ids(playlist)) if track]
             status = "ready"
             status_en = "ready"
             status_zh = "已生成"
@@ -108,10 +119,15 @@ def _build_mood_playlist_cards(user, day: str, limit: int) -> list:
             track_count = len(tracks)
             reasons_by_track_id = {}
         else:
+            if candidates is None:
+                candidates = _build_home_smart_card_context(user)
             preview_results = get_mood_scene_playlist(
                 scene_key,
                 limit=preview_limit,
                 user=user,
+                tracks=candidates["eligible_tracks"],
+                metadata_by_track_id=candidates["metadata_by_track_id"],
+                preferences=candidates["preferences"],
             )
             reasons_by_track_id = {
                 str(result["track"].id): result.get("reasons") or []
@@ -133,6 +149,9 @@ def _build_mood_playlist_cards(user, day: str, limit: int) -> list:
                 "status_en": status_en,
                 "status_zh": status_zh,
                 "track_count": track_count,
+                "full_tracks": tracks if playlist is not None else display_tracks,
+                "covers": list({t.album_id: t for t in display_tracks}.values())[:4],
+                "title_en": scene_key.replace("_", " ").title(),
                 "tracks": [
                     {
                         "track": track,

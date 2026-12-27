@@ -1,250 +1,29 @@
-{#-
- This file is part of Supysonic.
- Supysonic is a Python implementation of the Subsonic server API.
-
- Distributed under terms of the GNU AGPLv3 license.
--#}
 {% extends "layout.html" %}
-{% block title %}Playlist · Emosonic Server{% endblock %}
-{% block document_title_en %}Playlist · Emosonic Server{% endblock %}
-{% block document_title_zh %}播放列表 · Emosonic Server{% endblock %}
-{% block navbar_playlists %}
-<a class="nav-link active" aria-current="page" href="{{ url_for('frontend.playlist_index') }}"><span data-i18n-en="Playlists" data-i18n-zh="播放列表">Playlists</span></a>
-{% endblock %}
+{% from "music_rows.html" import playlist_nav, track_row, play with context %}
+{% set owner = request.user.id == playlist.user_id %}
 {% block page_title %}{{ playlist.name }}{% endblock %}
-{% block page_subtitle %}<span data-i18n-en="Inspect playlist metadata, adjust publication settings, and review the ordered tracks that belong to this collection." data-i18n-zh="查看播放列表元数据、调整公开设置，并检查这个集合中的有序曲目。">Inspect playlist metadata, adjust publication settings, and review the ordered tracks that belong to this collection.</span>{% endblock %}
+{% block page_actions %}
+  <a class="btn" href="{{ url_for('frontend.playlist_export',uid=playlist.id) }}">{{ tr('Export M3U','导出 M3U') }}</a>
+  {% if items %}{{ play('playPlaylist',playlist.id,'Play all','全部播放','',true) }}{{ play('enqueuePlaylist',playlist.id,'Enqueue all','全部入队') }}{% endif %}
+{% endblock %}
 {% block body %}
-<div class="row row-cols-1 row-cols-md-3 g-3 console-section-spacer">
-  <div class="col">
-    <div class="card console-metric-card">
-      <div class="card-header"><span data-i18n-en="Owner" data-i18n-zh="拥有者">Owner</span></div>
-      <div class="card-body">
-        <div class="console-metric-value">{{ playlist.user.name }}</div>
-        <div class="console-metric-caption" data-i18n-en="Account that owns this playlist." data-i18n-zh="拥有这个播放列表的账号。">Account that owns this playlist.</div>
-      </div>
-    </div>
-  </div>
-  <div class="col">
-    <div class="card console-metric-card">
-      <div class="card-header"><span data-i18n-en="Tracks" data-i18n-zh="曲目数">Tracks</span></div>
-      <div class="card-body">
-        <div class="console-metric-value">{{ playlist.get_tracks()|length }}</div>
-        <div class="console-metric-caption" data-i18n-en="Number of entries currently stored in this playlist." data-i18n-zh="当前这个播放列表中包含的条目数量。">Number of entries currently stored in this playlist.</div>
-      </div>
-    </div>
-  </div>
-  <div class="col">
-    <div class="card console-metric-card">
-      <div class="card-header"><span data-i18n-en="Visibility" data-i18n-zh="可见性">Visibility</span></div>
-      <div class="card-body">
-        <div class="console-metric-value" data-i18n-en="{{ 'PUBLIC' if playlist.public else 'PRIVATE' }}" data-i18n-zh="{{ '公开' if playlist.public else '私有' }}">{{ 'PUBLIC' if playlist.public else 'PRIVATE' }}</div>
-        <div class="console-metric-caption" data-i18n-en="Publication state exposed to other users." data-i18n-zh="是否向其他用户公开。">Publication state exposed to other users.</div>
-      </div>
-    </div>
-  </div>
-</div>
-
-{% if playlist.user.id == request.user.id %}
-<div class="card console-section-spacer">
-  <div class="card-header"><span data-i18n-en="Edit playlist" data-i18n-zh="编辑播放列表">Edit playlist</span></div>
-  <div class="card-body">
-    <form method="post" class="d-flex flex-column gap-4">
-      <div>
-        <label class="form-label" for="name"><span data-i18n-en="Playlist name" data-i18n-zh="播放列表名称">Playlist name</span></label>
-        <input type="text" class="form-control" id="name" name="name" value="{{ playlist.name }}">
-      </div>
-      <div class="form-check form-switch border rounded-4 p-3">
-        <input type="checkbox" class="form-check-input" role="switch" id="public" name="public" {% if playlist.public %}checked="true"{% endif %}>
-        <label class="form-check-label ms-2" for="public">
-          <strong data-i18n-en="Make playlist public" data-i18n-zh="公开播放列表">Make playlist public</strong><br>
-          <small class="console-muted" data-i18n-en="Public playlists are visible to other users with access to the server." data-i18n-zh="公开播放列表会对有权限访问服务器的其他用户可见。">Public playlists are visible to other users with access to the server.</small>
-        </label>
-      </div>
-      <div class="d-flex justify-content-end">
-        <button class="btn btn-dark" type="submit"><span data-i18n-en="Update playlist" data-i18n-zh="更新播放列表">Update playlist</span></button>
-      </div>
-    </form>
-  </div>
-</div>
+{{ playlist_nav() }}
+{% if owner %}
+<details class="mb-3"><summary>{{ tr('Edit playlist','编辑歌单') }}</summary>
+  <form method="post" class="row-actions mt-2">{{ csrf() }}
+    <input class="form-control w-auto" name="name" required maxlength="255" value="{{ playlist.name }}" aria-label="Name">
+    <label><input type="checkbox" name="public" {{ 'checked' if playlist.public }}> {{ tr('Public','公开') }}</label>
+    <button class="btn btn-primary">{{ tr('Save','保存') }}</button>
+    <button type="button" class="btn btn-outline-danger" data-bs-toggle="modal" data-bs-target="#confirm-delete" data-href="{{ url_for('frontend.playlist_delete',uid=playlist.id) }}">{{ tr('Delete','删除') }}</button>
+  </form>
+</details>
+<div class="modal fade" tabindex="-1" id="confirm-delete"><div class="modal-dialog"><div class="modal-content p-4">
+  <h2 class="h5">{{ tr('Delete playlist?','确认删除歌单？') }} {{ playlist.name }}</h2>
+  <form method="post" data-confirm-form>{{ csrf() }}<button class="btn btn-danger" disabled>{{ tr('Delete','删除') }}</button>
+  <button class="btn" type="button" data-bs-dismiss="modal">{{ tr('Cancel','取消') }}</button></form>
+</div></div></div>
+<form class="input-group mb-3" id="playlist-search"><input class="form-control" type="search" name="q" required data-i18n-attr="placeholder,aria-label" data-i18n-en="Find tracks to add" data-i18n-zh="搜索并追加歌曲"><button class="btn">{{ tr('Search','搜索') }}</button></form>
+<form method="post" id="playlist-append">{{ csrf() }}<input type="hidden" name="revision" value="{{ revision }}"><input type="hidden" name="action" value="append"><div id="playlist-matches" role="status"></div></form>
 {% endif %}
-
-<div class="card">
-  <div class="card-header"><span data-i18n-en="Tracks" data-i18n-zh="曲目">Tracks</span></div>
-  <div class="table-responsive">
-    <table class="table table-hover align-middle mb-0">
-      <thead>
-        <tr>
-          <th data-i18n-en="Artist" data-i18n-zh="艺人">Artist</th>
-          <th data-i18n-en="Title" data-i18n-zh="标题">Title</th>
-          <th data-i18n-en="Album" data-i18n-zh="专辑">Album</th>
-          <th data-i18n-en="Length" data-i18n-zh="时长">Length</th>
-          <th data-i18n-en="Share" data-i18n-zh="分享">Share</th>
-        </tr>
-      </thead>
-      <tbody>
-        {% for t in playlist.get_tracks() %}
-        <tr>
-          <td>{{ t.album.artist.name }}</td>
-          <td>{{ t.title }}</td>
-          <td>{{ t.album.name }}</td>
-          <td>{{ t.duration_str() }}</td>
-          <td>
-            <button
-              type="button"
-              class="btn btn-outline-dark btn-sm open-share-modal"
-              data-share-url="{{ url_for('frontend.create_track_share', tid=t.id) }}"
-              data-track-title="{{ t.title }}"
-              data-track-artist="{{ t.album.artist.name }}"
-            >
-              <span data-i18n-en="Create share link" data-i18n-zh="创建分享链接">Create share link</span>
-            </button>
-          </td>
-        </tr>
-        {% endfor %}
-      </tbody>
-    </table>
-  </div>
-</div>
-
-<div class="modal fade" id="confirm-share" data-bs-backdrop="static" data-bs-keyboard="true" tabindex="-1" aria-labelledby="confirm-share-label" aria-hidden="true">
-  <div class="modal-dialog modal-dialog-centered">
-    <div class="modal-content">
-      <div class="modal-header">
-        <h1 class="modal-title fs-5" id="confirm-share-label"><span data-i18n-en="Create public share link?" data-i18n-zh="创建公开分享链接？">Create public share link?</span></h1>
-        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close" data-i18n-en="Close" data-i18n-zh="关闭" data-i18n-attr="aria-label"></button>
-      </div>
-      <div class="modal-body">
-        <p class="mb-2" data-i18n-en="You are about to create a public listening link for this track:" data-i18n-zh="你即将为这首曲目创建公开收听链接：">You are about to create a public listening link for this track:</p>
-        <div class="border rounded-4 p-3 bg-body-tertiary">
-          <div class="console-table-title" id="share-track-title">-</div>
-          <small class="console-muted" id="share-track-artist">-</small>
-        </div>
-        <p class="console-muted mt-3 mb-0" data-i18n-en="Anyone with the generated link will be able to stream this song until you disable the share." data-i18n-zh="任何拿到该链接的人都能播放这首歌，直到你关闭分享。">Anyone with the generated link will be able to stream this song until you disable the share.</p>
-      </div>
-      <div class="modal-footer">
-        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal"><span data-i18n-en="Cancel" data-i18n-zh="取消">Cancel</span></button>
-        <a href="#" class="btn btn-dark" id="confirm-share-link"><span data-i18n-en="Create link" data-i18n-zh="创建链接">Create link</span></a>
-      </div>
-    </div>
-  </div>
-</div>
-
-<div class="modal fade" id="share-created" data-bs-backdrop="static" data-bs-keyboard="true" tabindex="-1" aria-labelledby="share-created-label" aria-hidden="true">
-  <div class="modal-dialog modal-dialog-centered">
-    <div class="modal-content">
-      <div class="modal-header">
-        <h1 class="modal-title fs-5" id="share-created-label"><span data-i18n-en="Share link ready" data-i18n-zh="分享链接已生成">Share link ready</span></h1>
-        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close" data-i18n-en="Close" data-i18n-zh="关闭" data-i18n-attr="aria-label"></button>
-      </div>
-      <div class="modal-body">
-        <p class="mb-2"><span data-i18n-en="Use this public link to share " data-i18n-zh="使用这个公开链接分享 ">Use this public link to share </span><strong id="share-created-title">track</strong><span data-i18n-en=" with anyone." data-i18n-zh=" 给任何人。"> with anyone.</span></p>
-        <div class="input-group">
-          <input type="text" class="form-control" id="share-link-field" value="" readonly>
-          <button class="btn btn-dark" type="button" id="copy-share-link"><span data-i18n-en="Copy link" data-i18n-zh="复制链接">Copy link</span></button>
-        </div>
-        <small class="console-muted d-block mt-2" id="share-link-status" data-i18n-en="Anyone with this URL can stream the shared track." data-i18n-zh="任何拥有此链接的人都可以播放这首分享曲目。">Anyone with this URL can stream the shared track.</small>
-      </div>
-      <div class="modal-footer">
-        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal"><span data-i18n-en="Close" data-i18n-zh="关闭">Close</span></button>
-        <a href="#" target="_blank" rel="noopener noreferrer" class="btn btn-dark" id="open-share-link"><span data-i18n-en="Open link" data-i18n-zh="打开链接">Open link</span></a>
-      </div>
-    </div>
-  </div>
-</div>
-<script>
-  document.addEventListener('DOMContentLoaded', function() {
-    async function copyTextWithFallback(text, field) {
-      if (navigator.clipboard && window.isSecureContext) {
-        await navigator.clipboard.writeText(text);
-        return true;
-      }
-
-      field.removeAttribute('readonly');
-      field.focus();
-      field.select();
-      field.setSelectionRange(0, field.value.length);
-      const copied = document.execCommand('copy');
-      field.setAttribute('readonly', 'readonly');
-      return copied;
-    }
-
-    const shareModalElement = document.getElementById('confirm-share');
-    const shareModal = shareModalElement ? new bootstrap.Modal(shareModalElement) : null;
-    const confirmShareLink = document.getElementById('confirm-share-link');
-    const shareTrackTitle = document.getElementById('share-track-title');
-    const shareTrackArtist = document.getElementById('share-track-artist');
-    const shareCreatedElement = document.getElementById('share-created');
-    const shareCreatedModal = shareCreatedElement ? new bootstrap.Modal(shareCreatedElement) : null;
-    const shareCreatedTitle = document.getElementById('share-created-title');
-    const openShareLink = document.getElementById('open-share-link');
-
-    const copyShareButton = document.getElementById('copy-share-link');
-    if (copyShareButton) {
-      copyShareButton.addEventListener('click', async function() {
-        const field = document.getElementById('share-link-field');
-        const status = document.getElementById('share-link-status');
-        try {
-          const copied = await copyTextWithFallback(field.value, field);
-          if (!copied) {
-            throw new Error('copy failed');
-          }
-          status.textContent = i18nText('Share link copied to clipboard.', '分享链接已复制到剪贴板。');
-        } catch (error) {
-          field.select();
-          field.setSelectionRange(0, field.value.length);
-          status.textContent = i18nText('Clipboard access unavailable. The link is selected for manual copy.', '无法访问剪贴板，链接已选中，可手动复制。');
-        }
-      });
-    }
-
-    function setConfirmShareLinkLabel(enText, zhText) {
-      const label = confirmShareLink.querySelector('[data-i18n-en][data-i18n-zh]') || confirmShareLink;
-      label.setAttribute('data-i18n-en', enText);
-      label.setAttribute('data-i18n-zh', zhText);
-      label.textContent = i18nText(enText, zhText);
-    }
-
-    document.querySelectorAll('.open-share-modal').forEach((button) => {
-      button.addEventListener('click', function() {
-        confirmShareLink.dataset.shareUrl = this.dataset.shareUrl;
-        shareTrackTitle.textContent = this.dataset.trackTitle || '-';
-        shareTrackArtist.textContent = this.dataset.trackArtist || '-';
-        shareModal.show();
-      });
-    });
-
-    confirmShareLink.addEventListener('click', async function(event) {
-      event.preventDefault();
-      const createUrl = this.dataset.shareUrl;
-      if (!createUrl) {
-        return;
-      }
-
-      this.classList.add('disabled');
-      setConfirmShareLinkLabel('Creating...', '正在创建...');
-      try {
-        const response = await fetch(createUrl, {
-          method: 'POST',
-          headers: { 'X-Requested-With': 'fetch' },
-        });
-        const payload = await response.json();
-        if (!response.ok || payload.status !== 'success') {
-          throw new Error(payload.message || i18nText('Failed to create share link', '创建分享链接失败'));
-        }
-
-        document.getElementById('share-link-field').value = payload.shareUrl;
-        shareCreatedTitle.textContent = payload.trackTitle || 'track';
-        openShareLink.href = payload.shareUrl;
-        document.getElementById('share-link-status').textContent = i18nText('Anyone with this URL can stream the shared track.', '任何拥有此链接的人都可以播放这首分享曲目。');
-        shareModal.hide();
-        shareCreatedModal.show();
-      } catch (error) {
-        alert(error.message);
-      } finally {
-        this.classList.remove('disabled');
-        setConfirmShareLinkLabel('Create link', '创建链接');
-      }
-    });
-  });
-</script>
+<div class="card p-3">{% for track in items %}{{ track_row(track,'',owner,loop.index0,loop.length,revision,true) }}{% else %}{{ tr('Empty playlist','歌单里还没有歌') }}{% endfor %}</div>
 {% endblock %}

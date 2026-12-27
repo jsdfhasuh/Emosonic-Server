@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 
 import argparse
+import json
 import logging
 import math
 import os
 import re
+import shutil
 import struct
 import sys
 import wave
@@ -22,7 +24,7 @@ if re.fullmatch(r"[0-9a-f]{40}", server_build_commit) is None:
 
 from flask import abort, jsonify, request
 
-from supysonic.db import Album, Artist, Folder, Track, User, close_connection
+from supysonic.db import Album, Artist, Folder, Track, TrackMetadata, User, close_connection
 from supysonic.emo.ws_store import (
     getPlaybackContextStateForUser,
     getPlaybackControlTransaction,
@@ -33,7 +35,11 @@ from supysonic.web import create_application
 from tests.testbase import TestConfig
 
 
-def _write_tone(path: Path, frequency: float, duration_seconds: int = 90) -> None:
+# Allow both restart checks and the complete handoff run before natural EOF.
+TONE_SECONDS = 180
+
+
+def _write_tone(path: Path, frequency: float, duration_seconds: int = TONE_SECONDS) -> None:
     if path.exists():
         return
     sample_rate = 8000
@@ -79,7 +85,7 @@ def _seed_library(state_dir: Path) -> None:
             disc=1,
             number=number,
             title=title,
-            duration=90,
+            duration=TONE_SECONDS,
             has_art=False,
             album=album,
             artist=artist,
@@ -92,7 +98,38 @@ def _seed_library(state_dir: Path) -> None:
         )
 
 
-def create_acceptance_application(state_dir: Path, port: int):
+def _seed_discovery(state_dir: Path) -> None:
+    """Test-only metadata over local tones. No external library or model."""
+    if User.get_or_none(User.name == "listener"):
+        return
+    UserManager.add("listener", "Listen1", admin=False)
+    root = Folder.get(Folder.root == True)
+    scenes = [
+        ("夜航", "深夜", "平静", "氛围", "ambient", 28),
+        ("窗外", "学习", "沉思", "器乐", "classical", 42),
+        ("南方来信", "通勤", "怀旧", "粤语流行", "cantopop", 55),
+        ("晴天", "运动", "明亮", "节奏", "pop", 80),
+    ]
+    for index, (title, scene, mood, tag, genre, energy) in enumerate(scenes):
+        artist = Artist.create(name=["远山", "木星电台", "江屿", "风向标"][index])
+        album = Album.create(name=title, artist=artist)
+        for number in range(1, 7):
+            path = state_dir / "media" / f"scene-{index}-{number}.wav"
+            shutil.copyfile(state_dir / "media" / "strict-one.wav", path)
+            track = Track.create(
+                disc=1, number=number, title=f"{title} · {number:02d}", duration=TONE_SECONDS,
+                album=album, artist=artist, genre=genre, bitrate=128, play_count=7-number,
+                path=str(path), last_modification=1, root_folder=root, folder=root,
+            )
+            TrackMetadata.create(
+                track=track, track_last_modification=1, mood_json=json.dumps([mood]),
+                scene_json=json.dumps([scene]), tags_json=json.dumps([tag]),
+                language="yue" if index == 2 else "zh", energy=energy,
+                confidence=0.9, provider="llm", source="llm",
+            )
+
+
+def create_acceptance_application(state_dir: Path, port: int, discovery: bool = False):
     state_dir.mkdir(parents=True, exist_ok=True)
     config = TestConfig(True, True)
     config.BASE["database_uri"] = "sqlite:///" + str(state_dir / "acceptance.db")
@@ -143,6 +180,8 @@ def create_acceptance_application(state_dir: Path, port: int):
 
     with app.app_context():
         _seed_library(state_dir)
+        if discovery:
+            _seed_discovery(state_dir)
     close_connection()
     return app
 
@@ -151,10 +190,11 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--state-dir", type=Path, required=True)
     parser.add_argument("--port", type=int, default=5081)
+    parser.add_argument("--discovery", action="store_true")
     args = parser.parse_args()
 
     logging.getLogger("werkzeug").setLevel(logging.ERROR)
-    app = create_acceptance_application(args.state_dir, args.port)
+    app = create_acceptance_application(args.state_dir, args.port, args.discovery)
     from supysonic.emo.ws import socketio
 
     socketio.run(

@@ -19,7 +19,7 @@
     <div class="card">
       <div class="card-header"><span data-i18n-en="Folder registration" data-i18n-zh="文件夹登记">Folder registration</span></div>
       <div class="card-body">
-        <form method="post" class="d-flex flex-column gap-4">
+        <form method="post" class="d-flex flex-column gap-4"><input type="hidden" name="_csrf" value="{{ web_csrf }}">
           <div>
             <label class="form-label" for="name"><span data-i18n-en="Folder name" data-i18n-zh="文件夹名称">Folder name</span></label>
             <input type="text" class="form-control" id="name" name="name" value="{{ request.form.name }}" placeholder="Display name for this library source" data-i18n-en="Display name for this library source" data-i18n-zh="这个曲库来源的显示名称" data-i18n-attr="placeholder">

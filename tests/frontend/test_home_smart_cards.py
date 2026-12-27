@@ -126,8 +126,20 @@ class HomeSmartCardsFrontendTestCase(FrontendTestBase):
         self.assertIn("Study focus", rv.data)
         self.assertIn("Cantonese nostalgia", rv.data)
         self.assertIn("Night 1", rv.data)
-        self.assertIn("scene: 深夜", rv.data)
-        self.assertIn("language: yue", rv.data)
+        self.assertNotIn("scene: 深夜", rv.data)
+        self.assertNotIn("language: yue", rv.data)
+        for label in ("适合深夜", "Late night", "粤语", "Cantonese"):
+            self.assertIn(label, rv.data)
+        result = self.client.get("/player/smart-cards/night")
+        self.assertEqual(result.headers["Cache-Control"], "no-store")
+        self.assertIn(result.json["revision"], rv.data)
+        self.assertEqual(len(result.json["tracks"]), 6)
+        self.assertEqual(self.client.get("/player/smart-cards/tonight").status_code, 404)
+        self.assertEqual(self.client.get("/player/smart-cards/healing").status_code, 404)
+        with self.client.session_transaction() as session:
+            session["userid"] = str(User.get(name="bob").id)
+        other = self.client.get("/player/smart-cards/night")
+        self.assertNotEqual(other.json["revision"], result.json["revision"])
 
 
 if __name__ == "__main__":

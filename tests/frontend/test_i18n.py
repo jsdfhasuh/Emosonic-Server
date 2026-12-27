@@ -85,10 +85,10 @@ class I18nTemplateTestCase(unittest.TestCase):
         self.assertIn("window.setTimeout(filterAlbumCards, 0)", album_template)
 
     def test_dynamic_share_buttons_keep_i18n_labels(self):
-        playlist_template = read_project_file("supysonic", "templates", "playlist.html")
+        playlist_template = read_project_file("supysonic", "templates", "music_rows.html")
         shares_template = read_project_file("supysonic", "templates", "shares.html")
 
-        self.assertIn("function setConfirmShareLinkLabel", playlist_template)
+        self.assertIn("tr('Share','分享')", playlist_template)
         self.assertNotIn("this.textContent = i18nText('Creating...'", playlist_template)
         self.assertIn("function setCopyButtonLabel", shares_template)
         self.assertNotIn("button.textContent = i18nText('Copied'", shares_template)

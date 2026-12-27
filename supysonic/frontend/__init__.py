@@ -64,6 +64,7 @@ from ..emo.strict_v2_readiness import (
 )
 from ..emo.ws_store import getPlaybackContextWithDeviceStates, listUserPlaybackContexts
 from ..home_smart_cards import build_home_smart_cards
+from ..album_discovery_settings import album_discovery_target_user
 from ..managers.user import UserManager
 from ..api.media import __new_get_cover_path
 from ..cache import CacheMiss
@@ -118,9 +119,14 @@ ANONYMOUS_FRONTEND_ENDPOINTS = {
 }
 
 
-@frontend.context_processor
-def inject_metadata():
+@frontend.app_context_processor
+def inject_metadata() -> dict:
+    user = getattr(request, "user", None)
+    if user and "web_csrf" not in session:
+        session["web_csrf"] = secrets.token_urlsafe(32)
     return {
+        "web_csrf": session.get("web_csrf"),
+        "show_discovery": bool(user and user.name == album_discovery_target_user(current_app.config)),
         "version": VERSION,
         "download_url": DOWNLOAD_URL,
         "allow_user_registration": current_app.config["WEBAPP"].get(
@@ -153,6 +159,43 @@ def login_check():
 
 
 @frontend.before_request
+def protect_session_write() -> Response | None:
+    if request.method != "POST" or not request.user:
+        return None
+    if request.endpoint in ANONYMOUS_FRONTEND_ENDPOINTS | {
+        "frontend.emo_browser_auth_password",
+        "frontend.album_discovery_index", "frontend.album_discovery_confirm",
+        "frontend.user_avatar_generate", "frontend.user_avatar_update", "frontend.user_avatar_remove",
+    }:
+        return None  # These have independent session and token contracts.
+    expected = session.get("web_csrf")
+    supplied = request.headers.get("X-CSRF-Token") or request.form.get("_csrf", "")
+    if expected and supplied.isascii() and hmac.compare_digest(expected, supplied):
+        return None
+    message = "Session expired. Refresh the page and retry. 会话已失效，请刷新页面后重试。"
+    if request.is_json or "X-CSRF-Token" in request.headers:
+        response = jsonify(ok=False, status="error", error=message, message=message)
+        response.status_code = 403
+        return response
+    return Response(message, status=403, mimetype="text/plain")
+
+
+@frontend.after_request
+def review_form_result(response: Response) -> Response:
+    if request.method == "POST" and response.is_json and response.status_code != 403 and request.endpoint in {
+        "frontend.confirm_metadata_review_task", "frontend.dismiss_metadata_review_task",
+        "frontend.reopen_metadata_review_task",
+    } and "_inbox" in request.form:
+        status = request.form.get("_inbox")
+        data = response.get_json()
+        flash(data.get("message", "Review failed"), "success" if response.status_code < 300 else "danger")
+        if status in {"pending", "confirmed", "dismissed", "all"}:
+            return redirect(url_for("frontend.metadata", tab="inbox", status=status))
+        return redirect(url_for("frontend.metadata_review_task", task_id=request.view_args["task_id"]))
+    return response
+
+
+@frontend.before_request
 def scan_status():
     if not request.user or not request.user.admin:
         return
@@ -168,9 +211,7 @@ def scan_status():
 
 
 @frontend.route("/")
-def index():
-    device_rows = getDeviceMonitorRows() if request.user and request.user.admin else []
-    device_summary = getDeviceMonitorSummary(device_rows) if request.user and request.user.admin else None
+def index() -> str:
     client_release_downloads = None
     if current_app.config["WEBAPP"].get("mount_client_releases", True):
         client_release_downloads = {
@@ -182,13 +223,15 @@ def index():
         "albums": Album.select().count(),
         "tracks": Track.select().count(),
     }
-    smart_cards = build_home_smart_cards(request.user)
+    smart_cards = playback.web_smart_cards()
     return render_template(
         "home.html",
         stats=stats,
         smart_cards=smart_cards,
-        device_summary=device_summary,
-        recent_devices=device_rows[:5],
+        moods=mood_playlists._build_mood_playlist_cards(
+            request.user, mood_playlists.getRecommendationDay(),
+            mood_playlists._configured_playlist_limit(), home=True,
+        ),
         client_release_downloads=client_release_downloads,
     )
 
@@ -759,6 +802,8 @@ def _filter_and_backfill_recommendation_tracks(
 
 
 def _build_recommendation_context(user, count: int) -> Dict[str, object]:
+    from .playlist import ordered_tracks, playlist_ids
+
     source = "daily"
     playlist = getRecommendedPlaylistForDay(user)
     if playlist is None:
@@ -768,7 +813,7 @@ def _build_recommendation_context(user, count: int) -> Dict[str, object]:
     if playlist is not None:
         tracks = _filter_and_backfill_recommendation_tracks(
             user,
-            playlist.get_tracks(),
+            [track for track in ordered_tracks(playlist_ids(playlist)) if track],
             count,
         )
     else:
@@ -1025,6 +1070,8 @@ def recommendation_agent_starter_playlist() -> Response:
             }
         )
 
+    if raw_data.get("registerRequest") is not True:
+        return jsonify(ok=True, mode="registration_required")
     music_request = _find_existing_agent_starter_music_request(
         request.user,
         artist_name,
@@ -1055,7 +1102,7 @@ def recommendation_agent_starter_playlist() -> Response:
     )
 
 
-@frontend.route("/recommendations/agent", methods=["GET", "POST"])
+@frontend.post("/recommendations/agent")
 @login_only
 def recommendation_agent():
     request_id = getattr(g, "supysonic_request_id", None)
@@ -1238,7 +1285,7 @@ def _sse_prelude():
     return ": " + (" " * 4096) + "\n\n"
 
 
-@frontend.route("/recommendations/agent/stream", methods=["GET", "POST"])
+@frontend.post("/recommendations/agent/stream")
 @login_only
 def recommendation_agent_stream():
     request_id = getattr(g, "supysonic_request_id", None)
@@ -1704,3 +1751,4 @@ from .music_requests import *
 from .metadata import *
 from .share import *
 from .album_discovery import *
+from . import mood_playlists, playback

@@ -264,7 +264,9 @@ class AdminTasksTestCase(FrontendTestBase):
         rv = self.client.get("/admin/tasks")
         self.assertIn("admin/tasks/data", rv.data)
         self.assertIn("setInterval", rv.data)
-        self.assertIn("fetch(dataUrl)", rv.data)
+        self.assertIn("fetch(dataUrl,", rv.data)
+        self.assertIn("pause-tasks", rv.data)
+        self.assertIn("details[data-run]", rv.data)
         self.assertIn('"refresh-now"', rv.data)
 
 

@@ -1,58 +1,55 @@
-# Delta Spec: `web-admin-and-metadata`
+# Delta Spec: web-admin-and-metadata
 
 ## ADDED Requirements
 
-### Requirement: Metadata Enrichment Coverage and Budget Observability Bar
-管理员元数据工作台 MUST 复用已有配置与 `MetadataBudget.snapshot()`，只读展示覆盖率、日/月预算、预留、剩余、限制与真实重置时间，区分未配置和读取失败，不新增预算计量或调度服务。
+### Requirement: Read-only coverage and budget status
 
-#### Scenario: 管理员查看预算与补全进度
-- **GIVEN** `/metadata` 可读取当前曲库统计及已配置预算快照
-- **WHEN** 页面渲染
-- **THEN** 覆盖率使用满足现有 `has_semantic_track_metadata` 语义的曲目数 / 当前有效曲库总数（零曲目显示暂无）；按既有 micro USD 金额和 Asia/Shanghai 周期展示日/月已用、预留、有效上限、安全缓冲、剩余与重置时间，已知受限状态明确提示；不触发外部请求、写账本或重置
+元数据工作台 MUST 只读复用已有配置、`budget_is_configured`、`MetadataBudget.snapshot()` 和语义质量定义。仅管理员有权访问。
 
-#### Scenario: 预算未配置或读取失败
-- **GIVEN** 预算未配置，或已配置但快照/配置读取失败
-- **WHEN** 管理员打开页面
-- **THEN** 分别显示未配置或状态不可用，不能把读取失败当作未启用或零消耗；元数据其他页面能力仍可用
+#### Scenario: 查看已配置预算与覆盖率
+- **WHEN** 打开元数据工作台
+- **THEN** 清晰呈现日/月消耗、预留、有效上限、余额、安全缓冲和 Asia/Shanghai 重置时间，区分正常和受限。Progress 与文本使用同一组数字，按 micro USD 正确换算。有效曲库为分母，分子等价于 `has_semantic_track_metadata`，避免逐曲查询。无补全、外部模型调用或账本写入
 
-### Requirement: Non-JSON Browser Transitions and Unsaved-Change Guardrails in Metadata Review
-元数据收件箱与审阅详情的浏览器操作 MUST 返回可阅读的页面或局部更新，保留原 JSON 调用方；未保存修改时不误报可确认。
+#### Scenario: 未配置、读取失败或空库
+- **WHEN** 配置缺失、账本不可用或有效曲目为零
+- **THEN** 分开显示未配置、不可用或暂无数据。读取失败不展示虚假的零花费，空库不产生无效百分比
 
-#### Scenario: 收件箱确认、忽略或重新打开任务
-- **GIVEN** 管理员位于 `/metadata?tab=inbox` 的适用任务状态
-- **WHEN** 通过带 CSRF 的表单或异步操作执行确认/忽略/重新打开
-- **THEN** 实际成功后返回相应列表/详情及提示、保留有效筛选，不整页展示裸 JSON；失败显示真实错误；已确认/忽略视图只展示适用操作
+### Requirement: Metadata review and inbox navigation
 
-#### Scenario: 编辑审阅字段尚未保存
-- **GIVEN** 管理员修改 `/metadata/review-tasks/<task_id>` 内字段且尚未保存
-- **WHEN** 尝试确认或离开/刷新页面
-- **THEN** 提示先保存，真实未保存时提醒离开；成功保存后清除 dirty 状态，依据服务端保存结果评估是否可确认，不重复提醒无修改页面
+审阅和收件箱 MUST 为浏览器提供可读结果，保留原 JSON 调用方和真实未保存状态。
 
-### Requirement: Unified Album Wall Preview Modal and Touch-Visible Card Titles
-艺人/专辑墙 MUST 常驻可读标题，专辑轻量预览使用现有曲目和编辑数据，不新增第二套编辑器。
+#### Scenario: 确认、忽略或重新打开
+- **WHEN** 在筛选后的列表执行有效操作或遇到验证失败
+- **THEN** 通过重定向或局部刷新保留筛选、显示结果或错误，浏览器不显示裸 JSON。操作与任务状态一致，保留待处理任务当前问题和已处理任务历史信息
 
-#### Scenario: 手机或桌面点击专辑卡片
-- **GIVEN** 管理员访问 `/metadata?tab=albums` 或现有 `/albums` 入口
-- **WHEN** 点击专辑
-- **THEN** Bootstrap 弹窗层级正确且内部可滚动，展示对应曲目列表及实际可用的整专播放入口；存在对应审阅任务时可进入现有编辑器，不存在时清晰说明或导向现有编辑入口；不使用空壳编辑表单或自动生成无关审核任务
+#### Scenario: 修改、保存和离开
+- **WHEN** 修改表单、还原原值、保存失败或保存成功后尝试确认与离开
+- **THEN** 仅存在实际未保存改动时提醒并避免误确认。保存失败保留输入，成功后依据服务端最新问题更新可确认状态。艺人联想的迟到结果不覆盖当前输入
 
-### Requirement: Non-Destructive Task Log Polling
-后台任务页 MUST 在既有轮询中保留日志展开及当前阅读状态，并支持手动暂停；不要求新增日志协议或高级日志查看器。
+### Requirement: Album preview with existing edit paths
 
-#### Scenario: 展开某次运行日志后自动刷新
-- **GIVEN** 管理员在 `/admin/tasks` 展开一条定时任务的日志
-- **WHEN** 原自动刷新周期返回最新数据
-- **THEN** 对仍存在的同一运行记录保留展开状态，用户可以手动暂停/恢复刷新，不用重做日志服务
+专辑和艺人卡片 MUST 在触屏上展示可读标题。专辑预览复用 Bootstrap Modal 和现有审阅流程。
 
-### Requirement: POST-Only Credential Binding and Destructive Actions
-本次新增或修改的会话认证 Web 状态变更 MUST 使用 POST 及实际服务端 CSRF 检查，继续验证所有权/角色；危险操作明确显示目标对象，保留外部 API 与合法 OAuth 回调语义。
+#### Scenario: 在桌面和手机预览专辑
+- **WHEN** 管理员点击专辑墙的卡片
+- **THEN** 弹窗可滚动、可关闭，显示有序曲目及整专播放入口。有对应任务时可进入编辑器，否则说明现状或提供已有路径，不自动生成审阅任务
 
-#### Scenario: 用户绑定 ListenBrainz Token
-- **GIVEN** 登录用户位于实际资料路由 `/user/me` 或其授权资料页
-- **WHEN** 提交 ListenBrainz Token
-- **THEN** 使用带 CSRF 的 POST，Token 不进入 URL 或查询串日志，成功后 PRG 回资料页；未授权访问被拒绝
+### Requirement: Stable task logs during refresh
 
-#### Scenario: 通过旧 GET 或无效 CSRF 请求删除或扫描
-- **GIVEN** 存在本次迁移的歌单、用户、文件夹删除/扫描、分享停用等操作
-- **WHEN** 请求原危险 GET，或提交缺失/无效 CSRF 的 POST
-- **THEN** 不发生状态变更；原 GET 返回只读确认或 405，无效 POST 返回明确拒绝；合法 POST 仍需正确角色/所有权才执行
+任务页 MUST 允许暂停和恢复轮询，保留阅读状态。
+
+#### Scenario: 在长日志中间阅读
+- **WHEN** 展开一个任务的日志，产生新运行记录，自动刷新后手动暂停再恢复
+- **THEN** 同一运行的展开状态和滚动位置保持。不同运行不继承旧展开状态，恢复时不重复启动定时器。刷新失败可见并保留上一次有效内容
+
+### Requirement: Protected session mutations
+
+涉及的会话认证写入 MUST 使用 POST 和服务端 CSRF 校验，并继续执行现有角色、对象和账号校验。外部 OAuth 合法回调及独立 API 保留原约定。
+
+#### Scenario: 创建或停用分享与其他受保护提交
+- **WHEN** 使用旧 GET、缺失或无效 CSRF、权限不符的 POST，或合法 POST 执行分享创建或停用、歌单与情绪操作、点歌板、删除、扫描、推荐反馈与生成、清空会话或审阅
+- **THEN** 旧 GET 只读或返回 405，缺失或无效校验的写入被拒绝。合法请求仍检查所有权及角色，单次操作只产生一次预期变更。JSON 与普通表单均有可读反馈
+
+#### Scenario: 账号绑定和独立校验
+- **WHEN** 用户绑定或解绑 ListenBrainz、站内解绑 Last.fm，或通过原有授权流程回调
+- **THEN** 站内提交采用受保护的 POST，ListenBrainz 凭据不进入 URL、日志和回显，成功后重定向。Last.fm 外部回调保持兼容。头像、专辑发现、实时浏览器认证已有校验不被移除或碰撞，公开分享读取不受影响

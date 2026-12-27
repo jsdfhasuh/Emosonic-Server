@@ -42,7 +42,7 @@
               <div class="d-flex justify-content-end gap-2">
                 <button type="button" class="btn btn-outline-dark btn-sm copy-share-link" data-link="{{ link.shareUrl }}"><span data-i18n-en="Copy" data-i18n-zh="复制">Copy</span></button>
                 {% if link.enabled %}
-                <a href="{{ url_for('frontend.disable_track_share', token=link.token) }}" class="btn btn-outline-danger btn-sm"><span data-i18n-en="Disable" data-i18n-zh="停用">Disable</span></a>
+                <form method="post" class="d-inline" action="{{ url_for('frontend.disable_track_share', token=link.token) }}"><input type="hidden" name="_csrf" value="{{ web_csrf }}"><button type="submit" class="btn btn-outline-danger btn-sm"><span data-i18n-en="Disable" data-i18n-zh="停用">Disable</span></button></form>
                 {% endif %}
               </div>
             </td>

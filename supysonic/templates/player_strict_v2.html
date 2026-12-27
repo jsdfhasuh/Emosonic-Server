@@ -1,121 +1,19 @@
 {% extends "layout.html" %}
+{% block title %}Web player · Emosonic{% endblock %}
+{% block document_title_zh %}网页播放器 · Emosonic{% endblock %}
+{% block document_title_en %}Web player · Emosonic{% endblock %}
+{% block page_title %}{{ tr('Web player','网页播放器') }}{% endblock %}
+{% block page_subtitle %}{{ tr('Keep this tab open to keep listening.','网页播放期间，请保留此标签页。') }}{% endblock %}
+{% block page_actions %}
+<button class="btn btn-primary" id="show-vinyl">{{ tr('Full-screen vinyl','全屏黑胶屏') }}</button>
+<button class="btn" data-bs-toggle="offcanvas" data-bs-target="#player-diagnostics">{{ tr('Diagnostics & logs','协议诊断与日志') }}</button>
+{% endblock %}
 {% block body %}
-<style>
-  .strict-player { max-width: 1180px; margin: 0 auto; }
-  .strict-grid { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(280px, .8fr); gap: 1rem; }
-  .strict-grid > * { min-width: 0; }
-  .strict-card { border: 1px solid #d8dde5; border-radius: 14px; background: #fff; padding: 1rem; margin-bottom: 1rem; }
-  .strict-status { display: flex; flex-wrap: wrap; gap: .5rem; margin-bottom: 1rem; }
-  .strict-status span { border-radius: 999px; background: #edf2f7; padding: .3rem .65rem; font-size: .82rem; }
-  .strict-error { color: #a61b1b; white-space: pre-wrap; }
-  .strict-muted { color: #667085; }
-  .strict-queue { list-style: none; padding: 0; margin: .75rem 0 0; max-height: 360px; overflow: auto; }
-  .strict-queue li { display: flex; gap: .6rem; align-items: center; border-top: 1px solid #edf0f4; padding: .55rem 0; }
-  .strict-queue li.is-current { color: #0b57d0; font-weight: 700; }
-  .strict-queue button { margin-left: auto; }
-  .strict-controls { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; }
-  .strict-controls input[type="range"] { min-width: 180px; flex: 1; }
-  .strict-meta { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: .35rem .7rem; font-size: .88rem; }
-  .strict-meta > * { min-width: 0; overflow-wrap: anywhere; }
-  @media (max-width: 800px) { .strict-grid { grid-template-columns: 1fr; } }
-</style>
+{% include 'partials/player-stage.html' %}
+<script src="{{ url_for('static',filename='vendor/fast-average-color.min.js') }}"></script>
+<script src="{{ url_for('static',filename='js/player-view.js') }}"></script>
 
-<main class="strict-player" id="strict-player-root"
-      data-search-url="{{ url_for('frontend.player_search') }}"
-      data-meta-url="{{ url_for('frontend.player_track_meta') }}">
-  <div class="d-flex justify-content-between align-items-start gap-3 mb-3">
-    <div>
-      <h1 class="h3 mb-1">EmoSonic Web Player</h1>
-      <div class="strict-muted">PlaybackContext strict-v2 2.11.0</div>
-    </div>
-    <button class="btn btn-outline-danger btn-sm" id="strict-reset-device" type="button">重置网页设备</button>
-  </div>
-
-  <div class="strict-status">
-    <span id="strict-connection-state">disconnected</span>
-    <button id="strict-retry-connection" type="button" class="btn btn-sm btn-outline-secondary" hidden data-i18n-en="Retry connection" data-i18n-zh="重试连接">重试连接</button>
-    <span id="strict-context-state">no context</span>
-    <span id="strict-follow-state">solo</span>
-    <span id="strict-broadcast-state">no broadcast</span>
-    <span id="strict-handoff-state">no handoff</span>
-  </div>
-  {% if not emo_web_bootstrap.coreReady %}
-  <div id="strict-core-unavailable" class="alert alert-warning" role="status" data-i18n-en="Realtime control is unavailable until the server enables strict-v2 Core." data-i18n-zh="服务端启用 strict-v2 Core 后才可使用实时控制。">Realtime control is unavailable until the server enables strict-v2 Core.</div>
-  {% endif %}
-  <div class="alert alert-danger d-none" id="strict-player-error" role="alert"></div>
-  <div class="alert alert-warning d-none" id="strict-owner-warning" role="alert">网页播放器已在另一个标签页运行。</div>
-
-  <div class="strict-grid">
-    <section>
-      <div class="strict-card">
-        <h2 class="h5">当前播放</h2>
-        <div class="mb-2" id="strict-now-playing">尚未选择曲目</div>
-        <audio id="strict-player-audio" preload="metadata"></audio>
-        <div class="strict-controls mb-2">
-          <button class="btn btn-outline-secondary" id="strict-prev" type="button">上一首</button>
-          <button class="btn btn-primary" id="strict-play" type="button">播放</button>
-          <button class="btn btn-outline-secondary" id="strict-pause" type="button">暂停</button>
-          <button class="btn btn-outline-secondary" id="strict-next" type="button">下一首</button>
-        </div>
-        <div class="strict-controls">
-          <input type="range" id="strict-progress" min="0" max="1000" value="0" aria-label="播放进度">
-          <span id="strict-position">0:00 / 0:00</span>
-          <label class="d-flex align-items-center gap-2">音量 <input type="range" id="strict-volume" min="0" max="100" value="70"></label>
-        </div>
-      </div>
-
-      <div class="strict-card">
-        <div class="d-flex justify-content-between align-items-center gap-2">
-          <h2 class="h5 mb-0">播放队列</h2>
-          <button class="btn btn-outline-danger btn-sm" id="strict-clear-queue" type="button">清空并关闭 Context</button>
-        </div>
-        <ul class="strict-queue" id="strict-player-queue"></ul>
-      </div>
-
-      <div class="strict-card">
-        <h2 class="h5">搜索并加入队列</h2>
-        <div class="input-group">
-          <input class="form-control" id="strict-search" placeholder="歌曲、艺人或专辑">
-          <button class="btn btn-dark" id="strict-search-button" type="button">搜索</button>
-        </div>
-        <ul class="strict-queue" id="strict-search-results"></ul>
-      </div>
-    </section>
-
-    <aside>
-      <div class="strict-card">
-        <h2 class="h5">跟随其他播放源</h2>
-        <select class="form-select mb-2" id="strict-follow-source"></select>
-        <div class="d-flex gap-2">
-          <button class="btn btn-outline-secondary" id="strict-follow-refresh" type="button">刷新来源</button>
-          <button class="btn btn-dark" id="strict-follow-start" type="button">开始 Follow</button>
-          <button class="btn btn-outline-secondary" id="strict-follow-stop" type="button">停止 Follow</button>
-        </div>
-        <small class="strict-muted">跟播时只能调节本机音量。停止跟播后恢复原播放任务。</small>
-      </div>
-
-      <div class="strict-card">
-        <h2 class="h5">协议与身份</h2>
-        <div class="strict-meta">
-          <span>clientId</span><code id="strict-client-id"></code>
-          <span>deviceSessionId</span><code id="strict-device-id"></code>
-          <span>playbackContextId</span><code id="strict-context-id">-</code>
-          <span>protocol</span><code id="strict-protocol">-</code>
-          <span>schema</span><code id="strict-schema">-</code>
-          <span>build</span><code id="strict-build">-</code>
-          <span>capabilities</span><code id="strict-capabilities">-</code>
-        </div>
-      </div>
-
-      <div class="strict-card">
-        <h2 class="h5">事件</h2>
-        <div class="strict-muted" id="strict-player-log"></div>
-      </div>
-    </aside>
-  </div>
-</main>
-
-<script src="https://cdn.socket.io/4.7.5/socket.io.min.js" crossorigin="anonymous"></script>
+<script src="{{ url_for('static', filename='vendor/socket.io.min.js') }}"></script>
 <script src="{{ url_for('static', filename='js/emo_strict_v2_client.js') }}"></script>
 <script>
 (() => {
@@ -141,7 +39,7 @@
   const lock = new api.PlayerOwnerLock({
     ownerToken,
     onLost() {
-      if (state.client) state.client.disconnect();
+      revokePlayer();
       document.getElementById('strict-retry-connection').hidden = true;
       document.getElementById('strict-owner-warning').classList.remove('d-none');
       text('strict-connection-state', 'secondary tab');
@@ -247,11 +145,10 @@
       || handoffBusy() || Boolean(state.activeBroadcastId);
     document.getElementById('strict-follow-stop').disabled = !ready || !state.followingContextId
       || state.followStarting || Boolean(state.followStop);
-    for (const id of ['strict-follow-source', 'strict-follow-refresh']) {
-      document.getElementById(id).disabled = followBusy();
-    }
+    document.getElementById('strict-follow-source').disabled = followBusy();
+    document.getElementById('strict-follow-refresh').disabled = !followEnabled || state.followStarting;
     for (const button of document.querySelectorAll?.('#strict-search-results button') || []) {
-      button.disabled = followBusy();
+      button.disabled = followBusy() || Boolean(state.editing);
     }
   }
   function followBusy() {
@@ -349,31 +246,14 @@
   }
 
   function renderQueue() {
-    const list = document.getElementById('strict-player-queue');
-    if (!state.queue.length) {
-      list.innerHTML = '<li class="strict-muted">队列为空</li>';
-      text('strict-now-playing', '尚未选择曲目');
-      return;
-    }
-    list.innerHTML = '';
-    state.queue.forEach((trackId, index) => {
-      const item = document.createElement('li');
-      if (index === state.index) item.classList.add('is-current');
-      const label = state.trackMeta[trackId]?.label || trackId;
-      item.append(document.createTextNode(`${index + 1}. ${label}`));
-      const play = document.createElement('button');
-      play.className = 'btn btn-sm btn-outline-primary';
-      play.disabled = handoffBusy() || followBusy();
-      play.textContent = '播放';
-      play.addEventListener('click', () => {
+    window.renderPlayer?.(state, {
+      format: formatMs, busy: handoffBusy() || followBusy() || Boolean(state.activeBroadcastId),
+      play(index) {
         state.userGestureSeen = true;
-        playIndex(index, 0, true).catch((error) => showError(error.message));
-      });
-      item.append(play);
-      list.append(item);
+        runQueueMutation(() => playIndex(index, 0, true)).catch(error => showError(error.message));
+      },
+      edit: editQueue,
     });
-    const currentId = state.queue[state.index];
-    text('strict-now-playing', state.trackMeta[currentId]?.label || currentId);
   }
 
   async function ensureMeta(trackIds, isCurrent = () => true) {
@@ -424,6 +304,7 @@
   }
 
   async function safePlay(reason) {
+    if (!lock.acquired) return false;
     const expectedTrackId = state.queue[state.index];
     if (!expectedTrackId || audio.dataset.trackId !== expectedTrackId || !audio.getAttribute('src')) {
       state.playbackState = 'paused';
@@ -434,6 +315,7 @@
     }
     try {
       await audio.play();
+      if (!lock.acquired) { audio.pause(); return false; }
       state.playbackState = 'playing';
       clearError();
       return true;
@@ -571,7 +453,7 @@
       && context?.playbackContextId === state.contextId
       && context.authorityClientId === clientId
       && context.authorityDeviceSessionId === deviceSessionId
-      && !state.followingContextId && !state.activeBroadcastId
+      && !state.followingContextId && !state.broadcastExecution
       && Boolean(audio.getAttribute('src'))
       && audio.dataset.trackId === state.queue[state.index];
   }
@@ -612,28 +494,32 @@
     if (!state.contextId) await createContext();
   }
 
-  async function syncAuthorityQueue(retry = true) {
+  async function syncAuthorityQueue(retry = true, proposed = null) {
     await ensureContext();
     if (!state.contextId) return;
-    api.validateQueue(state.queue, state.index);
+    if (proposed && !currentTarget(proposed.guard)) throw new Error('Playback target changed');
+    const queue = proposed?.queueSongIds || state.queue;
+    const index = proposed?.currentIndex ?? state.index;
+    api.validateQueue(queue, index);
     const cursor = state.client.cursor(state.contextId);
     if (!cursor?.queueRevision) {
       await state.client.refreshContext(state.contextId);
+      if (proposed) throw new Error('Queue changed. Check the player.');
       return syncAuthorityQueue(retry);
     }
     const payload = {
       playbackContextId: state.contextId,
       deviceSessionId,
-      queueSongIds: state.queue.slice(),
-      currentIndex: state.index,
-      positionMs: currentPositionMs(),
+      queueSongIds: queue.slice(),
+      currentIndex: index,
+      positionMs: proposed?.restart ? 0 : currentPositionMs(),
       positionSampledAtServerMs: Math.round(state.client.serverNowMs()),
       baseQueueRevision: cursor.queueRevision,
     };
     if (cursor.controlVersion) payload.baseControlVersion = cursor.controlVersion;
     try {
       await state.client.request('queue.context.sync', payload);
-      await state.client.refreshContext(state.contextId);
+      return await state.client.refreshContext(payload.playbackContextId);
     } catch (error) {
       if (retry && error.code === 'stale_version') {
         await state.client.refreshContext(state.contextId);
@@ -709,6 +595,16 @@
         releaseSource(state.contextId, context.authorityClientId);
         return false;
       }
+      if (state.activeBroadcastId && !state.broadcastExecution && localAuthority(context)) {
+        // Rebind the original source without loading the pre-restart snapshot.
+        // Only a fresh report of the actual media can resume its mirrors.
+        if (state.broadcastContextId === context.playbackContextId
+            && lock.acquired && audio.getAttribute('src') && !audio.error
+            && audio.dataset.trackId === state.queue[state.index]
+            && state.appliedControlVersions.get(state.contextId) === context.controlVersion
+            && state.client.isCurrentContextSnapshot(context)) await reportFeedback();
+        return;
+      }
       if (!state.followingContextId && !keepLocalMediaDuringHandshake(context)) await applyContext(context);
     } catch (error) {
       if (['not_found', 'context_closed'].includes(error.code)) {
@@ -719,7 +615,16 @@
     }
   }
 
+  function replacingQueue(id) {
+    return Array.from(state.controlLeases.values()).some(lease => lease.replacing
+      && lease.contextId === id && lease.generation === state.client.bootstrapGeneration);
+  }
+
   async function applyContext(context, deviceStates = []) {
+    // Until the player reports execution, a status fetch still returns the
+    // previous queue. Reloading that source would abort the pending play().
+    if (replacingQueue(context?.playbackContextId)) return;
+    if (!lock.acquired || (state.editing && context?.playbackContextId === state.editing.id)) return;
     if (followBusy() || handoffBusy() || state.broadcastExecution || state.pendingBroadcast) return;
     if (!context || typeof context.playbackContextId !== 'string') return;
     const incomingCurrent = state.client.isCurrentContextSnapshot(context);
@@ -766,7 +671,8 @@
       return;
     }
     await ensureMeta(context.queueSongIds);
-    if (handoffBusy() || state.broadcastExecution || state.pendingBroadcast) return;
+    if (!lock.acquired || state.editing || replacingQueue(expectedContextId)
+        || handoffBusy() || state.broadcastExecution || state.pendingBroadcast) return;
     if (followBusy() || state.contextId !== expectedContextId) return;
     if (snapshot) {
       const latestSnapshot = state.contextSnapshots.get(context.playbackContextId);
@@ -815,8 +721,12 @@
     await reportFeedback();
   }
 
+  let bindingSequence = 0;
   async function refreshBindings() {
-    state.bindings = await state.client.fetchContextBindings();
+    const version = ++bindingSequence;
+    const bindings = await state.client.fetchContextBindings();
+    if (version !== bindingSequence) return;
+    state.bindings = bindings;
     const onlinePlayers = new Set(state.devices.filter((device) => (
       device.clientId !== clientId && device.roles.includes('player')
     )).map((device) => `${device.clientId}\u0000${device.deviceSessionId}`));
@@ -828,10 +738,17 @@
       followSourceUnavailable('source offline');
     }
     const select = document.getElementById('strict-follow-source');
+    const key = JSON.stringify(options.map(b=>[b.clientId,b.deviceSessionId,b.playbackContextId]));
+    if (state.followOptionKey === key) return;
+    state.followOptionKey = key;
+    const previous = select.value;
+    const session = select.selectedOptions?.[0]?.dataset?.session;
     select.innerHTML = '<option value="">选择在线播放源</option>';
     options.forEach((binding) => {
       const option = document.createElement('option');
       option.value = binding.playbackContextId;
+      if (option.dataset) option.dataset.session = binding.deviceSessionId;
+      option.selected = previous === binding.playbackContextId && binding.deviceSessionId === session;
       option.textContent = `${binding.clientId} · ${binding.playbackContextId}`;
       select.append(option);
     });
@@ -1274,6 +1191,7 @@
         }
       }
       if (message.action === 'queue.playItem') {
+        lease.replacing = true;
         state.queue = payload.queueSongIds.slice();
         if (!await playIndex(payload.queueIndex, positionMs, true, false, false)) {
           throw new Error('track_load_failed');
@@ -1314,6 +1232,10 @@
         errorCode,
         errorMessage: error.message,
       });
+      if (lease.replacing && isCurrent()) {
+        lease.replacing = false;
+        await restoreContext();
+      }
       throw error;
     } finally {
       if (state.controlLeases.get(leaseKey) === lease) state.controlLeases.delete(leaseKey);
@@ -1741,7 +1663,7 @@
   }
 
   function updateHandoffUi() {
-    text('strict-clear-queue', state.handoffRecord?.borrowed === state.contextId ? '结束播放任务' : '清空并关闭 Context');
+    text('strict-clear-queue', state.handoffRecord?.borrowed === state.contextId ? '结束播放任务' : (window.i18nText?.('Clear','清空') || '清空'));
     for (const id of ['strict-play', 'strict-pause', 'strict-next', 'strict-prev',
       'strict-progress', 'strict-clear-queue', 'strict-follow-start', 'strict-reset-device']) {
       document.getElementById(id).disabled = handoffBusy() || followBusy();
@@ -2485,18 +2407,124 @@
     }
   }
 
-  async function addTrack(track) {
-    if (handoffBusy()) throw new Error('Handoff in progress');
-    if (state.followingContextId || state.broadcastExecution) throw new Error('Follow/Broadcast 活动时不能修改 authority 队列');
-    if (state.queue.includes(track.id)) throw new Error('strict-v2 队列不支持重复曲目');
-    const contextAlreadyExists = Boolean(state.contextId);
-    state.trackMeta[track.id] = track;
-    state.queue.push(track.id);
-    if (state.queue.length === 1) state.index = 0;
-    renderQueue();
-    await ensureContext();
-    if (contextAlreadyExists) await syncAuthorityQueue();
+  function revokePlayer() {
+    state.restored = null;
+    state.client?.disconnect();
+    audio.pause();
+    audio.removeAttribute('src');
+    delete audio.dataset.trackId;
+    audio.load();
+    root.inert = true;
+    window.dispatchEvent?.(new Event('emosonic:owner'));
   }
+
+  function ownerReady() {
+    return lock.acquired && state.client?.state === 'ready'
+      && state.restored === state.client.bootstrapGeneration
+      && state.client.userName === bootstrap.userName && state.followLeaseKnown;
+  }
+
+  function captureTarget() {
+    const id = state.contextId;
+    const cursor = id && state.client?.cursor(id);
+    return {id, generation:state.client?.bootstrapGeneration, epoch:cursor?.epoch,
+      queue:cursor?.queueRevision, control:cursor?.controlVersion, index:state.index};
+  }
+
+  function currentTarget(guard) {
+    const now = captureTarget();
+    return ownerReady() && !followBusy() && !handoffBusy() && !state.controlLeases.size
+      && !state.pendingBroadcast && !state.activeBroadcastId && !state.broadcastExecution
+      && (!now.id || localAuthority(state.client.cursor(now.id)))
+      && Object.keys(guard).every(k => now[k] === guard[k]);
+  }
+
+  async function commitQueue(ids, index, restart, autoplay, guard) {
+    if (!currentTarget(guard)) throw new Error(i18nText('Player changed or busy.','播放设备已变化或正在协同。'));
+    if (!ids.length) {
+      try { await closeContext(); }
+      catch (error) {
+        if (guard.id && currentTarget(guard)) await restoreContext();
+        throw error;
+      }
+      return {queued:true};
+    }
+    api.validateQueue(ids,index);
+    if (!guard.id) {
+      await ensureContext();
+      if (!ownerReady() || guard.generation !== state.client.bootstrapGeneration || state.queue.length) {
+        throw new Error(i18nText('Check the current queue.','请核对当前队列。'));
+      }
+      guard = captureTarget();
+    }
+    const proposed = {queueSongIds:ids, currentIndex:index, restart, guard};
+    state.editing = guard;
+    updateCapabilityUi();
+    try {
+      const result = await syncAuthorityQueue(false, proposed);
+      const context = result?.payload?.playbackContext || state.client.cursor(guard.id);
+      if (!ownerReady() || guard.generation !== state.client.bootstrapGeneration
+        || state.contextId !== guard.id || !localAuthority(context) || guard.epoch !== context.epoch
+        || !sameQueue(proposed,context) || !state.client.isCurrentContextSnapshot(context)
+        || followBusy() || handoffBusy() || state.activeBroadcastId || state.controlLeases.size) {
+        throw new Error('Authority changed');
+      }
+      state.queue = ids;
+      state.index = index;
+      state.appliedControlVersions.set(guard.id, context.controlVersion);
+      renderQueue();
+      if (!restart) return {queued:true};
+      state.userGestureSeen = true;
+      const played = await playIndex(index,0,autoplay,false);
+      if (!played) showError(i18nText('Queued. Press Play to continue.','已入队，点击播放。'));
+      return {blocked:!played,queued:!autoplay};
+    } catch (error) {
+      state.editing = null;
+      log(error.message,'error');
+      if (state.contextId === guard.id && ownerReady()) {
+        try { await restoreContext(); } catch (refreshError) { log(refreshError.message,'error'); }
+      }
+      throw new Error(i18nText('Queue not confirmed. Check the original player.','队列结果待核对，请查看原播放器。'));
+    } finally { state.editing = null; updateCapabilityUi(); }
+  }
+
+  function submitTracks(tracks, append, guard = captureTarget(), selected = 0) {
+    return runQueueMutation(() => {
+      if (!currentTarget(guard) || !tracks.length || !tracks[selected]
+        || tracks.some(track => !track.id || !track.streamUrl)) throw new Error(i18nText('Cannot play this selection.','当前选择不可播放。'));
+      const ids = Array.from(new Set([...(append ? state.queue : []), ...tracks.map(t => t.id)]));
+      if (ids.length > 1000) throw new Error(i18nText('Queue limited to 1000 tracks.','队列上限为 1000 首。'));
+      if (append && ids.length === state.queue.length) throw new Error(i18nText('Already queued.','已在播放队列中。'));
+      tracks.forEach(t => state.trackMeta[t.id] = t);
+      const index = append && state.queue.length ? state.index : ids.indexOf(tracks[selected].id);
+      return commitQueue(ids,index,!append || !state.queue.length,!append,guard);
+    });
+  }
+
+  function editQueue(position, action) {
+    const guard = captureTarget();
+    runQueueMutation(() => {
+      const ids = state.queue.slice(), current = ids[state.index];
+      if (!ids[position]) throw new Error('Invalid queue position');
+      const removed = action === 'remove' && position === state.index;
+      if (action === 'remove') ids.splice(position,1);
+      else {
+        const dest = position + (action === 'up' ? -1 : 1);
+        if (!ids[dest]) throw new Error('Invalid queue position');
+        [ids[position],ids[dest]] = [ids[dest],ids[position]];
+      }
+      return commitQueue(ids,removed ? Math.min(position,ids.length-1) : ids.indexOf(current),
+        removed,!audio.paused,guard);
+    }).catch(error => showError(error.message));
+  }
+
+  window.emoPlayer = {
+    orderedReplacement: () => currentTarget(captureTarget()) && state.contextId
+      ? {clientId,deviceSessionId,contextId:state.contextId} : null,
+    ready:ownerReady, current:currentTarget, capture:captureTarget, commit:submitTracks,
+    revoke:revokePlayer, render:renderQueue,
+    append:tracks => submitTracks(tracks,true).catch(error => showError(error.message)),
+  };
 
   async function resetDevice() {
     if (state.activeBroadcastId) throw new Error('请先退出活动 Broadcast 再重置设备');
@@ -2525,6 +2553,7 @@
     if (followBusy()) return Promise.reject(new Error('请先停止跟播'));
     if (handoffBusy()) return Promise.reject(new Error('Handoff in progress'));
     const execute = () => {
+      if (!lock.acquired || followBusy()) throw new Error('Player unavailable');
       if (handoffBusy()) throw new Error('Handoff in progress');
       return operation();
     };
@@ -2533,11 +2562,14 @@
     return pending;
   }
 
+  let searchSequence = 0;
   async function search() {
+    const sequence = ++searchSequence;
     const query = document.getElementById('strict-search').value.trim();
     const response = await fetch(`${root.dataset.searchUrl}?q=${encodeURIComponent(query)}&limit=30`, { credentials: 'same-origin' });
     if (!response.ok) throw new Error(`搜索失败 (${response.status})`);
     const payload = await response.json();
+    if (sequence !== searchSequence || query !== document.getElementById('strict-search').value.trim()) return;
     const list = document.getElementById('strict-search-results');
     list.innerHTML = '';
     payload.tracks.forEach((track) => {
@@ -2546,9 +2578,9 @@
       const add = document.createElement('button');
       add.disabled = followBusy();
       add.className = 'btn btn-sm btn-outline-dark';
-      add.textContent = '加入';
+      add.textContent = i18nText('Enqueue','加入');
       add.addEventListener('click', () => {
-        runQueueMutation(() => addTrack(track)).catch((error) => showError(error.message));
+        window.emoPlayer.append([track]);
       });
       item.append(add);
       list.append(item);
@@ -2567,7 +2599,7 @@
     text('strict-context-id', state.contextId || '-');
     document.getElementById('strict-search-button').addEventListener('click', () => search().catch((error) => showError(error.message)));
     document.getElementById('strict-search').addEventListener('keydown', (event) => {
-      if (event.key === 'Enter') search().catch((error) => showError(error.message));
+      if (event.key === 'Enter' && !event.isComposing) search().catch((error) => showError(error.message));
     });
     document.getElementById('strict-play').addEventListener('click', () => {
       if (followBusy()) return;
@@ -2602,14 +2634,24 @@
       reportDeviceVolume();
       if (activeFeedbackContextId()) reportFeedback();
     });
-    document.getElementById('strict-progress').addEventListener('change', (event) => {
+    const progress = document.getElementById('strict-progress');
+    progress.addEventListener('input', () => state.seeking = true);
+    progress.addEventListener('pointercancel', () => state.seeking = false);
+    progress.addEventListener('blur', () => state.seeking = false);
+    progress.addEventListener('change', (event) => {
+      state.seeking = false;
       if (followBusy() || handoffBusy()) return;
       const target = (Number(event.target.value) / 1000) * durationMs();
       try { audio.currentTime = target / 1000; } catch (error) { /* ignored */ }
       reportFeedback();
     });
     document.getElementById('strict-clear-queue').addEventListener('click', () => {
-      runQueueMutation(closeContext).catch((error) => showError(error.message));
+      if (state.handoffRecord?.borrowed && state.handoffRecord.borrowed === state.contextId) {
+        runQueueMutation(closeContext).catch(error => showError(error.message));
+        return;
+      }
+      const guard = captureTarget();
+      runQueueMutation(() => commitQueue([],0,false,false,guard)).catch((error) => showError(error.message));
     });
     document.getElementById('strict-follow-start').addEventListener('click', () => {
       state.userGestureSeen = true;
@@ -2622,10 +2664,12 @@
         .catch((error) => showError(error.message));
     });
     document.getElementById('strict-reset-device').addEventListener('click', () => {
+      if (window.confirm && !window.confirm(i18nText('Reset this player and stop playback?', '重置此播放器并停止播放？'))) return;
       runQueueMutation(resetDevice).catch((error) => showError(error.message));
     });
     audio.volume = .7;
     audio.addEventListener('play', () => {
+      if (!lock.acquired) { audio.pause(); return; }
       if (followBusy() || state.followPlay) return;
       if (!handoffBusy() && !state.broadcastExecution && !state.broadcastPlay) {
         state.playbackState = 'playing';
@@ -2663,6 +2707,7 @@
       playIndex((state.index + 1) % state.queue.length, 0, true).catch((error) => showError(error.message));
     });
     audio.addEventListener('timeupdate', () => {
+      if (state.seeking) return;
       const total = durationMs();
       document.getElementById('strict-progress').value = total ? Math.floor(currentPositionMs() / total * 1000) : 0;
       text('strict-position', `${formatMs(currentPositionMs())} / ${formatMs(total)}`);
@@ -2678,7 +2723,8 @@
       text('strict-connection-state', 'secondary tab');
       return;
     }
-    window.addEventListener('beforeunload', () => lock.release());
+    window.addEventListener('pagehide', () => { revokePlayer(); lock.release(); });
+    window.addEventListener('pageshow', e => { if (e.persisted) location.reload(); });
     state.client = new api.StrictV2Client({
       ioFactory: window.io,
       socketUrl: window.location.origin + '/emo',
@@ -2700,6 +2746,11 @@
         const unavailable = document.getElementById('strict-core-unavailable');
         if (unavailable && connectionState === 'ready') unavailable.hidden = true;
         text('strict-connection-state', connectionState);
+        text('stage-network', connectionState === 'ready' ? '' : connectionState);
+        if (connectionState !== 'ready') {
+          state.restored = null;
+          window.dispatchEvent?.(new Event('emosonic:owner'));
+        }
         if (connectionState === 'connected') {
           state.localMediaHandshakeGeneration = audio.getAttribute('src')
             ? state.client.bootstrapGeneration : null;
@@ -2802,6 +2853,12 @@
           .then(refreshBindings)
           .then(reportDeviceVolume)
           .then(refreshBroadcastStatus)
+          .then(() => {
+            if (generation !== state.client.bootstrapGeneration || !lock.acquired) return;
+            state.restored = generation;
+            renderQueue();
+            window.dispatchEvent?.(new Event('emosonic:owner'));
+          })
           .catch((error) => showError(error.message));
       },
       onBootstrapError(error) { showError(`strict-v2 bootstrap failed: ${error.message}`); },
@@ -2843,7 +2900,6 @@
     }
     state.client.connect();
     updateCapabilityUi();
-    search().catch((error) => showError(error.message));
     setInterval(() => {
       if (state.client.state === 'ready') refreshBindings().catch(() => {});
     }, 10000);

@@ -36,6 +36,8 @@
     if (!autocompleteState || !autocompleteState.suggestionsNode) {
       return;
     }
+    clearTimeout(autocompleteState.debounceTimer);
+    ++autocompleteState.sequence;
     autocompleteState.suggestionsNode.innerHTML = '';
     autocompleteState.suggestionsNode.classList.add('d-none');
     autocompleteState.selectedIndex = -1;
@@ -46,6 +48,7 @@
       return;
     }
     autocompleteState.inputNode.value = artistName;
+    autocompleteState.inputNode.dispatchEvent(new Event('input',{bubbles:true}));
     clearArtistSuggestions(autocompleteState);
   }
 
@@ -95,8 +98,10 @@
   }
 
   async function requestArtistSuggestions(autocompleteState, query) {
+    const sequence = autocompleteState.sequence;
     const response = await fetch(`${autocompleteState.suggestionsUrl}?q=${encodeURIComponent(query.trim())}`);
     const payload = await response.json();
+    if (sequence !== autocompleteState.sequence || query !== autocompleteState.inputNode.value) return;
     if (!response.ok || payload.status === 'error') {
       throw new Error(payload.message || 'Failed to load artist suggestions');
     }
@@ -112,6 +117,7 @@
       inputNode,
       suggestionsNode,
       suggestionsUrl: options.suggestionsUrl,
+      sequence: 0,
       selectedIndex: -1,
       debounceTimer: null,
       minLength: options.minLength || 2,
@@ -124,7 +130,10 @@
       }
     });
 
-    inputNode.addEventListener('input', function() {
+    inputNode.addEventListener('input', function(event) {
+      clearArtistSuggestions(autocompleteState);
+      if (event.isComposing) return;
+      const sequence = autocompleteState.sequence;
       if (typeof options.onFocus === 'function') {
         options.onFocus(autocompleteState);
       }
@@ -138,12 +147,13 @@
         try {
           await requestArtistSuggestions(autocompleteState, inputNode.value);
         } catch (error) {
-          clearArtistSuggestions(autocompleteState);
+          if (sequence === autocompleteState.sequence) clearArtistSuggestions(autocompleteState);
         }
       }, autocompleteState.debounceMs);
     });
 
     inputNode.addEventListener('keydown', function(event) {
+      if (event.isComposing) return;
       if (event.key === 'ArrowDown') {
         event.preventDefault();
         moveArtistSuggestionSelection(autocompleteState, 1);

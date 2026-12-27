@@ -6,7 +6,6 @@
 import secrets
 import uuid
 from os.path import abspath
-from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from flask import Blueprint, abort, flash, jsonify, redirect, render_template, request, send_file, url_for
 
@@ -81,7 +80,9 @@ def shared_track_stream(token):
 
 @share.route("/share/track/<token>/cover/<eid>")
 def shared_track_cover(token, eid):
-    getSharedTrack(token)
+    track = getSharedTrack(token).track
+    if eid != (str(track.id) if track.has_art else f"al-{track.album_id}"):
+        abort(404)
     try:
         cover_path = _get_cover_path(eid)
     except Exception:
@@ -89,22 +90,16 @@ def shared_track_cover(token, eid):
     return send_file(cover_path)
 
 
-@frontend.route("/track/<tid>/share", methods=["GET", "POST"])
+@frontend.post("/track/<tid>/share")
 def create_track_share(tid):
     try:
         track_id = uuid.UUID(tid)
     except ValueError:
-        if request.method == "POST":
-            return jsonify({"status": "error", "message": "Invalid track id"}), 400
-        flash("Invalid track id", "warning")
-        return redirect(url_for("frontend.playlist_index"))
+        return jsonify({"status": "error", "message": "Invalid track id"}), 400
 
     track = Track.get_or_none(Track.id == track_id)
     if track is None:
-        if request.method == "POST":
-            return jsonify({"status": "error", "message": "Unknown track"}), 404
-        flash("Unknown track", "warning")
-        return redirect(url_for("frontend.playlist_index"))
+        return jsonify({"status": "error", "message": "Unknown track"}), 404
 
     link = SharedTrackLink.create(
         token=secrets.token_urlsafe(24),
@@ -112,27 +107,13 @@ def create_track_share(tid):
         created_by=request.user,
     )
     share_url = url_for("share.shared_track_page", token=link.token, _external=True)
-    if request.method == "POST":
-        return jsonify(
-            {
-                "status": "success",
-                "shareUrl": share_url,
-                "trackTitle": track.title,
-                "artistName": Artist.select(Artist.name).where(Artist.id == track.artist_id).scalar(),
-            }
-        )
-
-    referrer = request.referrer or url_for("frontend.playlist_index", _external=True)
-    parts = list(urlparse(referrer))
-    query = dict(parse_qsl(parts[4], keep_blank_values=True))
-    query["share_url"] = share_url
-    query["share_title"] = track.title
-    parts[4] = urlencode(query)
-    flash("Share link created.", "success")
-    return redirect(urlunparse(parts))
+    return jsonify(
+        status="success", shareUrl=share_url, trackTitle=track.title,
+        artistName=Artist.select(Artist.name).where(Artist.id == track.artist_id).scalar(),
+    )
 
 
-@frontend.route("/share/track/<token>/disable")
+@frontend.post("/share/track/<token>/disable")
 def disable_track_share(token):
     link = SharedTrackLink.get_or_none(SharedTrackLink.token == token)
     if link is None:

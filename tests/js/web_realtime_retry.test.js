@@ -42,6 +42,8 @@ test('retry in the owning tab keeps the local track playing through context hydr
   assert.equal(page.client.connectCount, 2);
 
   page.loseOwnership();
+  assert.equal(page.audio.paused, true);
+  assert.equal(page.audio.src, '');
   assert.equal(retry.hidden, true);
   retry.dispatch('click');
   assert.equal(page.client.connectCount, 2);

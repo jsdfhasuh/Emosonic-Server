@@ -18,10 +18,7 @@
   <div class="card console-auth-card">
     <div class="card-header"><span data-i18n-en="Sign in to Emosonic Server" data-i18n-zh="登录 Emosonic Server">Sign in to Emosonic Server</span></div>
     <div class="card-body">
-      <div class="console-auth-note mb-4">
-        <strong>Emosonic</strong>
-        <div class="console-muted mt-1" data-i18n-en="This interface is the management and playback workspace for Emosonic accounts, devices, and listening tools." data-i18n-zh="这里是 Emosonic 的管理与播放控制台，连接你的账号、设备与听歌工具。">This interface is the management and playback workspace for Emosonic accounts, devices, and listening tools.</div>
-      </div>
+
       <form method="post">
         <div class="input-group mb-3">
           <span class="input-group-text" id="username">
@@ -32,12 +29,12 @@
           <input type="text" class="form-control" id="user" name="user" value="{{ request.form.user }}" placeholder="Username" aria-label="Username" aria-describedby="username" data-i18n-en="Username" data-i18n-zh="用户名" data-i18n-attr="placeholder, aria-label">
         </div>
         <div class="input-group mb-3">
-          <span class="input-group-text" id="password">
+          <span class="input-group-text" id="password-label">
             <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" fill="currentColor" class="bi bi-person-lock" aria-label="Password" viewBox="0 0 16 16">
                 <path d="M8 1a2 2 0 0 1 2 2v4H6V3a2 2 0 0 1 2-2m3 6V3a3 3 0 0 0-6 0v4a2 2 0 0 0-2 2v5a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2M5 8h6a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1"/>
             </svg>
           </span>
-          <input type="password" class="form-control" id="password" name="password" placeholder="Password" aria-label="Password" aria-describedby="password" data-i18n-en="Password" data-i18n-zh="密码" data-i18n-attr="placeholder, aria-label">
+          <input type="password" class="form-control" id="password" name="password" autocomplete="current-password" placeholder="Password" aria-label="Password" aria-describedby="password-label" data-i18n-en="Password" data-i18n-zh="密码" data-i18n-attr="placeholder, aria-label">
         </div>
         <div class="text-end">
           <button type="submit" class="btn btn-primary px-5">

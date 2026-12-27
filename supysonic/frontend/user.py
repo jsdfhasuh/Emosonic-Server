@@ -366,7 +366,7 @@ def add_user_post():
     return add_user_form()
 
 
-@frontend.route("/user/del/<uid>")
+@frontend.post("/user/del/<uid>")
 @admin_only
 def del_user(uid):
     try:
@@ -398,7 +398,7 @@ def lastfm_reg(uid, user):
     return redirect(url_for("frontend.user_profile", uid=uid))
 
 
-@frontend.route("/user/<uid>/lastfm/unlink")
+@frontend.post("/user/<uid>/lastfm/unlink")
 @me_or_uuid
 def lastfm_unreg(uid, user):
     lfm = LastFm(current_app.config["LASTFM"], user)
@@ -407,10 +407,10 @@ def lastfm_unreg(uid, user):
     return redirect(url_for("frontend.user_profile", uid=uid))
 
 
-@frontend.route("/user/<uid>/listenbrainz/link")
+@frontend.post("/user/<uid>/listenbrainz/link")
 @me_or_uuid
 def listenbrainz_reg(uid, user):
-    token = request.args.get("token")
+    token = request.form.get("token")
     if not token:
         flash("Missing ListenBrainz auth token", "warning")
         return redirect(url_for("frontend.user_profile", uid=uid))
@@ -418,14 +418,14 @@ def listenbrainz_reg(uid, user):
     lbz = ListenBrainz(current_app.config["LISTENBRAINZ"], user)
     status, error = lbz.link_account(token)
     if not status:
-        flash(error, "danger")
+        flash("ListenBrainz authorization failed.", "danger")
     else:
         flash("Successfully linked ListenBrainz account", "success")
 
     return redirect(url_for("frontend.user_profile", uid=uid))
 
 
-@frontend.route("/user/<uid>/listenbrainz/unlink")
+@frontend.post("/user/<uid>/listenbrainz/unlink")
 @me_or_uuid
 def listenbrainz_unreg(uid, user):
     lbz = ListenBrainz(current_app.config["LISTENBRAINZ"], user)
@@ -545,7 +545,7 @@ def register_json():
     )
 
 
-@frontend.route("/user/logout")
+@frontend.post("/user/logout")
 def logout():
     session.clear()
     flash("Logged out!", "success")

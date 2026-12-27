@@ -1,227 +1,148 @@
-{#-
- This file is part of Supysonic.
- Supysonic is a Python implementation of the Subsonic server API.
-
- Distributed under terms of the GNU AGPLv3 license.
--#}
-<!DOCTYPE html>
+<!doctype html>
 {% from "account_avatar.html" import account_avatar %}
+{% from "ui.html" import tr, icon, csrf with context %}
+{% set logged = request.blueprint != 'share' and request.user and session.userid %}
 <html lang="en">
-  <head>
-    <meta charset="utf-8">
-    <meta http-equiv="X-UA-Compatible" content="IE=edge">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>{% block title %}Emosonic Server{% endblock %}</title>
-    <meta name="i18n-title" data-i18n-en="{% block document_title_en %}{% endblock %}" data-i18n-zh="{% block document_title_zh %}{% endblock %}">
-
-    <link rel="icon" href="{{ url_for('static', filename='img/vinyl.svg') }}" type="image/svg+xml">
-    <link href="{{ url_for('static', filename='css/bootstrap.min.css') }}" rel="stylesheet">
-    <link href="{{ url_for('static', filename='css/supysonic.css') }}" rel="stylesheet">
-    {% if session.userid %}
-    <script defer src="{{ url_for('static', filename='js/profile-avatar.js') }}"></script>
-    {% endif %}
-  </head>
-  <body>
-    <script>
-      (function () {
-        function readStoredLanguage() {
-          try {
-            var language = localStorage.getItem('language');
-            return language === 'zh' || language === 'en' ? language : null;
-          } catch (error) {
-            return null;
-          }
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>{% block title %}Emosonic Server{% endblock %}</title>
+  <meta name="i18n-title" data-i18n-en="{% block document_title_en %}{% endblock %}" data-i18n-zh="{% block document_title_zh %}{% endblock %}">
+  {% if logged %}<meta name="web-csrf" content="{{ web_csrf }}">{% endif %}
+  <script>
+    (() => {
+      let language, theme;
+      try { language = localStorage.getItem('language'); theme = localStorage.getItem('theme'); } catch {}
+      if (!['en', 'zh'].includes(language)) language = (navigator.languages || [navigator.language]).some(l => /^zh/i.test(l)) ? 'zh' : 'en';
+      document.documentElement.lang = language === 'zh' ? 'zh-Hans' : 'en';
+      document.documentElement.dataset.bsTheme = ['light','dark'].includes(theme) ? theme : matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+      window.getLanguage = function () { return document.documentElement.lang === 'zh-Hans' ? 'zh' : 'en'; };
+      window.i18nText = function (en, zh) { return getLanguage() === 'zh' ? zh || en : en || zh; };
+      window.webFetch = (url, options = {}) => {
+        if ((options.method || 'GET').toUpperCase() === 'POST') {
+          if (new URL(url, location.href).origin !== location.origin) throw new Error('Invalid request origin');
+          const headers = new Headers(options.headers);
+          headers.set('X-CSRF-Token', document.querySelector('meta[name="web-csrf"]').content);
+          options = {...options, headers, mode:'same-origin'};
         }
-
-        function browserLanguage() {
-          var languages = navigator.languages && navigator.languages.length
-            ? navigator.languages
-            : [navigator.language || navigator.userLanguage || ''];
-          return languages.some(function (language) {
-            return String(language).toLowerCase().indexOf('zh') === 0;
-          }) ? 'zh' : 'en';
-        }
-
-        var initialLanguage = readStoredLanguage() || browserLanguage();
-        document.documentElement.lang = initialLanguage === 'zh' ? 'zh-Hans' : 'en';
-        document.body.setAttribute('data-language', initialLanguage);
-        window.getLanguage = function () {
-          return document.body.getAttribute('data-language') === 'zh' ? 'zh' : 'en';
-        };
-        window.i18nText = function (enText, zhText) {
-          return window.getLanguage() === 'zh'
-            ? (zhText || enText || '')
-            : (enText || zhText || '');
-        };
-      })();
-    </script>
-    <div class="console-shell">
-      <nav class="navbar navbar-expand-xl console-navbar fixed-top">
-        <div class="container-fluid console-container {% block page_container_class %}{% endblock %} px-3 px-xl-4">
-          <a class="navbar-brand console-brand" href="{{ url_for('frontend.index') }}">
-            <span class="brand-mark">EM</span>
-            <span>
-              <strong>Emosonic</strong>
-              <small data-i18n-en="Music that stays with your mood" data-i18n-zh="懂你情绪的音乐空间">Music that stays with your mood</small>
-            </span>
-          </a>
-          {% if session.userid %}
-          <button class="navbar-toggler console-navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#EmosonicNavbar" aria-controls="EmosonicNavbar" aria-expanded="false" aria-label="Toggle navigation" data-i18n-en="Toggle navigation" data-i18n-zh="展开或收起导航" data-i18n-attr="aria-label">
-            <span class="navbar-toggler-icon"></span>
-          </button>
-          <div class="collapse navbar-collapse" id="EmosonicNavbar">
-            <ul class="navbar-nav me-auto mb-2 mb-xl-0 console-nav-links">
-              <li class="nav-item">
-                {% block navbar_index %}
-                <a class="nav-link" href="{{ url_for('frontend.index') }}"><span data-i18n-en="Overview" data-i18n-zh="概览">Overview</span></a>
-                {% endblock %}
-              </li>
-              <li class="nav-item">
-                {% block navbar_playlists %}
-                <a class="nav-link" href="{{ url_for('frontend.playlist_index') }}"><span data-i18n-en="Playlists" data-i18n-zh="播放列表">Playlists</span></a>
-                {% endblock %}
-              </li>
-              <li class="nav-item">
-                {% block navbar_player %}
-                <a class="nav-link" href="{{ url_for('frontend.player_index') }}"><span data-i18n-en="Player" data-i18n-zh="播放器">Player</span></a>
-                {% endblock %}
-              </li>
-              <li class="nav-item">
-                {% block navbar_recommendations %}
-                <a class="nav-link" href="{{ url_for('frontend.recommendation_index') }}"><span data-i18n-en="Recommendations" data-i18n-zh="推荐">Recommendations</span></a>
-                {% endblock %}
-              </li>
-              <li class="nav-item">
-                {% block navbar_music_requests %}
-                <a class="nav-link" href="{{ url_for('frontend.music_request_index') }}"><span data-i18n-en="Requests" data-i18n-zh="登记板">Requests</span></a>
-                {% endblock %}
-              </li>
-              <li class="nav-item">
-                {% block navbar_control %}
-                <a class="nav-link" href="{{ url_for('frontend.control_index') }}"><span data-i18n-en="Control" data-i18n-zh="控制台">Control</span></a>
-                {% endblock %}
-              </li>
-              {% if request.user.admin %}
-              <li class="nav-item">
-                {% block navbar_devices %}
-                <a class="nav-link" href="{{ url_for('frontend.device_index') }}"><span data-i18n-en="Devices" data-i18n-zh="设备">Devices</span></a>
-                {% endblock %}
-              </li>
-              <li class="nav-item">
-                {% block navbar_users %}
-                <a class="nav-link" href="{{ url_for('frontend.user_index') }}"><span data-i18n-en="Users" data-i18n-zh="用户">Users</span></a>
-                {% endblock %}
-              </li>
-              <li class="nav-item">
-                {% block navbar_folders %}
-                <a class="nav-link" href="{{ url_for('frontend.folder_index') }}"><span data-i18n-en="Folders" data-i18n-zh="文件夹">Folders</span></a>
-                {% endblock %}
-              </li>
-              <li class="nav-item">
-                {% block navbar_metadata %}
-                <a class="nav-link" href="{{ url_for('frontend.metadata') }}"><span data-i18n-en="Metadata" data-i18n-zh="元数据">Metadata</span></a>
-                {% endblock %}
-              </li>
-              <li class="nav-item">
-                {% block navbar_admin_tasks %}
-                <a class="nav-link" href="{{ url_for('frontend.admin_tasks') }}"><span data-i18n-en="Tasks" data-i18n-zh="任务">Tasks</span></a>
-                {% endblock %}
-              </li>
-              {% if config['WEBAPP'].get('mount_emosonic') %}
-              <li class="nav-item">
-                {% block navbar_logs %}
-                <a class="nav-link" href="{{ url_for('emo.list_logs') }}"><span data-i18n-en="Logs" data-i18n-zh="日志">Logs</span></a>
-                {% endblock %}
-              </li>
-              {% endif %}
-              {% endif %}
-            </ul>
-            <div class="console-toolbar ms-xl-auto">
-              <div class="console-locale-switch btn-group" role="group" aria-label="Toggle language" data-i18n-en="Toggle language" data-i18n-zh="切换语言" data-i18n-attr="aria-label">
-                <button type="button" class="btn btn-sm btn-outline-secondary" data-language-toggle="en">EN</button>
-                <button type="button" class="btn btn-sm btn-outline-secondary" data-language-toggle="zh">中文</button>
-              </div>
-              <div class="console-theme-switch btn-group" role="group" aria-label="Toggle theme" data-i18n-en="Toggle theme" data-i18n-zh="切换主题" data-i18n-attr="aria-label">
-                <input type="radio" class="btn-check" name="theme" id="light" value="light" autocomplete="off">
-                <label class="btn btn-sm btn-outline-secondary" for="light"><span data-i18n-en="Light" data-i18n-zh="浅色">Light</span></label>
-                <input type="radio" class="btn-check" name="theme" id="dark" value="dark" autocomplete="off">
-                <label class="btn btn-sm btn-outline-secondary" for="dark"><span data-i18n-en="Dark" data-i18n-zh="深色">Dark</span></label>
-                <input type="radio" class="btn-check" name="theme" id="auto" value="auto" autocomplete="off">
-                <label class="btn btn-sm btn-outline-secondary" for="auto"><span data-i18n-en="Auto" data-i18n-zh="自动">Auto</span></label>
-              </div>
-              <div class="dropdown">
-                <a class="console-user dropdown-toggle" href="#" role="button" data-bs-toggle="dropdown" aria-expanded="false">
-                  {% set nav_avatar = account_avatar_info(request.user) %}
-                  {{ account_avatar(nav_avatar, "console-user-badge", 38) }}
-                  <span class="console-user-meta">
-                    <strong>{{ request.user.name }}</strong>
-                    <small>{% if request.user.admin %}<span data-i18n-en="Administrator" data-i18n-zh="管理员">Administrator</span>{% else %}<span data-i18n-en="Operator" data-i18n-zh="使用者">Operator</span>{% endif %}</small>
-                  </span>
-                </a>
-                <ul class="dropdown-menu dropdown-menu-end shadow-sm">
-                  <li>
-                    {% block navbar_profile %}
-                    <a class="dropdown-item" href="{{ url_for('frontend.user_profile', uid = 'me')}}"><span data-i18n-en="Profile" data-i18n-zh="个人资料">Profile</span></a>
-                    {% endblock %}
-                  </li>
-                  <li><hr class="dropdown-divider"></li>
-                  <li><a class="dropdown-item" href="{{ url_for('frontend.logout') }}"><span data-i18n-en="Log out" data-i18n-zh="退出登录">Log out</span></a></li>
-                </ul>
-              </div>
-            </div>
-          </div>
-          {% else %}
-          <div class="console-toolbar ms-auto">
-            <div class="console-locale-switch btn-group" role="group" aria-label="Toggle language" data-i18n-en="Toggle language" data-i18n-zh="切换语言" data-i18n-attr="aria-label">
-              <button type="button" class="btn btn-sm btn-outline-secondary" data-language-toggle="en">EN</button>
-              <button type="button" class="btn btn-sm btn-outline-secondary" data-language-toggle="zh">中文</button>
-            </div>
-          </div>
-          {% endif %}
-        </div>
-      </nav>
-
-      <main class="console-main">
-        <div class="container-fluid console-container px-3 px-xl-4">
-          <section class="console-hero">
-            <div>
-              <p class="console-eyebrow" data-i18n-en="Music operations" data-i18n-zh="音乐操作">Music operations</p>
-              <h1 class="console-title">{% block page_title %}Emosonic Server operations console{% endblock %}</h1>
-              <p class="console-subtitle">{% block page_subtitle %}<span data-i18n-en="Manage playback, queues, and library operations inside the Emosonic project workspace." data-i18n-zh="在 Emosonic 项目工作空间中管理播放、队列与曲库操作。">Manage playback, queues, and library operations inside the Emosonic project workspace.</span>{% endblock %}</p>
-            </div>
-          </section>
-
-          {% with messages = get_flashed_messages(with_categories=true) %}
-          {% if messages %}
-          <section class="mb-4">
-            {% for category, message in messages %}
-            <div class="alert alert-{% if category == "message" %}info{% else %}{{ category }}{% endif %} alert-dismissible fade show" role="alert">
-              {{ message }}
-              <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>
-            </div>
-            {% endfor %}
-          </section>
-          {% endif %}
-          {% endwith %}
-
-          {% block body %}{% endblock %}
-
-          <footer class="console-footer">
-            <div>
-              <strong>Emosonic Server</strong>
-              <span class="text-body-secondary" data-i18n-en="Backend workspace for playback control, queue coordination, and library operations within Emosonic." data-i18n-zh="Emosonic 中的播放与管理工作空间，用于控制播放、协调队列与管理曲库。">Backend workspace for playback control, queue coordination, and library operations within Emosonic.</span>
-            </div>
-            <div class="console-footer-meta">
-              <span>Version {{ version }}</span>
-              <span>AGPLv3</span>
-              <a href="{{ download_url }}/tree/{{ version }}">Source</a>
-            </div>
-          </footer>
-        </div>
-      </main>
+        return fetch(url, options);
+      };
+    })();
+  </script>
+  <link rel="icon" href="{{ url_for('static', filename='img/vinyl.svg') }}" type="image/svg+xml">
+  <link href="{{ url_for('static', filename='css/bootstrap.min.css') }}" rel="stylesheet">
+  <link href="{{ url_for('static', filename='css/supysonic.css') }}" rel="stylesheet">
+  <link href="{{ url_for('static', filename='css/app.css') }}" rel="stylesheet">
+  <link href="{{ url_for('static', filename='css/music.css') }}" rel="stylesheet">
+  {% if logged %}<script defer src="{{ url_for('static', filename='js/profile-avatar.js') }}"></script>{% endif %}
+</head>
+<body class="{{ 'app-shell' if logged else 'auth-shell' }}"{% if logged %}
+  data-account="{{ request.user.id }}" data-player="{{ url_for('frontend.player_index') }}"
+  data-control-url="{{ url_for('frontend.control_index') }}" data-search="{{ url_for('frontend.player_search') }}"
+  data-summary="{{ url_for('frontend.active_playback_summary') }}"{% endif %}>
+<script>document.body.dataset.language = getLanguage(); document.body.dataset.bsTheme = document.documentElement.dataset.bsTheme;</script>
+{% macro preferences() %}
+  <div class="preferences">
+    <div class="btn-group" role="group" aria-label="Language">
+      <button class="btn btn-sm" data-language-toggle="en">EN</button><button class="btn btn-sm" data-language-toggle="zh">中文</button>
     </div>
-
-    <script src="{{ url_for('static', filename='js/bootstrap.bundle.min.js') }}"></script>
-    <script src="{{ url_for('static', filename='js/supysonic.js') }}"></script>
-  </body>
+    <div class="btn-group" role="group" aria-label="Theme">
+    {% for value,en,zh in [('auto','Auto','自动'),('dark','Dark','深色'),('light','Light','浅色')] %}
+      <input type="radio" class="btn-check" name="theme" id="theme-{{ value }}" value="{{ value }}">
+      <label class="btn btn-sm" for="theme-{{ value }}">{{ tr(en, zh) }}</label>
+    {% endfor %}
+    </div>
+  </div>
+{% endmacro %}
+{% macro brand() %}
+  <a class="app-brand" href="{{ url_for('frontend.index') }}"><b>EM</b><span>Emosonic<small>{{ tr('Music for your mood','懂你情绪的音乐空间') }}</small></span></a>
+{% endmacro %}
+{% if logged %}
+  {% set nav_avatar = account_avatar_info(request.user) %}
+  {% set ep = request.endpoint.split('.')[-1] %}
+  {% set admin_space = request.user.admin and (ep in ['device_index','admin_tasks','user_index','list_logs','view_log','add_user','add_folder','folder_index'] or 'metadata' in ep or request.blueprint == 'emo') %}
+  {% set music = [
+    ('index','house','Discover','发现首页','Home','首页',ep=='index'),
+    ('player_index','play-circle','Web player','网页播放器','Play','播放',ep=='player_index'),
+    ('control_index','speaker','Home control','家庭空间中控','Control','中控',ep=='control_index'),
+    ('playlist_index','music-note-beamed','Playlists & moods','歌单与情绪墙','Playlists','歌单','playlist' in ep),
+    ('recommendation_index','stars','Recommendations','每日推荐与 AI','','','recommendation' in ep or 'request' in ep or 'discovery' in ep)
+  ] %}
+  {% set admin = [('device_index','display','Devices','设备健康与监控'),('metadata','list-nested','Metadata','元数据与审阅'),('folder_index','folder','Folders','文件夹'),('user_index','people','Users','用户'),('admin_tasks','clock-history','Tasks','后台任务')] %}
+  {% macro nav_link(item, mobile=false) %}
+    <a class="nav-link" href="{{ url_for('frontend.' ~ item[0]) }}"{% if item[6] %} aria-current="page"{% endif %}>{{ icon(item[1]) }}{{ tr(item[4],item[5]) if mobile else tr(item[2],item[3]) }}</a>
+  {% endmacro %}
+  <header class="mobile-only app-bar">
+    <button class="btn" data-bs-toggle="offcanvas" data-bs-target="#navigation" aria-label="Menu" data-i18n-attr="aria-label" data-i18n-en="Menu" data-i18n-zh="导航">{{ icon('list') }}</button>
+    <strong>Emosonic</strong><button class="btn" data-search-open aria-label="Search" data-i18n-attr="aria-label" data-i18n-en="Search" data-i18n-zh="搜索">{{ icon('search') }}</button>
+  </header>
+  <aside id="navigation" class="offcanvas offcanvas-start app-side" tabindex="-1" aria-label="Emosonic">
+    <div class="d-flex align-items-center justify-content-between">{{ brand() }}<button class="btn-close mobile-only" aria-label="Close" data-bs-dismiss="offcanvas"></button></div>
+    <button class="btn side-search" data-search-open>{{ tr('Search music or moods','搜歌曲、情绪或控音箱…') }} <kbd>Ctrl K</kbd></button>
+    {% if request.user.admin %}
+    <nav class="spaces nav">
+      <a class="nav-link {{ 'active' if not admin_space }}" href="{{ url_for('frontend.index') }}">{{ tr('Music','听歌空间') }}</a>
+      <a class="nav-link {{ 'active' if admin_space }}" href="{{ url_for('frontend.device_index') }}">{{ tr('Admin','运维管理台') }}</a>
+    </nav>
+    {% endif %}
+    <nav class="nav app-nav">
+      {% if admin_space %}
+        <small>{{ tr('Server & library','服务器与曲库运维') }}</small>
+        {% for endpoint,symbol,en,zh in admin %}
+          <a class="nav-link" href="{{ url_for('frontend.' ~ endpoint) }}"{% if ep==endpoint or (endpoint=='metadata' and 'metadata' in ep) %} aria-current="page"{% endif %}>{{ icon(symbol) }}{{ tr(en, zh) }}</a>
+        {% endfor %}
+        {% if config['WEBAPP'].get('mount_emosonic') %}<a class="nav-link" href="{{ url_for('emo.list_logs') }}">{{ icon('file-text') }}{{ tr('Logs','日志') }}</a>{% endif %}
+        {{ nav_link(music[4]) }}
+      {% else %}
+        <small>{{ tr('Listen & discover','聆听与发现') }}</small>
+        {% for item in music %}{{ nav_link(item) }}{% endfor %}
+        <div class="sub-links">
+          <a href="{{ url_for('frontend.music_request_index') }}">{{ tr('Requests','点歌板') }}</a>
+          {% if show_discovery %}<a href="{{ url_for('frontend.album_discovery_index') }}">{{ tr('Discover albums','专辑发现') }}</a>{% endif %}
+        </div>
+      {% endif %}
+    </nav>
+    <div class="side-bottom">
+      <div id="side-summary" class="side-summary" aria-live="polite"></div>
+      <div class="account-bar">
+        <a href="{{ url_for('frontend.user_profile',uid='me') }}">{{ account_avatar(nav_avatar, 'console-user-badge', 34) }}<span><strong>{{ request.user.name }}</strong><small>{{ tr('Listening profile','查看听歌画像') }}</small></span></a>
+        <div class="dropdown dropup">
+          <button class="btn" data-bs-toggle="dropdown" aria-expanded="false" aria-label="Settings" data-i18n-attr="aria-label" data-i18n-en="Settings" data-i18n-zh="设置">{{ icon('three-dots') }}</button>
+          <div class="dropdown-menu dropdown-menu-end">
+            {{ preferences() }}
+            <a class="dropdown-item" href="{{ url_for('frontend.user_profile',uid='me') }}#account">{{ tr('Account settings','账号设置') }}</a>
+            <a class="dropdown-item" href="{{ url_for('frontend.share_index') }}">{{ tr('My shares','我的分享') }}</a>
+            <form method="post" action="{{ url_for('frontend.logout') }}">{{ csrf() }}<button class="dropdown-item">{{ tr('Log out','退出登录') }}</button></form>
+          </div>
+        </div>
+      </div>
+    </div>
+  </aside>
+  <nav class="mobile-only bottom-nav nav">
+    {% for i in [0,3,1,2] %}{{ nav_link(music[i], true) }}{% endfor %}
+  </nav>
+{% else %}
+  <section class="auth-brand">{{ brand() }}{{ preferences() }}</section>
+{% endif %}
+<main class="console-main {% block page_container_class %}{% endblock %}">
+  {% if logged %}
+  <div class="page-heading">
+    <div><h1 class="console-title">{% block page_title %}Emosonic{% endblock %}</h1><div class="console-subtitle">{% block page_subtitle %}{% endblock %}</div></div>
+    <div class="heading-actions">{% block page_actions %}{% endblock %}</div>
+  </div>
+  {% endif %}
+  {% for category,message in get_flashed_messages(with_categories=true) %}
+    <div class="alert alert-{{ 'info' if category == 'message' else category }} alert-dismissible fade show" role="alert">{{ message }}<button class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button></div>
+  {% endfor %}
+  {% block body %}{% endblock %}
+  {% if logged %}<footer>Emosonic Server · {{ version }} · <a href="{{ download_url }}/tree/{{ version }}">AGPLv3 · Source</a></footer>{% endif %}
+</main>
+<div class="toast-container position-fixed end-0 p-3" aria-live="polite" id="app-toasts"></div>
+<script src="{{ url_for('static', filename='js/bootstrap.bundle.min.js') }}"></script>
+<script src="{{ url_for('static', filename='js/supysonic.js') }}"></script>
+{% if logged %}
+  {% include 'partials/music-search.html' %}
+  <script src="{{ url_for('static', filename='js/music.js') }}"></script>
+{% endif %}
+</body>
 </html>

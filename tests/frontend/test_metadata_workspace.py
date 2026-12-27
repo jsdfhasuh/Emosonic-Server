@@ -7,8 +7,8 @@ class MetadataWorkspaceTemplateTestCase(unittest.TestCase):
         templatePath = Path(__file__).resolve().parents[2] / "supysonic" / "templates" / "layout.html"
         template = templatePath.read_text(encoding="utf-8")
 
-        self.assertIn("url_for('frontend.metadata')", template)
-        self.assertIn('data-i18n-en="Metadata"', template)
+        self.assertIn("('metadata','list-nested','Metadata','元数据与审阅')", template)
+        self.assertIn("url_for('frontend.' ~ item[0])", template)
 
     def test_metadata_workspace_has_tabs_and_empty_inbox(self):
         templatePath = Path(__file__).resolve().parents[2] / "supysonic" / "templates" / "metadata-workspace.html"

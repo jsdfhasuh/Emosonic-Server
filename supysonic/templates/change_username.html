@@ -19,7 +19,7 @@
     <div class="card">
       <div class="card-header"><span data-i18n-en="Identity settings" data-i18n-zh="身份设置">Identity settings</span></div>
       <div class="card-body">
-        <form method="post" class="d-flex flex-column gap-4">
+        <form method="post" class="d-flex flex-column gap-4"><input type="hidden" name="_csrf" value="{{ web_csrf }}">
           <div>
             <label class="form-label" for="user"><span data-i18n-en="Username" data-i18n-zh="用户名">Username</span></label>
             <input type="text" class="form-control" id="user" name="user" value="{{ user.name }}" placeholder="Username" data-i18n-en="Username" data-i18n-zh="用户名" data-i18n-attr="placeholder">

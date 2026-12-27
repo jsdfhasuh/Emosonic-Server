@@ -1,0 +1,42 @@
+{% from "ui.html" import tr, icon, csrf with context %}
+{% macro play(kind, key, en='Play here', zh='在网页播放', revision='', primary=false) -%}
+<button type="button" class="btn {{ 'btn-primary' if primary else 'btn-outline-secondary' }}" data-play="{{ kind }}" data-key="{{ key }}" data-revision="{{ revision }}">{{ icon('play-fill') }}{{ tr(en,zh) }}</button>
+{%- endmacro %}
+{% macro track_row(track, reason='', editable=false, position=0, count=0, revision='', share=false) %}
+<div class="song-row">
+  {% if track %}
+  <span class="art">{{ icon('music-note-beamed') }}<img loading="lazy" alt="" src="{{ url_for('frontend.player_cover', eid=track.id, size=96) }}"></span>
+  <div class="song-copy"><strong title="{{ track.title }}">{{ track.title }}</strong><small>{{ track.artist.get_artist_name() }} · {{ track.album.name }}</small>
+    {% set en,zh = reason|music_reason %}{% if en %}<small class="tags">{{ tr(en,zh) }}</small>{% endif %}
+  </div>
+  <div class="row-actions">
+    <button class="btn" data-play="playTrack" data-key="{{ track.id }}" aria-label="Play" data-i18n-en="Play" data-i18n-zh="播放" data-i18n-attr="aria-label">{{ icon('play-fill') }}</button>
+    <button class="btn" data-play="enqueueTrack" data-key="{{ track.id }}" aria-label="Enqueue" data-i18n-en="Enqueue" data-i18n-zh="加入网页队列" data-i18n-attr="aria-label">{{ icon('plus-lg') }}</button>
+    {% if share %}<button class="btn" data-share="{{ url_for('frontend.create_track_share',tid=track.id) }}">{{ tr('Share','分享') }}</button>{% endif %}
+  </div>
+  {% else %}<div class="song-copy">{{ tr('Track unavailable','曲目不可用') }}</div>{% endif %}
+  {% if editable %}
+    <form class="row-actions" method="post">{{ csrf() }}<input type="hidden" name="revision" value="{{ revision }}"><input type="hidden" name="position" value="{{ position }}">
+    {% for action,symbol,en,zh in [('up','chevron-up','Move up','上移'),('down','chevron-down','Move down','下移'),('remove','x-lg','Remove','移除')] %}
+      <button class="btn {{ 'btn-outline-danger' if action=='remove' }}" name="action" value="{{ action }}" aria-label="{{ en }}" data-i18n-attr="aria-label" data-i18n-en="{{ en }}" data-i18n-zh="{{ zh }}" {{ 'disabled' if (action=='up' and position==0) or (action=='down' and position==count-1) }}>{{ icon(symbol) }}</button>
+    {% endfor %}
+    </form>
+  {% endif %}
+</div>
+{% endmacro %}
+{% macro playlist_nav(mood=false) %}
+<nav class="nav nav-pills mb-3">
+  <a class="nav-link {{ 'active' if not mood }}" href="{{ url_for('frontend.playlist_index') }}">{{ tr('My playlists','我的歌单') }}</a>
+  <a class="nav-link {{ 'active' if mood }}" href="{{ url_for('frontend.mood_playlists_index') }}">{{ tr('Mood playlists','情绪歌单') }}</a>
+</nav>
+{% endmacro %}
+{% macro poster(card, home=false) %}
+<article class="card poster" id="mood-{{ card.key }}">
+  <a href="{{ url_for('frontend.mood_playlists_index',_anchor='tracks-' ~ card.key) if home else '#tracks-' ~ card.key }}">
+    <div class="mosaic">{% for i in range(4) %}<span class="art">{{ icon('music-note-beamed') }}{% if i < card.covers|length %}<img loading="lazy" src="{{ url_for('frontend.player_cover',eid=card.covers[i].id,size=256) }}" alt="">{% endif %}</span>{% endfor %}</div>
+    <strong>{{ tr(card.title_en,card.label) }}</strong>
+    <small>{{ tr(card.status_en,card.status_zh) }} · {{ card.track_count }} {{ tr('tracks','首') }}</small>
+  </a>
+  {% if not home and card.track_count %}{{ play('playMood', card.key, 'Play ' ~ card.track_count, '播放 ' ~ card.track_count ~ ' 首') }}{% endif %}
+</article>
+{% endmacro %}

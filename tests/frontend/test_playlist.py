@@ -9,6 +9,7 @@ import unittest
 import uuid
 
 from supysonic.db import Folder, Artist, Album, Track, Playlist, User
+from supysonic.frontend.playlist import playlist_revision
 from supysonic.recommend import RECOMMENDED_PLAYLIST_COMMENT
 
 from .frontendtestbase import FrontendTestBase
@@ -42,6 +43,43 @@ class PlaylistTestCase(FrontendTestBase):
         playlist.save()
 
         self.playlistid = playlist.id
+
+    def test_web_read_policy_applies_to_details_export_and_play(self) -> None:
+        url = f"/playlist/{self.playlistid}"
+        urls = [url, url + "/export", f"/player/playlists/{self.playlistid}"]
+        Playlist.update(public=False).where(Playlist.id == self.playlistid).execute()
+        self._login("bob", "B0b")
+        for route in urls:
+            self.assertEqual(self.client.get(route).status_code, 404, route)
+        Playlist.update(public=True).where(Playlist.id == self.playlistid).execute()
+        for route in urls:
+            self.assertEqual(self.client.get(route).status_code, 200, route)
+        self.assertEqual(len(self.client.get(urls[-1]).json["tracks"]), 4)
+        Playlist.update(public=False).where(Playlist.id == self.playlistid).execute()
+        User.update(admin=True).where(User.name == "bob").execute()
+        for route in urls:
+            self.assertEqual(self.client.get(route).status_code, 200, route)
+        self.client.post(url, data={"name": "Other"})
+        self.assertEqual(Playlist[self.playlistid].name, "Playlist!")
+        Playlist.update(comment=RECOMMENDED_PLAYLIST_COMMENT).where(Playlist.id == self.playlistid).execute()
+        self.assertEqual(self.client.get(urls[-1]).status_code, 404)
+
+    def test_positions_reject_stale_edits_and_preserve_missing_ids(self) -> None:
+        self._login("alice", "Alic3")
+        url = f"/playlist/{self.playlistid}"
+        payload = {"action": "remove", "position": "1", "revision": playlist_revision(Playlist[self.playlistid])}
+        self.assertEqual(self.client.post(url, data=payload, with_csrf=False).status_code, 403)
+        self.assertEqual(self.client.post(url, data=payload, headers={"X-CSRF-Token": "wrong"}).status_code, 403)
+        self.client.post(url, data=payload)
+        self.client.post(url, data=payload)
+        record = Playlist[self.playlistid]
+        self.assertEqual(len(record.tracks.split(",")), 3)
+        record.tracks += "," + str(uuid.uuid4())
+        record.save()
+        for route in ["/playlist",url,url + "/export"]:
+            self.assertEqual(self.client.get(route).status_code, 200)
+        self.assertEqual(self.client.get(f"/player/playlists/{self.playlistid}").status_code, 404)
+        self.assertEqual(Playlist[self.playlistid].tracks, record.tracks)
 
     def test_index(self):
         self._login("alice", "Alic3")
@@ -109,13 +147,13 @@ class PlaylistTestCase(FrontendTestBase):
 
     def test_delete(self):
         self._login("bob", "B0b")
-        rv = self.client.get("/playlist/del/string", follow_redirects=True)
+        rv = self.client.post("/playlist/del/string", follow_redirects=True)
         self.assertIn("Invalid", rv.data)
-        rv = self.client.get(
+        rv = self.client.post(
             "/playlist/del/" + str(uuid.uuid4()), follow_redirects=True
         )
         self.assertIn("Unknown", rv.data)
-        rv = self.client.get(
+        rv = self.client.post(
             "/playlist/del/" + str(self.playlistid), follow_redirects=True
         )
         self.assertIn("not allowed", rv.data)
@@ -123,7 +161,7 @@ class PlaylistTestCase(FrontendTestBase):
         self._logout()
 
         self._login("alice", "Alic3")
-        rv = self.client.get(
+        rv = self.client.post(
             "/playlist/del/" + str(self.playlistid), follow_redirects=True
         )
         self.assertIn("deleted", rv.data)

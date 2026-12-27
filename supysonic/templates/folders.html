@@ -38,7 +38,7 @@
       <div class="card-header"><span data-i18n-en="Operations" data-i18n-zh="操作">Operations</span></div>
       <div class="card-body d-flex flex-column gap-2">
         <a href="{{ url_for('frontend.add_folder_form') }}" class="btn btn-dark btn-sm"><span data-i18n-en="Add new folder" data-i18n-zh="新增文件夹">Add new folder</span></a>
-        {% if allow_scan %}<a href="{{ url_for('frontend.scan_folder') }}" class="btn btn-outline-dark btn-sm"><span data-i18n-en="Scan all folders" data-i18n-zh="扫描全部文件夹">Scan all folders</span></a>{% endif %}
+        {% if allow_scan %}<form method="post" class="d-inline" action="{{ url_for('frontend.scan_folder') }}"><input type="hidden" name="_csrf" value="{{ web_csrf }}"><button type="submit" class="btn btn-outline-dark btn-sm"><span data-i18n-en="Scan all folders" data-i18n-zh="扫描全部文件夹">Scan all folders</span></button></form>{% endif %}
       </div>
     </div>
   </div>
@@ -69,7 +69,7 @@
           <td><code>{{ folder.path }}</code></td>
           <td>
             {% if allow_scan %}
-            <a class="btn btn-outline-dark btn-sm" href="{{ url_for('frontend.scan_folder', id = folder.id) }}"><span data-i18n-en="Run scan" data-i18n-zh="执行扫描">Run scan</span></a>
+            <form method="post" action="{{ url_for('frontend.scan_folder', id=folder.id) }}"><input type="hidden" name="_csrf" value="{{ web_csrf }}"><button class="btn btn-outline-dark btn-sm"><span data-i18n-en="Run scan" data-i18n-zh="执行扫描">Run scan</span></button></form>
             {% else %}
             <span class="console-muted" data-i18n-en="Unavailable" data-i18n-zh="不可用">Unavailable</span>
             {% endif %}
@@ -84,7 +84,7 @@
   </div>
 </div>
 
-<div class="modal fade" id="confirm-delete" data-bs-backdrop="static" data-bs-keyboard="false" tabindex="-1" aria-labelledby="confirm-delete-label" aria-hidden="true">
+<div class="modal fade" id="confirm-delete" data-bs-backdrop="static" tabindex="-1" aria-labelledby="confirm-delete-label" aria-hidden="true">
   <div class="modal-dialog">
     <div class="modal-content">
       <div class="modal-header">
@@ -96,7 +96,7 @@
       </div>
       <div class="modal-footer">
         <button type="button" class="btn btn-secondary" data-bs-dismiss="modal"><span data-i18n-en="Cancel" data-i18n-zh="取消">Cancel</span></button>
-        <a type="button" class="btn btn-danger btn-ok"><span data-i18n-en="Delete folder" data-i18n-zh="删除文件夹">Delete folder</span></a>
+        <form method="post" data-confirm-form><input type="hidden" name="_csrf" value="{{ web_csrf }}"><button type="submit" disabled class="btn btn-danger btn-ok"><span data-i18n-en="Delete folder" data-i18n-zh="删除文件夹">Delete folder</span></button></form>
       </div>
     </div>
   </div>

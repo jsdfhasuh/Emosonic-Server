@@ -437,7 +437,8 @@ class MetadataReviewActionsTestCase(FrontendTestBase):
         self.assertIn("writeback=true", log_content)
         self.assertIn(f"task_id={self.task.id}", log_content)
         self.assertIn(f"album_id={self.album.id}", log_content)
-        self.assertIn(f"nfo_path={os.path.join(self.albumDir, 'album.nfo')}", log_content)
+        from supysonic.logging_utils import _format_value
+        self.assertIn(f"nfo_path={_format_value(os.path.join(self.albumDir, 'album.nfo'))}", log_content)
 
     def test_review_task_confirm_writes_album_nfo_before_confirming(self):
         with patch.object(metadata_module, "DaemonClient", return_value=FakeDaemonClient()):

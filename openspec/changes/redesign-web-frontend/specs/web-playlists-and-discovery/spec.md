@@ -1,73 +1,99 @@
-# Delta Spec: `web-playlists-and-discovery`
+# Delta Spec: web-playlists-and-discovery
 
 ## ADDED Requirements
 
-### Requirement: Role-Aware Home Overview with Global Search and Playable Smart Picks
-首页 MUST 去重曲库统计，按角色展示管理卡片，提供全库搜索入口。Smart picks 的播放与入队使用和歌单、推荐页相同的 V2 点播入口。
+### Requirement: Playable discovery home with reliable counts
 
-#### Scenario: 普通用户访问首页概览
-- **GIVEN** 普通用户登录访问 `/`
-- **WHEN** 首页渲染
-- **THEN** 曲库规模只显示一次，提供搜索及可用的播放/入队入口；不显示设备监控、文件夹、用户管理等管理员入口
+首页 MUST 用真实封面、可读推荐理由和明确的播放目标呈现精选歌曲、今日场景及在线设备。
 
-### Requirement: Complete Playlist Management and Strict Visibility Authorization
-普通 Web 歌单 MUST 支持创建、加歌、按位置移除、调序和整单播放，复用既有 Playlist 模型及业务；所有列表、详情、导出、播放解析入口共享读权限，编辑执行 owner-only 与系统歌单边界。
+#### Scenario: 从首页选择一组推荐
+- **WHEN** 看到精选推荐并点击网页播放或去音箱播放
+- **THEN** 数量来自同一批可播放曲目。网页按卡片键点播，去音箱须明确选择目标、说明队列影响并确认。保留配置允许的客户端下载。普通用户只看当前账号设备，管理员听歌空间也不混入其他账号
 
-#### Scenario: 非管理员非拥有者访问他人私有歌单
-- **GIVEN** Alice 的歌单为私有，Bob 不是管理员或拥有者
-- **WHEN** Bob 请求详情、导出或通过点播参数/播放曲目解析接口读取该歌单
-- **THEN** 服务端拒绝且不泄露曲目内容；不能仅依赖隐藏按钮
+#### Scenario: 首屏优先选歌与查看设备
+- **WHEN** 打开有精选、设备和统计数据的首页并调整宽度
+- **THEN** 首屏优先呈现可播放的精选和真实设备摘要。删除顶部三张大统计卡和底部重复蓝紫 `.stats` 方块，只留一次紧凑曲库统计。运维介绍退出听歌首页。桌面情绪区四列，≤1120px 两列，≤780px 一列
 
-#### Scenario: 授权访问公开歌单或管理私有歌单
-- **GIVEN** 歌单为公开、当前用户是拥有者或管理员
-- **WHEN** 通过授权 Web 详情/导出/播放解析入口读取
-- **THEN** 允许读取；非拥有者不得通过普通 Web 编辑/删除，即使拥有管理员读权限；保留原 Subsonic API 既有管理员规则，不在普通歌单首页额外枚举他人私有歌单
+#### Scenario: 元数据可用时的推荐理由
+- **GIVEN** 有包含 `scene: 深夜`、`language: yue`、`mood:`、`energy:` 或 `scene_key` 的推荐理由
+- **WHEN** 查看首页、情绪歌单、推荐及播放器并切换中英文
+- **THEN** 只呈现当前语言可读的理由或标签，例如「适合深夜」「粤语」。无可靠文案时省略，日常可见内容和无障碍名称均不显示原始字段。歌曲本身的标题和艺人名保持原样
 
-#### Scenario: 用户新建和编辑普通歌单
-- **GIVEN** 用户访问 `/playlist` 或拥有的普通歌单详情
-- **WHEN** 提交合法名称、追加存在曲目、按当前有效位置移除或调整顺序
-- **THEN** 持久化原有有序列表并 PRG 或局部反馈；允许原有重复曲目，按位置编辑；过期顺序/非法索引不得误删其他曲目；整单点播时才按 strict_v2 去重，不修改持久歌单
+#### Scenario: 无元数据、缺封面或慢网络
+- **WHEN** 智能卡为空、封面缺失或返回缓慢
+- **THEN** 仍可搜索和浏览歌单。按尺寸加载封面，屏外图片延迟请求，失败有占位，不展示原始规则字符串或伪造推荐理由。首页不为填满每张海报反复执行全库检索
 
-#### Scenario: 系统生成歌单及未实现导入入口
-- **GIVEN** 存在每日推荐或系统情绪歌单
-- **WHEN** 用户打开普通列表、尝试普通编辑或通过授权专用入口播放/保存
-- **THEN** 普通列表过滤系统生成项、普通编辑/删除拒绝；专用入口保留授权播放及原有保存副本能力；未实现的导入不再作为可用操作
+### Requirement: Account-scoped smart card resolution
 
-### Requirement: Cohesive Mood Playlists Switcher and Clean Scene Presentation
-情绪歌单 MUST 与普通歌单双向切换，隐藏原始 scene_key、去重理由并接入统一点播桥，不重复生成场景歌单。
+系统 MUST 通过只读的 `GET /player/smart-cards/<key>` 为当前登录用户解析首页展示的精选。首页和播放器共享同一构建逻辑、卡片键及有序列表版本规则。
 
-#### Scenario: 播放今日场景并切回普通歌单
-- **GIVEN** 用户打开 `/mood-playlists` 且某场景有可用曲目
-- **WHEN** 点击播放歌单或切换到我的歌单
-- **THEN** 通过现有授权场景读取和统一派发执行，能返回 `/playlist`；刷新/保存副本仍沿用原有业务及安全检查
+#### Scenario: 真实卡片键与顺序
+- **GIVEN** 当前账号首页包含 `night`，前后两次计算的数据相同
+- **WHEN** 读取 `/player/smart-cards/night`
+- **THEN** 复用 `build_home_smart_cards(request.user)`，使用首页相同的数量参数和跨卡去重顺序。返回 `key`、`revision` 和有序 `tracks`，与显示的数量和次序一致。切换语言不改变版本。响应不可缓存，读取本身不写歌单、队列或触发 AI
 
-### Requirement: Streamlined Recommendations Workspace without Unsolicited LLM Calls
-推荐页 MUST 默认展示每日推荐、精简既有反馈入口、按需调用 AI，并复用现有取消机制与待听数据。允许按需静态抽离脚本，不强制全面重写。
+#### Scenario: 键缺失、账号隔离与列表变化
+- **WHEN** 未登录、请求 `tonight` 等未知键、指定仅其他账号可见的卡，或当前推荐内容被重排
+- **THEN** 未登录请求不能读取曲目。未知或当前不可见的键返回 404，不回退到其他卡、场景或歌单。重排后返回的新版本与旧版不同，旧请求不能自动播放新列表
 
-#### Scenario: 打开推荐页、进入 Agent 或切换语言
-- **GIVEN** 用户打开 `/recommendations` 或切换 EN/中文、Agent Tab
-- **WHEN** 未明确提交提问或重试
-- **THEN** 默认每日推荐与摘要一致，提供播放/入队/相似歌曲及紧凑反馈；Agent 只显示已有历史或引导，允许只读健康查询，不发起新的生成请求
+### Requirement: Playlist read and write authorization
 
-#### Scenario: 显式生成与停止接收
-- **GIVEN** 用户主动提交 AI 问题且正在接收流式输出
-- **WHEN** 点击停止接收或发起后续请求
-- **THEN** 复用 AbortController/loadSequence 停止本次页面更新，恢复输入按钮，迟到结果不覆盖新会话；不声称上游已停止生成或计费
+普通歌单 MUST 统一列表、详情、导出、编辑与播放解析的授权。保留普通歌单的重复位置、排序及 M3U 兼容。
 
-#### Scenario: 收藏库外歌手与明确登记点歌
-- **GIVEN** AI 推荐了库外歌手
-- **WHEN** 点击加入待听或明确发起入门歌单/点歌板操作
-- **THEN** 复用现有本地收藏数据、数量限制和账号隔离，清单可见可移除；收藏不等同登记，明确发起且本地无匹配时沿用既有点歌板联动并提示实际结果，不自动重复登记
+#### Scenario: 私有、公开和管理员访问
+- **GIVEN** Alice 有一张私有和一张公开普通歌单
+- **WHEN** Bob、Alice 与管理员分别尝试浏览、导出、播放解析或写入
+- **THEN** 普通列表只含本人和公开普通歌单。私有详情、导出与解析仅所有者及管理员可读。公开普通歌单允许已登录用户读取。Web 写入仅所有者可执行。拒绝时不回显私有曲目。原 Subsonic 权限保持
 
-### Requirement: Resilient Music Requests Form and Basic Track Share Experience
-点歌板 MUST 在校验失败时保留用户非敏感输入、操作后保留筛选并显示双语状态；分享页 MUST 保留原 token 访问及单曲播放能力，修复已有基本双语/复制问题。Open Graph 不作为本次门禁。
+#### Scenario: 重复歌曲与过期编辑
+- **GIVEN** 普通歌单包含 A、B、A，另一个标签可能已改变顺序
+- **WHEN** 新建、追加、上移、下移或仅移除第二个 A
+- **THEN** 按有序位置执行，顺序过期或索引非法则拒绝并提示刷新。再次读取与 M3U 导出保留实际顺序、重复项及中文。仅播放派发去重，不改持久歌单
 
-#### Scenario: 点歌表单校验失败或更新状态
-- **GIVEN** 用户位于 `/music-requests` 并填写表单或使用筛选
-- **WHEN** 校验失败或成功更新/删除记录
-- **THEN** 可修正输入或返回原筛选，状态提示清晰，权限及 CSRF 校验仍生效
+#### Scenario: 系统歌单与导入入口
+- **WHEN** 浏览普通列表，或访问每日推荐、情绪歌单和原导入路由
+- **THEN** 系统歌单不混入普通列表，不能通过普通编辑与删除操作修改。仅授权的专用路径可播放或保存副本。隐藏未实现导入，旧入口友好返回
 
-#### Scenario: 访问已有公开单曲分享链接
-- **GIVEN** 用户拥有有效的 `/share/track/<token>` 分享链接
-- **WHEN** 访客打开或分享拥有者按安全流程停用链接
-- **THEN** 有效分享正常播放与查看，失效后沿用原访问限制；不扩大任意曲目/封面访问权限
+### Requirement: Mood poster wall and explicit previews
+
+情绪歌单 MUST 提供 2×2 封面拼图、可读标题、与普通歌单双向导航以及按权限播放和保存副本。
+
+#### Scenario: 已生成、仅预览与空状态
+- **WHEN** 有完整场景、仅有预览曲目或没有匹配歌曲
+- **THEN** 拼图张数不决定歌单长度，整单播放按授权完整列表执行。只有预览时明确标注数量和范围。空状态不提供无效播放。刷新和保存副本通过受保护的 POST 完成
+
+### Requirement: Existing semantic and similar-track services
+
+搜索与播放器 MUST 复用现有常规、自然语言和相似歌曲服务，传递当前账号，避免页面自动触发昂贵查询。
+
+#### Scenario: 查询、回退和批量追加
+- **WHEN** 用户切换普通与语义搜索，或在播放器打开相似歌曲后快速切歌
+- **THEN** `/player/search` 保持兼容，`/player/semantic-search` 和 `/player/similar-tracks/<eid>` 返回统一可播字段及可读理由。标明回退结果，迟到响应不覆盖新查询，批量追加遵守现有上限和协同限制
+
+### Requirement: On-demand AI, recommendation feedback and listening backlog
+
+推荐页 MUST 默认打开每日推荐，保留反馈与撤销，AI 只由明确操作触发。
+
+#### Scenario: 进入推荐、切换语言与反馈
+- **WHEN** 打开页面、切换中英文或进入 AI 标签，随后对最后一页的曲目反馈或撤销
+- **THEN** 不产生新的生成请求。允许只读历史和健康信息。曲目行可播、入队、看相似、喜欢、跳过及展开其他反馈。分页和统计按当前内容更新，撤销有效
+
+#### Scenario: 停止接收并再次提问
+- **WHEN** 用户提交问题，中途停止并立即重问
+- **THEN** 恢复输入，旧流和旧失败消息不覆盖新会话。页面不宣称上游已经停止计费
+
+#### Scenario: 收藏库外歌手与登记
+- **WHEN** 用户加入待听、切换账号或明确登记点歌
+- **THEN** 待听仅在对应账号下显示和移除。加入待听不自动登记，登记结果可核对，保留现有入门歌单能力
+
+### Requirement: Requests, album discovery, profile and public shares
+
+点歌板、专辑发现、听歌画像与单曲分享 MUST 保留现有可见性、流程及访问限制，并支持新主题。
+
+#### Scenario: 填写点歌与查看专辑发现
+- **WHEN** 表单失败、操作成功，或用户进入专辑发现
+- **THEN** 非敏感输入和筛选保留，状态可读。仅配置允许的账号显示专辑发现，保持地区和预演确认逻辑，切换主题或语言不派单
+
+#### Scenario: 本人画像与公开单曲
+- **WHEN** 点击自己的头像，或访客打开有效、无效和已停用的分享
+- **THEN** 本人可进入 `/user/me` 画像与账号设置。有效公开页仍可播放授权单曲、查看封面与复制链接。无效或停用分享拒绝访问，公开页不加载账号资料或控制入口

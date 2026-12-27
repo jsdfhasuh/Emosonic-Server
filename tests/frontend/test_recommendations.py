@@ -190,7 +190,7 @@ class RecommendationsTestCase(FrontendTestBase):
         self.assertIn("data-feedback-restore-action", rv.data)
         self.assertIn("data-recommendation-feedback-status", rv.data)
         self.assertIn("data-recommendation-why", rv.data)
-        self.assertIn("recommendation-row-actions", rv.data)
+        self.assertIn("data-recommendation-skip", rv.data)
         self.assertIn("Why?", rv.data)
         self.assertIn("More Like This", rv.data)
         self.assertIn("Less Artist", rv.data)
@@ -199,7 +199,9 @@ class RecommendationsTestCase(FrontendTestBase):
         self.assertIn("data-recommendation-prev", rv.data)
         self.assertIn("data-recommendation-next", rv.data)
         self.assertIn("data-recommendation-page", rv.data)
-        self.assertIn("initRecommendationTabs", rv.data)
+        self.assertNotIn("initRecommendationTabs", rv.data)
+        self.assertNotIn("loadAgent(false)", rv.data)
+        self.assertIn("data-agent-stop", rv.data)
         self.assertIn("showRecommendationReason", rv.data)
         self.assertIn("normalizedFeedbackTarget", rv.data)
         self.assertIn("toLocaleLowerCase", rv.data)
@@ -447,11 +449,18 @@ class RecommendationsTestCase(FrontendTestBase):
 
     def test_recommendation_agent_starter_playlist_creates_music_request_for_outside_tracks(self):
         self._login("alice", "Alic3")
+        probe = self.client.post(
+            "/recommendations/agent/starter-playlist",
+            json={"artistName": "Outside Request Artist", "starterTracks": ["Request Song A"]},
+        )
+        self.assertEqual(probe.json["mode"], "registration_required")
+        self.assertEqual(MusicRequest.select().count(), 0)
 
         rv = self.client.post(
             "/recommendations/agent/starter-playlist",
             json={
                 "artistName": "Outside Request Artist",
+                "registerRequest": True,
                 "starterTracks": ["Request Song A", "Request Song B", "Request Song A"],
             },
         )
@@ -477,6 +486,7 @@ class RecommendationsTestCase(FrontendTestBase):
             "/recommendations/agent/starter-playlist",
             json={
                 "artistName": "Outside Request Artist",
+                "registerRequest": True,
                 "starterTracks": ["Request Song A", "Request Song B", "Request Song A"],
             },
         )
@@ -578,7 +588,7 @@ class RecommendationsTestCase(FrontendTestBase):
 
     def test_recommendation_agent_requires_configured_model(self):
         self._login("alice", "Alic3")
-        rv = self.client.get("/recommendations/agent?lang=en")
+        rv = self.client.post("/recommendations/agent?lang=en")
 
         self.assertEqual(rv.status_code, 503)
         self.assertFalse(rv.json["ok"])
@@ -1263,7 +1273,7 @@ class RecommendationsTestCase(FrontendTestBase):
                     "recommendedArtists": [],
                 }
             )
-            rv = self.client.get("/recommendations/agent?lang=en")
+            rv = self.client.post("/recommendations/agent?lang=en")
 
         self.assertEqual(rv.status_code, 200)
         request_payload = post.call_args.kwargs["json"]
@@ -2018,7 +2028,7 @@ class RecommendationsTestCase(FrontendTestBase):
                     }
                 ),
             ]
-            rv = self.client.get("/recommendations/agent?lang=en")
+            rv = self.client.post("/recommendations/agent?lang=en")
 
         self.assertEqual(rv.status_code, 200)
         self.assertEqual(post.call_count, 2)
@@ -2033,7 +2043,7 @@ class RecommendationsTestCase(FrontendTestBase):
                 {"error": {"message": "invalid api key", "code": "unauthorized"}},
                 status_code=401,
             )
-            rv = self.client.get("/recommendations/agent?lang=en")
+            rv = self.client.post("/recommendations/agent?lang=en")
 
         self.assertEqual(rv.status_code, 502)
         self.assertEqual(post.call_count, 1)
@@ -2077,7 +2087,7 @@ class RecommendationsTestCase(FrontendTestBase):
                     }
                 ),
             ]
-            rv = self.client.get("/recommendations/agent?lang=en")
+            rv = self.client.post("/recommendations/agent?lang=en")
 
         self.assertEqual(rv.status_code, 200)
         self.assertEqual(post.call_count, 2)
@@ -2093,7 +2103,7 @@ class RecommendationsTestCase(FrontendTestBase):
             "supysonic.recommendation_agent.requests.post",
             side_effect=requests.exceptions.ConnectionError("connection reset"),
         ) as post:
-            rv = self.client.get("/recommendations/agent?lang=en")
+            rv = self.client.post("/recommendations/agent?lang=en")
 
         self.assertEqual(rv.status_code, 502)
         self.assertEqual(post.call_count, 2)
@@ -2129,7 +2139,7 @@ class RecommendationsTestCase(FrontendTestBase):
                     }
                 ),
             ]
-            rv = self.client.get("/recommendations/agent?lang=en")
+            rv = self.client.post("/recommendations/agent?lang=en")
 
         self.assertEqual(rv.status_code, 200)
         self.assertEqual(post.call_count, 2)
@@ -2155,7 +2165,7 @@ class RecommendationsTestCase(FrontendTestBase):
             post.return_value = StubModelResponse(
                 {"choices": [{"message": {"content": model_content}}]}
             )
-            rv = self.client.get("/recommendations/agent?lang=en")
+            rv = self.client.post("/recommendations/agent?lang=en")
 
         self.assertEqual(rv.status_code, 200)
         self.assertEqual(post.call_count, 1)
@@ -2169,7 +2179,7 @@ class RecommendationsTestCase(FrontendTestBase):
             post.return_value = StubModelResponse(
                 {"choices": [{"message": {"content": "not json"}}]}
             )
-            rv = self.client.get("/recommendations/agent?lang=en")
+            rv = self.client.post("/recommendations/agent?lang=en")
 
         self.assertEqual(rv.status_code, 502)
         self.assertEqual(post.call_count, 2)
@@ -2186,7 +2196,7 @@ class RecommendationsTestCase(FrontendTestBase):
             post.return_value = StubModelResponse(
                 {"choices": [{"message": {"content": "not json"}}]}
             )
-            rv = self.client.get("/recommendations/agent?lang=en")
+            rv = self.client.post("/recommendations/agent?lang=en")
 
         self.assertEqual(rv.status_code, 502)
         self.assertEqual(post.call_count, 2)
@@ -2203,7 +2213,7 @@ class RecommendationsTestCase(FrontendTestBase):
             "supysonic.recommendation_agent.requests.post",
             side_effect=requests.exceptions.Timeout,
         ):
-            rv = self.client.get("/recommendations/agent?lang=en")
+            rv = self.client.post("/recommendations/agent?lang=en")
 
         self.assertEqual(rv.status_code, 504)
         self.assertFalse(rv.json["ok"])
@@ -2228,7 +2238,7 @@ class RecommendationsTestCase(FrontendTestBase):
                 content[16:32],
                 content[32:],
             )
-            rv = self.client.get("/recommendations/agent/stream?lang=en")
+            rv = self.client.post("/recommendations/agent/stream?lang=en")
             body = rv.data
 
         self.assertEqual(rv.status_code, 200)
@@ -2259,7 +2269,7 @@ class RecommendationsTestCase(FrontendTestBase):
                     '{"reply":"Recovered stream.","recommendedArtists":[]}'
                 ),
             ]
-            rv = self.client.get("/recommendations/agent/stream?lang=en")
+            rv = self.client.post("/recommendations/agent/stream?lang=en")
             body = rv.data
 
         self.assertEqual(rv.status_code, 200)
@@ -2287,7 +2297,7 @@ class RecommendationsTestCase(FrontendTestBase):
                     '"recommendedArtists":[]}'
                 ),
             ]
-            rv = self.client.get("/recommendations/agent/stream?lang=en")
+            rv = self.client.post("/recommendations/agent/stream?lang=en")
             body = rv.data
 
         self.assertEqual(rv.status_code, 200)
@@ -2320,7 +2330,7 @@ class RecommendationsTestCase(FrontendTestBase):
                     }
                 ),
             ]
-            rv = self.client.get("/recommendations/agent/stream?lang=en")
+            rv = self.client.post("/recommendations/agent/stream?lang=en")
             body = rv.data
 
         self.assertEqual(rv.status_code, 200)
@@ -2337,7 +2347,7 @@ class RecommendationsTestCase(FrontendTestBase):
 
         with patch("supysonic.recommendation_agent.requests.post") as post:
             post.return_value = self._stream_model_response("not json")
-            rv = self.client.get("/recommendations/agent/stream?lang=en")
+            rv = self.client.post("/recommendations/agent/stream?lang=en")
             body = rv.data
 
         self.assertEqual(rv.status_code, 200)

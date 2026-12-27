@@ -14,84 +14,27 @@
 {% endblock %}
 {% block page_title %}<span data-i18n-en="Device monitor" data-i18n-zh="设备监控">Device monitor</span>{% endblock %}
 {% block page_subtitle %}<span data-i18n-en="Inspect each device’s reported playback and its active playback contexts." data-i18n-zh="查看设备上报的播放状态和关联的播放上下文。">Inspect each device’s reported playback and its active playback contexts.</span>{% endblock %}
+{% block page_actions %}
+<small>{{ tr('Last successful refresh','上次成功刷新') }} <time id="last-refresh"></time></small>
+<button type="button" class="btn" id="refresh-now">{{ tr('Refresh now','立即刷新') }}</button>
+{% endblock %}
 {% block body %}
-<div class="row row-cols-1 row-cols-md-4 g-3 mb-3">
-  <div class="col">
-    <div class="card text-center h-100 console-metric-card">
-      <div class="card-header"><span data-i18n-en="Online Devices" data-i18n-zh="在线设备">Online Devices</span></div>
-      <div class="card-body">
-        <div class="console-metric-value" id="summary-online">{{ summary.onlineDevices }}</div>
-        <div class="console-metric-caption" data-i18n-en="Connected control and playback endpoints." data-i18n-zh="已连接的控制端与播放端。">Connected control and playback endpoints.</div>
-      </div>
-    </div>
-  </div>
-  <div class="col">
-    <div class="card text-center h-100 console-metric-card">
-      <div class="card-header"><span data-i18n-en="Active contexts" data-i18n-zh="活跃播放上下文">Active contexts</span></div>
-      <div class="card-body">
-        <div class="console-metric-value" id="summary-contexts">{{ summary.activeContexts }}</div>
-        <div class="console-metric-caption" data-i18n-en="Playback contexts associated with connected devices." data-i18n-zh="当前在线设备关联的播放上下文数量。">Playback contexts associated with connected devices.</div>
-      </div>
-    </div>
-  </div>
-  <div class="col">
-    <div class="card text-center h-100 console-metric-card">
-      <div class="card-header"><span data-i18n-en="Playing Devices" data-i18n-zh="播放中的设备">Playing Devices</span></div>
-      <div class="card-body">
-        <div class="console-metric-value" id="summary-playing">{{ summary.playingDevices }}</div>
-        <div class="console-metric-caption" data-i18n-en="Devices actively reporting a playing state." data-i18n-zh="正在上报播放状态的设备数量。">Devices actively reporting a playing state.</div>
-      </div>
-    </div>
-  </div>
-  <div class="col">
-    <div class="card text-center h-100 console-metric-card">
-      <div class="card-header"><span data-i18n-en="Last Refresh" data-i18n-zh="最近刷新">Last Refresh</span></div>
-      <div class="card-body">
-        <div class="console-metric-value" id="summary-recent">{{ summary.recentlyUpdated }}</div>
-        <div class="console-metric-caption mb-2" data-i18n-en="Devices with persisted playback or queue state." data-i18n-zh="拥有持久化播放或队列状态的设备数。">Devices with persisted playback or queue state.</div>
-        <div class="small text-body-secondary" id="last-refresh" data-i18n-en="just now" data-i18n-zh="刚刚">just now</div>
-        <button type="button" class="btn btn-light btn-sm mt-2" id="refresh-now"><span data-i18n-en="Refresh now" data-i18n-zh="立即刷新">Refresh now</span></button>
-      </div>
-    </div>
-  </div>
+<div class="row row-cols-2 row-cols-xl-4 g-3 mb-3">
+  {% for id,en,zh,key in [('online','Online clients','在线客户端','onlineDevices'),('contexts','Active contexts','活跃播放上下文','activeContexts'),('playing','Devices playing','播放中的设备','playingDevices'),('recent','Devices with state records','有状态记录的设备','recentlyUpdated')] %}
+    <div class="col"><div class="card p-3 h-100"><small class="console-muted">{{ tr(en,zh) }}</small><strong class="fs-3 mt-2" id="summary-{{ id }}">{{ summary[key] }}</strong></div></div>
+  {% endfor %}
 </div>
-
+<div class="card mb-3">
+  <div class="card-header row-actions"><strong class="me-auto">{{ tr('Connected clients','已连接客户端一览') }}</strong><small class="console-muted" id="device-count-label"></small></div>
+  <div class="table-responsive"><table class="table align-middle mb-0 monitor-table">
+    <thead><tr>{% for en,zh in [('Device','设备名称'),('Roles','角色'),('State','状态'),('Queue','队列深度'),('Account','账号'),('Actions','操作')] %}<th>{{ tr(en,zh) }}</th>{% endfor %}</tr></thead>
+    <tbody id="device-card-list">
+      {% for device in devices %}<tr><td colspan="6"><div class="console-table-title">{{ device.alias or device.deviceName or device.clientId }}</div></td></tr>{% endfor %}
+    </tbody>
+  </table></div>
+</div>
 <div class="row g-3">
-  <div class="col-xl-4">
-    <div class="card h-100">
-      <div class="card-header d-flex justify-content-between align-items-center">
-        <span data-i18n-en="Connected clients" data-i18n-zh="已连接客户端">Connected clients</span>
-        <small class="console-muted" id="device-count-label" data-i18n-en="{{ devices|length }} online" data-i18n-zh="{{ devices|length }} 在线">{{ devices|length }} online</small>
-      </div>
-      <div class="card-body p-2">
-        <div class="console-device-list" id="device-card-list">
-          {% for device in devices %}
-          <button
-            type="button"
-            class="console-device-card {% if loop.first %}is-active{% endif %}"
-          >
-            <div class="console-device-card-top">
-              <div>
-                <div class="console-table-title">{{ device.alias or device.deviceName or device.clientId }}</div>
-                <small class="console-muted">{{ device.clientId }}</small>
-              </div>
-              <span class="console-status status-{{ device.state or 'unknown' }}">{{ device.state or 'unknown' }}</span>
-            </div>
-            <div class="console-device-card-meta">
-              <span>{{ device.userName }}</span>
-              <span>{{ device.roles|join(', ') }}</span>
-            </div>
-            <div class="console-device-card-session">{{ device.deviceSessionId }}</div>
-          </button>
-          {% else %}
-          <div class="text-center text-body-secondary p-4" data-i18n-en="No devices connected." data-i18n-zh="暂无设备连接。">No devices connected.</div>
-          {% endfor %}
-        </div>
-      </div>
-    </div>
-  </div>
-
-  <div class="col-xl-8">
+  <div class="col-12">
     <div class="card h-100">
       <div class="card-header d-flex justify-content-between align-items-center">
         <span data-i18n-en="Selected client details" data-i18n-zh="选中客户端详情">Selected client details</span>
@@ -115,7 +58,8 @@
     return JSON.stringify([device.userName, device.clientId, device.deviceSessionId]);
   }
   let selectedDeviceKey = initialDevices.length ? deviceKey(initialDevices[0]) : null;
-  let lastInteractionAt = 0;
+  let monitorSequence = 0;
+  let lastSuccess = new Date();
 
   function formatTimestamp(timestamp) {
     if (!timestamp) {
@@ -189,39 +133,37 @@
     document.getElementById("summary-contexts").textContent = summary.activeContexts || 0;
     document.getElementById("summary-playing").textContent = summary.playingDevices || 0;
     document.getElementById("summary-recent").textContent = summary.recentlyUpdated || 0;
-    document.getElementById("last-refresh").textContent = new Date().toLocaleTimeString();
+    document.getElementById("last-refresh").textContent = lastSuccess.toLocaleTimeString();
     document.getElementById("device-count-label").textContent = i18nText(`${summary.onlineDevices || 0} online`, `${summary.onlineDevices || 0} 在线`);
   }
 
   function renderDeviceCards(devices) {
     const list = document.getElementById("device-card-list");
     if (!devices.length) {
-      list.innerHTML = `<div class="text-center text-body-secondary p-4">${i18nText("No devices connected.", "暂无设备连接。")}</div>`;
+      list.innerHTML = `<tr><td colspan="6" class="text-center text-body-secondary p-4">${i18nText("No devices connected.", "暂无设备连接。")}</td></tr>`;
       return;
     }
-
-    list.innerHTML = devices.map((device) => {
-      const status = device.state || "unknown";
-      const active = deviceKey(device) === selectedDeviceKey ? "is-active" : "";
-      const roles = Array.isArray(device.roles) ? device.roles.join(", ") : "";
-      const displayName = getDeviceDisplayName(device);
-      return `
-        <button type="button" class="console-device-card ${active}" data-device-key="${escapeHtml(deviceKey(device))}">
-          <div class="console-device-card-top">
-            <div>
-              <div class="console-table-title">${escapeHtml(displayName)}</div>
-              <small class="console-muted">${escapeHtml(device.clientId || "")}</small>
-            </div>
-            <span class="console-status status-${status}">${escapeHtml(status)}</span>
-          </div>
-          <div class="console-device-card-meta">
-            <span>${escapeHtml(device.userName || "")}</span>
-            <span>${escapeHtml(roles)}</span>
-          </div>
-          <div class="console-device-card-session">${escapeHtml(device.deviceSessionId || "")}</div>
-        </button>
-      `;
-    }).join("");
+    const account = {{ request.user.name|tojson }};
+    const focused = document.activeElement?.dataset.deviceKey;
+    list.innerHTML = devices.map(device => {
+      const key = deviceKey(device);
+      const roles = device.roles.map(role => role === 'player' ? i18nText('Player','播放器') : role === 'controller' ? i18nText('Controller','控制端') : role);
+      const state = device.state || 'idle';
+      const label = ({playing:i18nText('Playing','正在播放'),paused:i18nText('Paused','暂停'),stopped:i18nText('Stopped','已停止'),idle:i18nText('Idle','空闲')})[state] || state;
+      const control = new URL({{ url_for('frontend.control_index')|tojson }},location.href);
+      control.searchParams.set('clientId',device.clientId);
+      control.searchParams.set('deviceSessionId',device.deviceSessionId);
+      const canOpen = account === device.userName && device.roles.includes('player') && device.deviceSessionId;
+      const depth = device.contexts.map(c=>c.queueEntries.length).join(' / ') || '—';
+      const details = [device.userName,roles.join(' + '),i18nText('Queue ','队列 ')+depth].join(' · ');
+      return `<tr><td><button type="button" class="btn text-start" data-device-key="${escapeHtml(key)}" aria-pressed="${key===selectedDeviceKey}">${escapeHtml(getDeviceDisplayName(device))}</button>
+        <small class="d-block console-muted">${escapeHtml(device.clientId.slice(-8))}</small>
+        <small class="mobile-only console-muted">${escapeHtml(details)}</small></td>
+        <td>${escapeHtml(roles.join(' + '))}</td><td><span class="state-flag ${state==='playing'?'playing':''}">${escapeHtml(label)}</span></td>
+        <td>${escapeHtml(depth)}</td>
+        <td>${escapeHtml(device.userName)}</td><td>${canOpen ? `<a class="btn" href="${escapeHtml(control.href)}">${i18nText('Control','去中控')}</a>` : i18nText('Read only','只读')}</td></tr>`;
+    }).join('');
+    if (focused) Array.from(list.querySelectorAll('button')).find(btn=>btn.dataset.deviceKey===focused)?.focus({preventScroll:true});
   }
 
   function renderQueueEntries(entries, emptyMessage) {
@@ -398,9 +340,9 @@
   }
 
   document.getElementById("device-card-list").addEventListener("click", (event) => {
-    const card = event.target.closest(".console-device-card");
+    const card = event.target.closest("[data-device-key]");
     if (!card) return;
-    lastInteractionAt = Date.now();
+    ++monitorSequence;
     selectedDeviceKey = card.dataset.deviceKey;
     renderDevices(devicesState);
   });
@@ -410,36 +352,31 @@
     if (!devicesState.length) {
       selectedDeviceKey = null;
     } else if (!devicesState.some((item) => deviceKey(item) === selectedDeviceKey)) {
-      selectedDeviceKey = deviceKey(devicesState[0]);
+      selectedDeviceKey = null;
     }
     renderDeviceCards(devicesState);
     renderDeviceDetail(devicesState.find((item) => deviceKey(item) === selectedDeviceKey));
   }
 
   async function refreshDevices() {
-    if (Date.now() - lastInteractionAt < 2000) {
-      return;
+    const sequence = ++monitorSequence;
+    try {
+      const payload = await window.emoMusic.read("{{ url_for('frontend.device_data') }}");
+      if (sequence !== monitorSequence) return;
+      lastSuccess = new Date();
+      renderDevices(payload.devices || []);
+      updateSummary(payload.summary || {});
+    } catch (error) {
+      if (sequence === monitorSequence) window.emoMusic.notice(error.message);
     }
-    const response = await fetch("{{ url_for('frontend.device_data') }}", {
-      headers: {"X-Requested-With": "fetch"}
-    });
-    if (!response.ok) {
-      return;
-    }
-    const payload = await response.json();
-    renderDevices(payload.devices || []);
-    updateSummary(payload.summary || {});
   }
 
   renderDevices(initialDevices);
   document.getElementById("refresh-now").addEventListener("click", refreshDevices);
-  document.querySelectorAll("[data-language-toggle]").forEach((button) => {
-    button.addEventListener("click", () => {
-      window.setTimeout(() => {
-        updateSummary(devicesSummaryState);
-        renderDevices(devicesState);
-      }, 0);
-    });
+  updateSummary(devicesSummaryState);
+  window.addEventListener('emosonic:language-change', () => {
+    updateSummary(devicesSummaryState);
+    renderDevices(devicesState);
   });
   window.setInterval(refreshDevices, 5000);
   window.setInterval(refreshSelectedPlaybackProgress, 500);

@@ -1,0 +1,42 @@
+{% macro usd(value) %}${{ '%.6f'|format(value / 1000000) }}{% endmacro %}
+<div class="row g-3 mb-3">
+  <section class="col-xl-4"><div class="card p-3 h-100">
+    <h3 class="h6">{{ tr('Semantic coverage','语义元数据覆盖率') }}</h3>
+    {% set done,total = coverage %}
+    {% if total %}
+      <strong class="fs-4">{{ '%.1f'|format(done * 100 / total) }}%</strong>
+      <div class="progress my-2" role="progressbar" aria-label="Coverage" aria-valuenow="{{ done }}" aria-valuemin="0" aria-valuemax="{{ total }}">
+        <div class="progress-bar" style="width:{{ done * 100 / total }}%"></div>
+      </div>
+      <small>{{ done }} / {{ total }} {{ tr('tracks','首曲目') }}</small>
+    {% else %}{{ tr('No tracks yet','暂无曲目数据') }}{% endif %}
+  </div></section>
+  <section class="col-xl-8"><div class="card p-3 h-100">
+    <h3 class="h6">{{ tr('Enrichment budget','元数据补全预算') }} ·
+      {% if budget.status == 'unconfigured' %}{{ tr('Not configured','未配置') }}
+      {% elif budget.status == 'unavailable' %}{{ tr('Unavailable','不可用') }}
+      {% elif budget.status == 'restricted' %}{{ tr('Restricted','已受限') }}
+      {% else %}{{ tr('Normal','正常') }}{% endif %}
+    </h3>
+    {% if budget.periods %}
+    <div class="row g-3">
+      {% for p in budget.periods %}
+      <div class="col-md-6">
+        <strong>{{ tr('Today','今日') if p.period == 'day' else tr('This month','本月') }}</strong>
+        <small>{{ tr('Spent','已消耗') }} {{ usd(p.spent) }} · {{ tr('Reserved','预留') }} {{ usd(p.reserved) }}</small>
+        <div class="progress-stacked my-2">
+          {% for value,color,label in [(p.spent,'primary','Spent'),(p.reserved,'warning','Reserved')] %}
+          <div class="progress" role="progressbar" aria-label="{{ label }}" aria-valuenow="{{ [value,p.limit]|min }}" aria-valuemax="{{ p.limit }}" aria-valuetext="{{ usd(value) }}" style="width:{{ [100,value * 100 / p.limit]|min if p.limit else 0 }}%">
+            <div class="progress-bar bg-{{ color }}"></div>
+          </div>
+          {% endfor %}
+        </div>
+        <small>{{ tr('Remaining','余额') }} {{ usd(p.remaining) }} · {{ tr('Effective cap','有效上限') }} {{ usd(p.limit) }}</small><br>
+        <small class="text-body-secondary">{{ tr('Resets','重置') }} {{ p.reset }} Asia/Shanghai</small>
+      </div>
+      {% endfor %}
+    </div>
+    <small class="mt-2">{{ tr('Monthly safety buffer','每月安全缓冲') }} {{ usd(budget.buffer) }} USD</small>
+    {% endif %}
+  </div></section>
+</div>

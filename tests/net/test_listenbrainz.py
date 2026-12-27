@@ -39,31 +39,33 @@ class ListenBrainzTestCase(unittest.TestCase):
 class FrontendListenBrainzCase(FrontendTestBase):
     def test_listenbrainz_link(self):
         self._login("alice", "Alic3")
-        rv = self.client.get("/user/me/listenbrainz/link", follow_redirects=True)
+        self.assertEqual(self.client.get("/user/me/listenbrainz/link").status_code, 405)
+        rv = self.client.post("/user/me/listenbrainz/link", follow_redirects=True)
         self.assertIn("Missing ListenBrainz auth token", rv.data)
         with patch.object(
             ListenBrainz,
             "link_account",
             return_value=(False, "Error connecting to ListenBrainz"),
         ):
-            rv = self.client.get(
+            rv = self.client.post(
                 "/user/me/listenbrainz/link",
-                query_string={"token": "abcdef"},
+                data={"token": "abcdef"},
                 follow_redirects=True,
             )
-        self.assertIn("Error connecting to ListenBrainz", rv.data)
+        self.assertIn("ListenBrainz authorization failed.", rv.data)
 
         with patch.object(
             ListenBrainz,
             "link_account",
             return_value=(False, "Error: invalid token"),
         ):
-            rv = self.client.get(
+            rv = self.client.post(
                 "/user/me/listenbrainz/link",
-                query_string={"token": "abcdef"},
+                data={"token": "abcdef"},
                 follow_redirects=True,
             )
-        self.assertIn("Error: ", rv.data)
+        self.assertIn("ListenBrainz authorization failed.", rv.data)
+        self.assertNotIn("abcdef", rv.data)
 
 
 if __name__ == "__main__":

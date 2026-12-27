@@ -30,7 +30,7 @@
     <div class="card">
       <div class="card-header"><span data-i18n-en="Credential update" data-i18n-zh="凭据更新">Credential update</span></div>
       <div class="card-body">
-        <form method="post" class="d-flex flex-column gap-4">
+        <form method="post" class="d-flex flex-column gap-4"><input type="hidden" name="_csrf" value="{{ web_csrf }}">
           {% if request.user.id == user.id %}
           <div>
             <label class="form-label" for="current"><span data-i18n-en="Current password" data-i18n-zh="当前密码">Current password</span></label>

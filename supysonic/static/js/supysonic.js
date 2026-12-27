@@ -11,25 +11,26 @@
 const tooltipTriggerList = document.querySelectorAll('[data-bs-toggle="tooltip"]')
 const tooltipList = [...tooltipTriggerList].map(tooltipTriggerEl => new bootstrap.Tooltip(tooltipTriggerEl))
 
-document.querySelectorAll('.modal').forEach(function (modal) {
+document.querySelectorAll('[data-confirm-form]').forEach(function (form) {
+  const modal = form.closest('.modal');
   modal.addEventListener('show.bs.modal', function (e) {
-    var href = e.relatedTarget.getAttribute('data-href');
-    var btnOk = modal.querySelector('.btn-ok');
-    btnOk.setAttribute('href', href);
-    btnOk.addEventListener('click', function () {
-      var modalInstance = bootstrap.Modal.getInstance(modal);
-      modalInstance.hide();
-    }, { once: true });
+    const href = e.relatedTarget?.dataset.href;
+    if (!href || new URL(href, location.href).origin !== location.origin) {
+      e.preventDefault();
+      return;
+    }
+    form.action = href;
+    form.querySelector('button').disabled = false;
+  });
+  modal.addEventListener('hidden.bs.modal', () => {
+    form.removeAttribute('action');
+    form.querySelector('button').disabled = true;
   });
 });
 
 function setTheme(theme) {
-  if (theme === 'auto') {
-    const systemTheme = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
-    document.body.setAttribute('data-bs-theme', systemTheme);
-  } else {
-    document.body.setAttribute('data-bs-theme', theme);
-  }
+  const system = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  document.documentElement.dataset.bsTheme = document.body.dataset.bsTheme = theme === 'auto' ? system : theme;
 }
 
 function normalizeLanguage(language) {
@@ -125,6 +126,7 @@ function applyLanguage(language) {
       document.title = titleText;
     }
   }
+  window.dispatchEvent(new CustomEvent('emosonic:language-change', { detail: { language: activeLanguage } }));
 }
 
 function getLanguage() {
@@ -370,9 +372,9 @@ function initLogDownloadConsole() {
   });
 }
 
-const savedTheme = getStoredPreference('theme') || 'light';
+const savedTheme = ['light', 'dark'].includes(getStoredPreference('theme')) ? getStoredPreference('theme') : 'auto';
 const savedLanguage = getInitialLanguage();
-const themeInput = document.querySelector(`input[value="${savedTheme}"]`);
+const themeInput = document.querySelector(`input[name="theme"][value="${savedTheme}"]`);
 if (themeInput) {
   themeInput.checked = true;
 }
@@ -398,7 +400,7 @@ document.querySelectorAll('[data-language-toggle]').forEach(function (button) {
 initLogDownloadConsole();
 
 window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', function () {
-  if (getStoredPreference('theme') === 'auto') {
+  if (document.querySelector('input[name="theme"]:checked')?.value === 'auto') {
     setTheme('auto');
   }
 });

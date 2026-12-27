@@ -1,7 +1,8 @@
 import unittest
+import uuid
 from pathlib import Path
 
-from supysonic.db import EmoDevicePlaybackState, EmoPlaybackContext, User
+from supysonic.db import EmoBroadcast, EmoDevicePlaybackState, EmoPlaybackContext, User
 from supysonic.emo.ws_state import get_state
 
 from .frontendtestbase import FrontendTestBase
@@ -83,6 +84,46 @@ class DeviceAliasDisplayTestCase(FrontendTestBase):
                          [{"label": "missing-track", "isCurrent": True}])
         self.assertNotIn("sessionId", rows["alice"])
         self.assertNotIn("localQueueCount", rows["alice"])
+
+    def test_summary_exposes_only_fresh_authority_for_the_signed_in_user(self) -> None:
+        track = str(uuid.uuid4())
+        for user in ("alice", "bob"):
+            self.register_device(user)
+            EmoPlaybackContext.create(
+                playback_context_id=user, user_name=user, authority_client_id="player-1",
+                authority_device_session_id="device-main", lifecycle="active",
+                track_id=track, epoch=2, control_version=7, queue_json='["private-queue"]',
+            )
+            EmoDevicePlaybackState.create(
+                playback_context_id=user, owner_client_id="player-1", user_name=user,
+                device_session_id="device-main", state="playing", track_id=track,
+                position_ms=1250, context_epoch=2, is_authority=1,
+                applied_control_version=7, client_seq=1,
+            )
+        url = "/emo/active-playback-summary"
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("no-store", response.headers["Cache-Control"])
+        self.assertNotIn("private-queue", response.data)
+        self.assertNotIn("bob", response.data)
+        row, = response.json["devices"]
+        self.assertEqual((row["playbackContextId"], row["trackId"]), ("alice", track))
+        EmoPlaybackContext.update(control_version=8).execute()
+        self.assertNotIn("trackId", self.client.get(url).json["devices"][0])
+        EmoBroadcast.create(
+            broadcast_id="recovering", playback_context_id="alice", user_name="alice",
+            authority_client_id="player-1", authority_device_session_id="device-main",
+            owner_client_id="controller", intent_id="first", lifecycle_state="waitingForSource",
+            snapshot_json="{}",
+        )
+        row, = self.client.get(url).json["devices"]
+        self.assertEqual(row["state"], "waiting")
+        self.assertNotIn("positionMs", row)
+        get_state().unregister_session("sid-alice")
+        data = self.client.get(url).json
+        self.assertEqual(data["devices"], [])
+        self.assertEqual(data["groups"][0]["broadcastId"], "recovering")
+        self.assertEqual(data["groups"][0]["lifecycleState"], "waitingForSource")
 
     def test_control_lists_players_by_alias(self):
         response = self.client.get("/control")

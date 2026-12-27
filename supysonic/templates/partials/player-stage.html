@@ -1,0 +1,74 @@
+<div class="strict-player" id="strict-player-root" data-search-url="{{ url_for('frontend.player_search') }}" data-meta-url="{{ url_for('frontend.player_track_meta') }}">
+  {% if not emo_web_bootstrap.coreReady %}
+  <div id="strict-core-unavailable" class="alert alert-warning" role="status" data-i18n-en="Realtime control is unavailable until the server enables strict-v2 Core." data-i18n-zh="服务端启用 strict-v2 Core 后才可使用实时控制。">Realtime control is unavailable until the server enables strict-v2 Core.</div>
+  {% endif %}
+  <div id="strict-owner-warning" class="alert alert-warning d-none">{{ tr('Another tab owns playback.','网页播放器已在另一个标签页运行。') }}</div>
+  <div id="strict-player-error" class="alert alert-danger d-none" role="alert"></div>
+  <div id="dispatch-candidate" class="alert alert-info" hidden></div>
+  <div class="player-grid">
+    <section class="card player-stage paused" id="player-stage" aria-label="Player">
+      <div class="stage-status">
+        <span class="state-flag" id="stage-mode"></span>
+        <span id="stage-network" role="status"></span>
+        <button id="strict-retry-connection" type="button" class="btn" hidden data-i18n-en="Retry connection" data-i18n-zh="重试连接">Retry connection</button>
+        <button id="exit-vinyl" class="btn" hidden>{{ tr('Exit','退出全屏') }}</button>
+      </div>
+      <span class="art stage-cover" id="stage-cover">{{ icon('music-note-beamed') }}</span>
+      <div class="w-100"><h2 id="strict-now-playing"></h2><div class="console-muted" id="stage-artist"></div></div>
+      <audio id="strict-player-audio" preload="metadata"></audio>
+      <div class="stage-progress">
+        <input class="form-range" type="range" id="strict-progress" min="0" max="1000" value="0" aria-label="Position" data-i18n-en="Position" data-i18n-zh="播放进度" data-i18n-attr="aria-label">
+        <div id="strict-position" class="stage-time">0:00 / 0:00</div>
+      </div>
+      <div class="transport">
+        {% for name,symbol,en,zh in [('prev','skip-backward-fill','Previous','上一首'),('play','play-fill','Play','播放'),('pause','pause-fill','Pause','暂停'),('next','skip-forward-fill','Next','下一首')] %}
+        <button class="btn {{ 'main-play' if name in ['play','pause'] }}" id="strict-{{ name }}" type="button" data-i18n-en="{{ en }}" data-i18n-zh="{{ zh }}" data-i18n-attr="aria-label" aria-label="{{ en }}" {{ 'hidden' if name=='pause' }}>{{ icon(symbol) }}</button>
+        {% endfor %}
+      </div>
+      <div class="stage-options">
+        <label class="d-flex gap-2 align-items-center">{{ icon('volume-up') }}<input type="range" id="strict-volume" class="form-range" min="0" max="100" value="70" aria-label="Volume" data-i18n-attr="aria-label" data-i18n-en="Volume" data-i18n-zh="音量"><output id="volume-value">70%</output></label>
+        <details id="follow-options">
+          <summary>{{ tr('Follow another player','跟随其他设备') }}</summary>
+          <select class="form-select mb-2" id="strict-follow-source" aria-label="Source"></select>
+          <div class="row-actions">
+            <button class="btn" id="strict-follow-refresh">{{ tr('Refresh','刷新来源') }}</button>
+            <button class="btn" id="strict-follow-start">{{ tr('Follow','开始跟播') }}</button>
+            <button class="btn" id="strict-follow-stop">{{ tr('Stop following','停止跟播') }}</button>
+          </div>
+          <small>{{ tr('Only local volume is available while following.','跟播时只能调节本机音量。') }}</small>
+        </details>
+      </div>
+    </section>
+    <section class="card player-panel">
+      <div class="card-header">
+        <nav role="tablist" class="nav nav-pills">
+          {% for key,en,zh in [('queue','Queue','队列'),('similar','Similar','相似'),('search','Search','搜索加歌')] %}
+          <button role="tab" id="tab-{{ key }}" class="nav-link {{ 'active' if loop.first }}" data-bs-toggle="pill" data-bs-target="#panel-{{ key }}">{{ tr(en,zh) }}{% if loop.first %} <span id="queue-count"></span>{% endif %}</button>
+          {% endfor %}
+        </nav>
+        <button id="strict-clear-queue" class="btn btn-outline-danger">{{ tr('Clear','清空') }}</button>
+      </div>
+      <div class="tab-content">
+        <div class="tab-pane active show" role="tabpanel" id="panel-queue"><ul id="strict-player-queue" class="strict-queue"></ul></div>
+        <div class="tab-pane" role="tabpanel" id="panel-similar"><button class="btn" id="enqueue-similar" hidden>{{ tr('Enqueue all','全部入队') }}</button><div id="similar-results" aria-live="polite"></div></div>
+        <div class="tab-pane" role="tabpanel" id="panel-search">
+          <div class="input-group"><input class="form-control" id="strict-search" data-i18n-attr="placeholder,aria-label" data-i18n-en="Title, artist or album" data-i18n-zh="歌曲、艺人或专辑"><button class="btn" id="strict-search-button">{{ tr('Search','搜索') }}</button></div>
+          <ul class="strict-queue" id="strict-search-results"></ul>
+        </div>
+      </div>
+    </section>
+  </div>
+  <aside class="offcanvas offcanvas-end" id="player-diagnostics" tabindex="-1" aria-labelledby="diagnostics-title">
+    <div class="offcanvas-header"><h2 class="h5" id="diagnostics-title">{{ tr('Diagnostics','协议与身份') }}</h2><button class="btn-close" data-bs-dismiss="offcanvas" aria-label="Close"></button></div>
+    <div class="offcanvas-body">
+      <p>EmoSonic Web Player · PlaybackContext strict-v2 2.11.0</p>
+      <div class="strict-meta">
+        {% for key,label in [('connection-state','Connection'),('context-state','Context'),('follow-state','Follow'),('broadcast-state','Broadcast'),('handoff-state','Handoff'),('client-id','clientId'),('device-id','deviceSessionId'),('context-id','playbackContextId'),('protocol','protocol'),('schema','schema'),('build','build'),('capabilities','capabilities')] %}
+          <span>{{ label }}</span><code id="strict-{{ key }}">-</code>
+        {% endfor %}
+      </div>
+      <button class="btn btn-outline-danger my-3" id="strict-reset-device">{{ tr('Reset web player','重置网页设备') }}</button>
+      <div id="strict-player-log"></div>
+    </div>
+  </aside>
+</div>
