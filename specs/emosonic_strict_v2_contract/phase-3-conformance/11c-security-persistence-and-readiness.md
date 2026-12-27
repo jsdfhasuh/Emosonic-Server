@@ -68,8 +68,8 @@
   handoff/broadcast，再关闭 Socket。不能把未完成 handoff 恢复为 completed。
 - 重启时非终态 Handoff 进入 `failed`，`errorCode:"server_restart"`；Follow relationship/subscription 的
   内存状态清除，但持久化 FollowSafetyLease 必须加载为 reconnectGrace/cleanupRequired 并恢复 suspended
-  Context fence，不得自动恢复 mirror audio；`active`
-  或 `waitingForSource` Broadcast 进入 terminal stopped 并冻结 cursor。服务端必须持久化其 terminal
+  Context fence，不得自动恢复 Follow 镜像音频。非终态 Broadcast 按 REQ-055 等待原主控的新播放回报，
+  保留成员及屏障。明确终止或等待超时才进入 terminal stopped 并冻结 cursor。服务端必须持久化其 terminal
   tombstone、ACK outcome tombstone、target revision ledger、restorePending、recovery slot 与 per-pair delivery
   状态；已压缩 TerminalRecoveryRecord 同样必须持久化。等待相同 pair 重连后
   按第 5.5.2 节补发；基础 Context 继续保留。

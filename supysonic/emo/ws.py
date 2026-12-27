@@ -55,7 +55,7 @@ from .broadcast_store import (
     listTerminalRecoveries,
     listFullTerminalBroadcastsForSource,
     settleBroadcastFeedback,
-    stopNonterminalBroadcastsForRestart,
+    recoverBroadcastsForRestart,
     suspendBroadcastForAuthorityDisconnect,
     sweepBroadcastAuthorityDisconnectDeadlines,
     sweepBroadcastFeedbackDeadlines,
@@ -1145,11 +1145,11 @@ def init_socketio(app):
                 "Marked %d active Emo handoffs failed after restart",
                 len(failed_handoffs),
             )
-        stopped_persistent_broadcasts = stopNonterminalBroadcastsForRestart()
-        if stopped_persistent_broadcasts:
+        waiting_broadcasts = recoverBroadcastsForRestart(_server_time_ms())
+        if waiting_broadcasts:
             logger.warning(
-                "Marked %d persistent strict Emo broadcasts stopped after restart",
-                len(stopped_persistent_broadcasts),
+                "emo event=broadcast_restart_waiting count=%d",
+                len(waiting_broadcasts),
             )
         revoked_decommissioned_pairs = _sweep_permanent_device_decommissions()
         if revoked_decommissioned_pairs:
@@ -4200,7 +4200,7 @@ def _r18_remote_update_matches_distributed_target(
 def _commit_r18_source_playback_update(
     persisted: Dict[str, object],
     result: Dict[str, object],
-    _previous_context: Dict[str, object],
+    previous_context: Dict[str, object],
     _previous_device_state: Optional[Dict[str, object]],
     payload: Dict[str, object],
     server_time_ms: int,
@@ -4239,8 +4239,16 @@ def _commit_r18_source_playback_update(
         return _commit_r18_broadcast_terminal(persisted, server_time_ms)
 
     if previous_snapshot["lifecycleState"] == "waitingForSource":
+        # A terminal gap or the final track ending can legitimately advance
+        # cursors in this transaction. Validate the input to that transition,
+        # then derive the resumed mirror from the verified result.
+        baseline = (
+            previous_context
+            if result.get("controlReconciliation") or result.get("naturalTerminal")
+            else playback_context
+        )
         if any(
-            playback_context[field_name]
+            baseline[field_name]
             != previous_snapshot[snapshot_field]
             for field_name, snapshot_field in (
                 ("epoch", "sourceEpoch"),

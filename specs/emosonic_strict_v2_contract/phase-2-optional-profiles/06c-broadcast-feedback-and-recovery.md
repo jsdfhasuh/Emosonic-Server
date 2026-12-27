@@ -180,18 +180,23 @@ suspended Context，也不得重新捕获已被镜像覆盖的当前队列作为
 竞态，服务端以占用屏障返回
 `conflict`，不能让 ensure 先修改原 Context。
 
-相同 `(authorityClientId, authorityDeviceSessionId)` 在 30 秒内重连时，服务端必须等待该新物理连接
+服务端重启时保留原 broadcastId、主控、成员及占用屏障。active 群播进入 waitingForSource，
+暂停镜像，等待期限为启动后 120 秒。已处于 waitingForSource 的非终态群播从本次首次进入等待起
+计 120 秒，包含停机时间。队列确认和重复重启均不重置期限。不得按停机时长推算主控位置后开播。
+音箱先上线时保持等待。主控先恢复时，晚到的音箱完成校时后通过上述 resync 追上进度。
+
+相同 `(authorityClientId, authorityDeviceSessionId)` 在等待期限内重连时，服务端必须等待该新物理连接
 完成 register/ensure 并发送新的合法 `playback.update`。只有 source Context 已完成 pending 对账且
 appliedControlVersion 追平 controlVersion 后，服务端才能按新 DevicePlaybackState 原子恢复 active、
 令 `broadcastRevision = previousBroadcastRevision + 1`，并无论实际 state 为 playing、paused 还是
 stopped 都向 ordinary participants 推送唯一 `broadcast.resume`；完整 Snapshot.state 携带实际状态，
 playing 使用新 effective-at 计划，paused/stopped 保持不播放。这是服务端自动恢复，不要求或接受一次固定的手工
 `broadcast.play`；source 客户端只恢复 lifecycle 标记，不重复执行音频。不同 deviceSessionId 不继承，
-30 秒到期则进入 terminal stopped 并释放全部屏障，之后的 source 重连不得复活旧 broadcastId。
+等待到期则进入 terminal stopped 并释放全部屏障，之后的 source 重连不得复活旧 broadcastId。
 
 `broadcast.stop` 的 terminal lifecycle、`broadcastRevision = previousBroadcastRevision + 1`、普通
 Context mutation 屏障释放、每个 ordinary pair 的 `restorePending:true` 和 terminal snapshot 持久化
-必须原子提交；服务端完成提交后才可发送 ACK/terminal push。服务端重启或异常终止 Broadcast 时也
+必须原子提交。服务端完成提交后才可发送 ACK/terminal push。等待超时或异常终止 Broadcast 时也
 必须执行同一提交，基础 PlaybackContext 内容和 cursor 保持不变。
 
 对每个在线未确认 ordinary pair，terminal `broadcast.stop` 或 compact `broadcast.restore` 必须先可靠

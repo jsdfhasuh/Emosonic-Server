@@ -31,7 +31,7 @@ from supysonic.emo.broadcast_store import (
     listTerminalRecoveries,
     saveBroadcastFeedbackSettlement,
     settleBroadcastFeedback,
-    stopNonterminalBroadcastsForRestart,
+    recoverBroadcastsForRestart,
     suspendBroadcastForAuthorityDisconnect,
     sweepBroadcastAuthorityDisconnectDeadlines,
     sweepBroadcastFeedbackDeadlines,
@@ -684,7 +684,7 @@ class EmoBroadcastStoreTestCase(unittest.TestCase):
             [],
         )
 
-    def test_restart_terminals_waiting_broadcast_once(self):
+    def test_restart_keeps_waiting_revision_and_bounds_grace_across_restarts(self):
         self._create()
         suspendBroadcastForAuthorityDisconnect(
             "alice",
@@ -694,15 +694,25 @@ class EmoBroadcastStoreTestCase(unittest.TestCase):
             42000,
         )
 
-        stopped = stopNonterminalBroadcastsForRestart(13000)
-
-        self.assertEqual(stopped, ["broadcast-1"])
+        # A graceful shutdown can run the disconnect handler before stopping.
+        # The ordinary 30s grace may have elapsed while the server was down.
+        before = getBroadcastState("broadcast-1")
+        self.assertEqual(recoverBroadcastsForRestart(55000), ["broadcast-1"])
+        self.assertEqual(recoverBroadcastsForRestart(95000), ["broadcast-1"])
+        waiting = getBroadcastState("broadcast-1")
+        self.assertEqual(waiting["snapshot"], before["snapshot"])
+        self.assertEqual(waiting["deliveries"], before["deliveries"])
+        self.assertEqual(waiting["authorityDisconnectDeadlineMs"], 132000)
+        self.assertFalse(waiting["participantStates"][0]["restorePending"])
+        self.assertEqual(sweepBroadcastAuthorityDisconnectDeadlines(131999), [])
+        self.assertEqual(recoverBroadcastsForRestart(132000), [])
         persisted = getBroadcastState("broadcast-1")
         self.assertEqual(persisted["lifecycleState"], "stopped")
         self.assertEqual(persisted["broadcastRevision"], 3)
         self.assertTrue(persisted["participantStates"][0]["restorePending"])
         self.assertEqual(persisted["snapshot"]["positionMs"], 3200)
-        self.assertEqual(stopNonterminalBroadcastsForRestart(14000), [])
+        self.assertEqual(recoverBroadcastsForRestart(140000), [])
+        self.assertEqual(getBroadcastState("broadcast-1")["snapshot"], persisted["snapshot"])
 
     def test_disconnect_bounds_waiting_and_terminal_positions_to_known_duration(self):
         self._create()

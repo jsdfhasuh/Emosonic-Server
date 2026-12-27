@@ -56,7 +56,7 @@ recovery/fence，不得相互清理。
 cursors 不变并用 `broadcast.waiting` 暂停 ordinary mirrors。相同 client/device 重连后必须等待新连接的合法 playback.update
 与 Context 对账；该真实状态必须来自当前 physical nonce/epoch、`clientSeq>=1` 且 applied==control。
 无论实际 playing/paused/stopped 都用唯一 `broadcast.resume` 携带实际 state，不要求手工 broadcast.play。
-不同 deviceSession 不继承，30 秒超时后 terminal stopped 且不可复活。
+不同 deviceSession 不继承。普通断线等待 30 秒，重启按 REQ-055 处理。超时后 terminal stopped 且不可复活。
 
 **REQ-044 — Broadcast terminal idempotency**
 当服务端接受 broadcast.stop 时，必须只物化一个 terminal snapshot，并向 source 与每个 ordinary
@@ -144,9 +144,11 @@ membership 从 start 到 terminal 固定，断线/重连只改变 online，不�
 收敛为 stopped/0/version+1，再只派生一个 broadcast.pause revision；不得 repeat 或生成第二个 fact。
 
 **REQ-055 — Non-terminal Broadcast restart**
-当服务端重启时，任何 `active` 或 `waitingForSource` Broadcast 都必须以同一原子 terminal
-规则进入 stopped，持久化 terminal outbox、restorePending、target ledger 和 ACK outcome tombstone，
-不得只终止 active 而遗留 waitingForSource 屏障。
+服务端启动时必须将 `active` 群播转为 `waitingForSource`，保留原群组、成员和屏障。
+本次首次进入等待后最多 120 秒内，按 REQ-043 从原主控的新连接恢复实际状态。
+已在等待的群播沿用首次等待时间，重复重启和队列确认不续期。音箱晚到时按 REQ-053 补发。
+主控本机播放、暂停、定位和自然切歌独立于群播恢复。到期或明确结束后按原子 terminal 规则
+持久化恢复任务并释放屏障，重启不得复活已结束的群播。
 
 **REQ-056 — Source becomes idle**
 当 active Broadcast 的 source queue mutation 要把非空 Context 清为 idle 时，服务端必须在同一原子
@@ -156,8 +158,8 @@ BroadcastSnapshot，也不得在 terminal 后跟随 source cursor。
 
 **REQ-057 — Controller-only observation**
 当 owner 在当前 Broadcast 中是 controllerOnly 且在线时，服务端必须向其发送 Broadcast
-start/play/pause/seek/playItem/queue.sync/progress/state.sync/waiting/resume/stop 观察副本，使 source 自动转 idle、断线超时或服务端
-重启导致的 terminal 可立即收敛 UI。controllerOnly 不进入 participantStates、不生成 target/deadline/
+start/play/pause/seek/playItem/queue.sync/progress/state.sync/waiting/resume/stop 观察副本，使 UI 及时反映
+source 自动转 idle、断线超时和重启后的恢复。controllerOnly 不进入 participantStates、不生成 target/deadline/
 feedback，也不操作音频；owner 同时是 source/ordinary 时不重复投递观察副本。
 
 **REQ-058 — Effective-at clock warm-up and cadence**

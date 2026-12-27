@@ -36,7 +36,7 @@ from supysonic.emo.ws_store import (
     settlePlaybackPrepareTransaction,
     terminateStrictPlaybackHandoff,
 )
-from supysonic.emo.ws_state import get_state
+from supysonic.emo.ws_state import WebSocketState, get_state
 
 from tests.base.test_emo_ws import (
     CAPABILITY_PLAYBACK_CONTEXT_V2,
@@ -2818,7 +2818,15 @@ class StrictV2BroadcastTestCase(EmoWebSocketTestCase):
             0,
         )
 
-    def test_socketio_startup_terminals_persisted_active_broadcast_once(self):
+    def _restart_socketio(self):
+        # Replace volatile state without invoking the normal disconnect handler.
+        self.clients.clear()
+        runtime = mock.patch.object(emo_ws, "state", WebSocketState())
+        runtime.start()
+        self.addCleanup(runtime.stop)
+        emo_ws.init_socketio(self.app)
+
+    def _restart_active_broadcast(self):
         authority, participant, controller = self.connect_broadcast_devices()
         start_ack = self.get_ack(
             self.start_strict_broadcast(
@@ -2827,29 +2835,180 @@ class StrictV2BroadcastTestCase(EmoWebSocketTestCase):
             ),
             "broadcast-start-1",
         )["payload"]
-        for client in (authority, participant, controller):
-            self.get_messages(client)
+        original = self._push(self.get_messages(participant))["payload"]
         context_before = getPlaybackContextState("context-broadcast-source")
-
-        emo_ws.init_socketio(self.app)
+        self._restart_socketio()
 
         persisted = emo_ws.getPersistentBroadcastState(
             start_ack["broadcastId"]
         )
-        self.assertEqual(persisted["lifecycleState"], "stopped")
+        self.assertEqual(persisted["lifecycleState"], "waitingForSource")
         self.assertEqual(persisted["snapshot"]["broadcastRevision"], 2)
-        self.assertTrue(persisted["participantStates"][0]["restorePending"])
+        self.assertEqual(persisted["snapshot"]["state"], "paused")
+        self.assertFalse(persisted["participantStates"][0]["restorePending"])
+        self.assertEqual(persisted["snapshot"]["participants"], original["participants"])
+        self.assertEqual(
+            persisted["authorityDisconnectDeadlineMs"],
+            persisted["snapshot"]["serverUpdatedAtMs"] + 120_000,
+        )
         self.assertEqual(
             getPlaybackContextState("context-broadcast-source"),
             context_before,
         )
+        return original, persisted
 
-        emo_ws.init_socketio(self.app)
+    def _register_restarted_member(self):
+        member = self.connect_authenticated_client("alice", "Alic3")
+        messages = self.register_device(member, "member", {
+            "clientId": "participant-1",
+            "deviceSessionId": "device:participant-1",
+            "capabilities": {CAPABILITY_PLAYBACK_CONTEXT_V2: True, "effectiveAtPlayback": True},
+        })
+        self.get_ack(messages, "member")
+        return member, messages
 
-        replayed = emo_ws.getPersistentBroadcastState(
-            start_ack["broadcastId"]
+    def test_restart_member_first_waits_for_actual_source_after_natural_next(self):
+        original, persisted = self._restart_active_broadcast()
+        self._restart_socketio()
+        broadcast_id = original["broadcastId"]
+        replayed = emo_ws.getPersistentBroadcastState(broadcast_id)
+        self.assertEqual(replayed["snapshot"], persisted["snapshot"])
+        self.assertEqual(
+            replayed["authorityDisconnectDeadlineMs"],
+            persisted["authorityDisconnectDeadlineMs"],
         )
-        self.assertEqual(replayed["snapshot"]["broadcastRevision"], 2)
+        member, messages = self._register_restarted_member()
+        paused = self._push(messages, "broadcast.resync")["payload"]
+        self.assertEqual(paused["lifecycleState"], "waitingForSource")
+        self.assertEqual(paused["state"], "paused")
+        self.assertNotIn("effectiveAtServerMs", paused)
+        self.assertNotEqual(paused["deliveryId"], original["deliveryId"])
+        self.refresh_strict_clock_gate(member, "restart-member")
+        source = self._reconnect_broadcast_source()
+        self.sync_source_queue(source, original["queueSongIds"], current_index=1, position_ms=1500)
+        self.get_ack(self.get_messages(source), "source-queue-sync-1")
+        self.assertEqual(
+            [m["action"] for m in self.get_messages(member) if m["action"].startswith("broadcast.")],
+            ["broadcast.waiting"],
+        )
+        now_ms = int(time.time() * 1000)
+        self.update_source_playback(source, 1, now_ms - 3000, trackId="source-song-2")
+        self.get_error(self.get_messages(source), "source-update-1")
+        self.assertEqual(emo_ws.getPersistentBroadcastState(broadcast_id)["lifecycleState"],
+                         "waitingForSource")
+        sample = int(time.time() * 1000) - 75
+        self.update_source_playback(
+            source, 2, sample, trackId="source-song-2", positionMs=4823, playbackRate=1.0,
+        )
+        source_events = self.get_messages(source)
+        self.assertFalse(any(m["action"].startswith("player.") for m in source_events))
+        notice = self._push(source_events, "broadcast.resume")["payload"]
+        self.assertNotIn("deliveryId", notice)
+        self.assertNotIn("effectiveAtServerMs", notice)
+        resumed = self._push(self.get_messages(member), "broadcast.resume")["payload"]
+        self.assertEqual(resumed["broadcastId"], broadcast_id)
+        self.assertEqual(resumed["broadcastRevision"], 4)
+        self.assertEqual(resumed["trackId"], "source-song-2")
+        self.assertEqual(resumed["currentIndex"], 1)
+        self.assertEqual(resumed["positionMs"], 4823 + resumed["effectiveAtServerMs"] - sample)
+        self.assertEqual(resumed["positionMs"], notice["positionMs"])
+        self.send_broadcast_feedback(member, broadcast_id, resumed)
+        self._push(self.get_messages(member), "broadcast.feedback")
+        active = emo_ws.getPersistentBroadcastState(broadcast_id)
+        self.assertIsNone(active["authorityDisconnectDeadlineMs"])
+        self.assertEqual(active["participantStates"][0]["syncStatus"], "applied")
+
+    def test_restart_source_first_late_member_uses_fresh_position_after_warmup(self):
+        original, _ = self._restart_active_broadcast()
+        source = self._reconnect_broadcast_source()
+        sample = int(time.time() * 1000)
+        self.update_source_playback(source, 1, sample, positionMs=83000)
+        notice = self._push(self.get_messages(source), "broadcast.resume")["payload"]
+        self.assertEqual(notice["broadcastId"], original["broadcastId"])
+        member, messages = self._register_restarted_member()
+        self.assertFalse(any(m["action"].startswith("broadcast.") for m in messages))
+        for index in (1, 2):
+            self.assertEqual(len(self._ping_member(member, index)), 1)
+        with mock.patch.object(emo_ws, "_server_time_ms", return_value=sample + 8500):
+            resync = self._push(self._ping_member(member, 3), "broadcast.resync")["payload"]
+        self.assertEqual(resync["broadcastId"], original["broadcastId"])
+        self.assertEqual(resync["broadcastRevision"], notice["broadcastRevision"])
+        self.assertEqual(resync["state"], "playing")
+        self.assertEqual(resync["positionMs"] + resync["effectiveAtServerMs"]
+                         - resync["serverUpdatedAtMs"], 83000 + 8500 + 250)
+
+    def test_restart_during_queue_sync_preserves_deadline_and_requires_new_proof(self):
+        original, waiting = self._restart_active_broadcast()
+        first = self._reconnect_broadcast_source()
+        self.sync_source_queue(first, original["queueSongIds"], current_index=1)
+        self.get_ack(self.get_messages(first), "source-queue-sync-1")
+        self._restart_socketio()
+        staged = emo_ws.getPersistentBroadcastState(original["broadcastId"])
+        self.assertEqual(staged["authorityDisconnectDeadlineMs"],
+                         waiting["authorityDisconnectDeadlineMs"])
+        second = self._reconnect_broadcast_source()
+        self.update_source_playback(second, 1, int(time.time() * 1000), trackId="source-song-2")
+        self.get_error(self.get_messages(second), "source-update-1")
+        self.sync_source_queue(second, original["queueSongIds"], current_index=1)
+        self.get_ack(self.get_messages(second), "source-queue-sync-1")
+        self.update_source_playback(second, 2, int(time.time() * 1000), trackId="source-song-2")
+        resumed = self._push(self.get_messages(second), "broadcast.resume")["payload"]
+        self.assertEqual(resumed["trackId"], "source-song-2")
+
+    def test_restart_paused_source_stays_paused_and_stop_is_final(self):
+        original, _ = self._restart_active_broadcast()
+        source = self._reconnect_broadcast_source()
+        self.update_source_playback(
+            source, 1, int(time.time() * 1000), state="paused", positionMs=73_125,
+        )
+        notice = self._push(self.get_messages(source), "broadcast.resume")["payload"]
+        self.assertEqual((notice["state"], notice["positionMs"]), ("paused", 73_125))
+        self.assertEqual(notice["broadcastId"], original["broadcastId"])
+        self._broadcast_command(source, original["broadcastId"], "broadcast.stop")
+        self.get_ack(self.get_messages(source), "race-broadcast.stop")
+        stopped = emo_ws.getPersistentBroadcastState(original["broadcastId"])
+        self.assertEqual(stopped["lifecycleState"], "stopped")
+        self._restart_socketio()
+        self.assertEqual(
+            emo_ws.getPersistentBroadcastState(original["broadcastId"])["snapshot"],
+            stopped["snapshot"],
+        )
+
+    def test_restart_reconciles_unconfirmed_pause_without_replaying_it(self):
+        source, _, controller, broadcast_id = self._start_source_race()
+        self._broadcast_command(controller, broadcast_id, "broadcast.pause", baseControlVersion=1)
+        self._push(self.get_messages(source), "player.pause")
+        self._restart_socketio()
+        reconnected = self._reconnect_broadcast_source()
+        self.update_source_playback(
+            reconnected, 1, int(time.time() * 1000), appliedControlVersion=1,
+            state="playing", positionMs=48000,
+        )
+        messages = self.get_messages(reconnected)
+        self.assertFalse(any(m["action"] in {"system.error", "player.pause"} for m in messages),
+                         [m["action"] for m in messages])
+        resumed = self._push(messages, "broadcast.resume")["payload"]
+        self.assertEqual(resumed["broadcastId"], broadcast_id)
+        self.assertEqual(resumed["sourceControlVersion"], 3)
+        self.assertEqual(resumed["state"], "playing")
+        self.assertGreaterEqual(resumed["positionMs"], 48000)
+
+    def test_restart_natural_completion_of_last_song_does_not_restart_it(self):
+        original, _ = self._restart_active_broadcast()
+        source = self._reconnect_broadcast_source()
+        self.sync_source_queue(source, original["queueSongIds"], current_index=1)
+        self.get_ack(self.get_messages(source), "source-queue-sync-1")
+        self.update_source_playback(
+            source, 1, int(time.time() * 1000), trackId="source-song-2",
+            state="stopped", positionMs=0,
+        )
+        messages = self.get_messages(source)
+        self.assertFalse(any(m["action"] == "system.error" for m in messages))
+        resumed = self._push(messages, "broadcast.resume")["payload"]
+        self.assertEqual((resumed["state"], resumed["positionMs"]), ("stopped", 0))
+        self.assertEqual(resumed["sourceVersion"], getPlaybackContextState(
+            "context-broadcast-source"
+        )["version"])
 
     def test_terminal_emit_failures_replay_to_source_and_ordinary_on_reconnect(self):
         authority, participant, controller = self.connect_broadcast_devices()

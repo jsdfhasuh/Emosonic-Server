@@ -221,7 +221,7 @@ class EmoWebSocketTestCase(unittest.TestCase):
       side_effect=record("handoff-recovery", []),
     ), mock.patch.object(
       emo_ws,
-      "stopNonterminalBroadcastsForRestart",
+      "recoverBroadcastsForRestart",
       side_effect=record("durable-broadcast-recovery", []),
     ), mock.patch.object(
       emo_ws,
@@ -280,7 +280,7 @@ class EmoWebSocketTestCase(unittest.TestCase):
         "failActivePlaybackHandoffsForRestart",
       ) as recover_handoffs, mock.patch.object(
         emo_ws,
-        "stopNonterminalBroadcastsForRestart",
+        "recoverBroadcastsForRestart",
       ) as recover_durable_broadcasts, mock.patch.object(
         socketio,
         "start_background_task",
@@ -324,7 +324,7 @@ class EmoWebSocketTestCase(unittest.TestCase):
         "failActivePlaybackHandoffsForRestart",
       ) as recover_handoffs, mock.patch.object(
         emo_ws,
-        "stopNonterminalBroadcastsForRestart",
+        "recoverBroadcastsForRestart",
       ) as recover_durable_broadcasts, mock.patch.object(
         socketio,
         "start_background_task",

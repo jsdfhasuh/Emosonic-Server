@@ -46,6 +46,7 @@ MIN_RETAINED_BROADCAST_REVISIONS = 512
 MAX_CONTEXT_BROADCAST_INTENTS = 1024
 BROADCAST_FEEDBACK_WINDOW_MS = 10 * 60 * 1000
 BROADCAST_FULL_RETENTION_MS = 7 * 24 * 60 * 60 * 1000
+BROADCAST_RESTART_GRACE_MS = 120_000
 
 
 class BroadcastStoreError(Exception):
@@ -2775,6 +2776,25 @@ def commitWaitingBroadcastInTransaction(snapshot, server_time_ms):
     }
 
 
+def _wait_for_source(
+    record: EmoBroadcast, snapshot: Dict[str, object], server_time_ms: int, deadline_ms: int,
+) -> Dict[str, object]:
+    """Freeze the mirror only, under the caller's broadcast lock and transaction."""
+    waiting = dict(
+        snapshot,
+        lifecycleState="waitingForSource",
+        broadcastRevision=record.broadcast_revision + 1,
+        state="paused",
+        serverUpdatedAtMs=server_time_ms,
+    )
+    mutation = commitWaitingBroadcastInTransaction(waiting, server_time_ms)
+    EmoBroadcast.update(authority_disconnect_deadline_ms=deadline_ms).where(
+        EmoBroadcast.broadcast_id == record.broadcast_id
+    ).execute()
+    mutation["broadcast"]["authorityDisconnectDeadlineMs"] = deadline_ms
+    return mutation
+
+
 def suspendBroadcastForAuthorityDisconnect(
     user_name: str,
     client_id: str,
@@ -2814,26 +2834,10 @@ def suspendBroadcastForAuthorityDisconnect(
                 ):
                     return None
                 previous = _load_json(record.snapshot_json, {})
-                position_ms = _broadcast_position_at(previous, server_time_ms)
-                snapshot = dict(previous)
-                snapshot.update(
-                    {
-                        "lifecycleState": "waitingForSource",
-                        "broadcastRevision": int(record.broadcast_revision) + 1,
-                        "positionMs": position_ms,
-                        "state": "paused",
-                        "serverUpdatedAtMs": server_time_ms,
-                    }
+                previous["positionMs"] = _broadcast_position_at(previous, server_time_ms)
+                return _wait_for_source(
+                    record, previous, server_time_ms, deadline_ms,
                 )
-                mutation = commitWaitingBroadcastInTransaction(snapshot, server_time_ms)
-                EmoBroadcast.update(
-                    authority_disconnect_deadline_ms=deadline_ms,
-                    updated_at=now(),
-                ).where(
-                    EmoBroadcast.broadcast_id == broadcast_id
-                ).execute()
-                mutation["broadcast"]["authorityDisconnectDeadlineMs"] = deadline_ms
-                return mutation
     finally:
         close_connection()
 
@@ -2928,12 +2932,27 @@ def sweepBroadcastAuthorityDisconnectDeadlines(
     return terminal_mutations
 
 
-def stopNonterminalBroadcastsForRestart(
-    now_ms: Optional[int] = None,
-) -> List[str]:
-    stopped_at_ms = int(
-        now_ms if now_ms is not None else time.time() * 1000
+def _restart_wait_deadline(record: EmoBroadcast) -> int:
+    # Queue confirmations can append more waiting revisions before the first
+    # actual playback report. Only the first revision in this wait starts time.
+    revisions = (
+        EmoBroadcastRevision.select(
+            EmoBroadcastRevision.canonical_action,
+            EmoBroadcastRevision.created_at_ms,
+        )
+        .where(EmoBroadcastRevision.broadcast_id == record.broadcast_id)
+        .order_by(EmoBroadcastRevision.broadcast_revision.desc())
     )
+    deadline = record.authority_disconnect_deadline_ms
+    for action, created_ms in revisions.tuples():
+        if action != "waiting":
+            break
+        deadline = created_ms + BROADCAST_RESTART_GRACE_MS
+    return deadline
+
+
+def recoverBroadcastsForRestart(started_at_ms: int) -> List[str]:
+    """Keep the original pairs fenced until the source reports on its new socket."""
     open_connection(reuse=True)
     try:
         candidate_ids = [
@@ -2944,7 +2963,7 @@ def stopNonterminalBroadcastsForRestart(
         ]
     finally:
         close_connection()
-    stopped = []
+    waiting = []
     for broadcast_id in candidate_ids:
         open_connection(reuse=True)
         try:
@@ -2955,46 +2974,28 @@ def stopNonterminalBroadcastsForRestart(
                     )
                     if record is None or record.lifecycle_state == "stopped":
                         continue
-                    previous = _load_json(record.snapshot_json, {})
-                    snapshot = buildTerminalBroadcastSnapshot(
-                        previous,
-                        stopped_at_ms,
-                    )
-                    deliveries = []
-                    for participant in EmoBroadcastParticipant.select().where(
-                        EmoBroadcastParticipant.broadcast_id == broadcast_id
-                    ):
-                        delivery_id = "delivery:%s" % uuid.uuid4()
-                        deliveries.append(
-                            {
-                                "deliveryId": delivery_id,
-                                "clientId": participant.client_id,
-                                "deviceSessionId": participant.device_session_id,
-                                "action": "stop",
-                                "deliveryPositionMs": snapshot["positionMs"],
-                                "feedbackDeadlineAtServerMs": stopped_at_ms + 8000,
-                                "payload": dict(
-                                    snapshot,
-                                    deliveryId=delivery_id,
-                                ),
-                                "connectionNonce": None,
-                                "createdAtMs": stopped_at_ms,
-                            }
+                    if record.lifecycle_state == "active":
+                        # Playback may have paused or advanced during downtime.
+                        # Never extrapolate the old playing sample across it.
+                        _wait_for_source(
+                            record, _load_json(record.snapshot_json, {}), started_at_ms,
+                            started_at_ms + BROADCAST_RESTART_GRACE_MS,
                         )
-                    terminalBroadcastStateInTransaction(
-                        broadcast_id,
-                        snapshot,
-                        {},
-                        terminal_deliveries=deliveries,
-                        expected_broadcast_revision=int(
-                            record.broadcast_revision
-                        ),
-                        terminal_at_ms=stopped_at_ms,
-                    )
-                    stopped.append(broadcast_id)
+                    else:
+                        # Shutdown may already have suspended the source. Keep its
+                        # revision (and staged queue proof) across repeated boots.
+                        deadline = _restart_wait_deadline(record)
+                        if record.authority_disconnect_deadline_ms != deadline:
+                            record.authority_disconnect_deadline_ms = deadline
+                            record.save(only=(EmoBroadcast.authority_disconnect_deadline_ms,))
+                        if deadline <= started_at_ms:
+                            continue
+                    waiting.append(broadcast_id)
         finally:
             close_connection()
-    return stopped
+    # No sockets are admitted yet. Expired groups use normal persisted stop replay.
+    sweepBroadcastAuthorityDisconnectDeadlines(started_at_ms)
+    return waiting
 
 
 def sweepBroadcastFeedbackDeadlines(

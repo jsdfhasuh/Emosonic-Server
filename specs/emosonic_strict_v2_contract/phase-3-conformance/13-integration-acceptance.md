@@ -48,7 +48,7 @@ r19 对应的 requirement mapping 为准。
     applied/failed/timedOut/lagging 的条件字段严格按第 6.10 节成组出现；
 16. transport message-too-big 断开、business limit bad_request、非法 requestId/action 断开，以及未知字段/null/rate 限额；
 17. nonce CSPRNG/128-bit 熵，以及 queueSongIds 在序列化、持久化和重启后的顺序保持；
-18. 单 worker 启动保护、Context/tombstone 重启恢复，以及 Handoff/Broadcast 显式终止；重启必须同时
+18. 单 worker 启动保护、Context/tombstone 重启恢复，以及 Handoff 终止和 Broadcast 等待主控。重启必须同时
     覆盖 active 与 waitingForSource Broadcast。Follow 不恢复音频，但必须加载 SafetyLease 为
     reconnectGrace/cleanupRequired 并恢复 suspended Context fence，等待 same-pair start/stop cleanup；
 19. Android 选择 Windows 后发现唯一 queue-backed Context，读取并应用 status 的队列/索引/播放状态/cursors，
@@ -185,15 +185,17 @@ r19 对应的 requirement mapping 为准。
 59. active Broadcast 中 source 自然切到下一首时，先用一次 queue.context.sync 提交
     currentIndex/position，服务端推导 track 并更新 source Context，只派生一个新 broadcastRevision 和一次
     broadcast.queue.sync；passive update 不能越过 Context 单独切歌；
-60. 服务端分别在 active 和 waitingForSource Broadcast 期间重启，两者都只产生一个 terminal
-    revision，安装 restorePending 并在相同 pair 重连时补发，不遗留 source/participant 占用屏障。
+60. 服务端分别在 active 和 waitingForSource Broadcast 期间重启，覆盖主控和音箱两种上线顺序。
+    原主控在期限内回报实际曲目、位置及播放状态后音箱追上进度，主控本机不暂停、不跳转、不重载。
+    重复重启和队列确认不刷新 120 秒期限。等待超时或明确停止时只生成一次 terminal，
+    安装 restorePending 并在相同 pair 重连时补发，不遗留 source/participant 占用屏障。
 61. active Broadcast 中 source 用 queue.context.sync 把队列清空时，一个原子事务先用最后
     非空 mirror target 生成 terminal revision/restorePending/outbox，再把 source Context 更新为 idle；
     ordinary 收到 terminal 而不是空队列 broadcast.queue.sync，terminal source cursors 不跟随
     后续 source mutation。
 62. controllerOnly owner 在线时收到 start/play/pause/seek/playItem/queue.sync/progress/state.sync/
     waiting/resume/stop 观察副本，
-    source 清空队列、30 秒断线超时和服务端重启的自动 terminal 都只清理群播 UI，它的
+    source 清空队列、断线超时和服务端重启后的恢复都只更新群播 UI，它的
     自有播放任务不变、不发 feedback、不出现在 participantStates；owner 与 source/ordinary 重合时
     不重复投递。
 63. source 与 ordinary player 刚注册但未完成 3 个 ping 时，broadcast.start 跳过该 ordinary

@@ -75,6 +75,33 @@ class BroadcastTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.engine.loads), 1)
         self.assertEqual(self.wire.emitted, [])
 
+    async def test_server_restart_waits_then_follows_new_source_without_recapturing(self):
+        self.wire.server_time_ms = lambda: 100000
+        await self.b.on_event(self.event('start', 1))
+        original = copy.deepcopy(self.b.record['original'])
+        self.wire.ready = False
+        self.wire.generation += 1
+        await self.b.disconnected()
+        waiting = self.event('resync', 2, state='paused', lifecycleState='waitingForSource')
+        waiting['payload'].pop('effectiveAtServerMs')
+        waiting['payload'].pop('serverTimeMs')
+        await self.b.on_event(waiting)
+        self.wire.ready = True
+        self.assertTrue(await self.b.recover())
+        self.assertTrue(self.engine.sample['paused'])
+        self.assertEqual(self.wire.emitted[-1]['state'], 'paused')
+        await self.b.on_event(self.event(
+            'resume', 4, queueSongIds=['mirror', 'next'], currentIndex=1, trackId='next',
+            positionMs=4310, playbackRate=1.0, sourceControlVersion=2, sourceQueueRevision=2))
+        self.assertFalse(self.engine.sample['paused'])
+        self.assertEqual(self.engine.sample['position_ms'], 4310)
+        self.assertEqual(self.wire.emitted[-1]['trackId'], 'next')
+        self.assertEqual(self.b.record['original'], original)
+        await self.b.on_event(self.event('stop', 5))
+        self.assertTrue(self.wire.emitted[-1]['restoreCompleted'])
+        self.assertTrue(self.engine.sample['paused'])
+        self.assertEqual(self.engine.sample['position_ms'], 980)
+
     async def test_failed_preflight_leaves_no_intent_but_an_unconfirmed_start_is_retried(self):
         self.player.broadcast = self.b
         self.player.executed['state'] = 'playing'
