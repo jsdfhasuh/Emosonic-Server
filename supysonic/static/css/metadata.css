@@ -41,15 +41,27 @@
     padding: 11px 14px;
     border: 1px solid var(--console-border);
     border-radius: 14px;
-    background: #fff;
-    color: var(--console-text);
 }
 
-.artist-search-field input:focus,
-.album-search-field input:focus {
-    border-color: var(--console-brand);
-    box-shadow: 0 0 0 3px rgba(18, 94, 114, 0.12);
-    outline: none;
+:is(.artist-search-field, .album-search-field, .form-group) :is(input, textarea) {
+    background-color: var(--console-surface, var(--bs-body-bg));
+    color: var(--bs-body-color);
+}
+
+:is(.artist-search-field, .album-search-field, .form-group) :is(input, textarea)::placeholder {
+    color: var(--bs-secondary-color);
+    opacity: 1;
+}
+
+:is(.artist-search-field, .album-search-field, .form-group) :is(input, textarea):focus {
+    background-color: var(--console-surface-strong, var(--bs-body-bg));
+    border-color: var(--console-brand, var(--bs-primary));
+}
+
+.form-group input:is([readonly], :disabled) {
+    background-color: var(--bs-secondary-bg);
+    color: var(--bs-secondary-color);
+    opacity: 1;
 }
 
 .artist-search-count,
@@ -73,6 +85,11 @@
     cursor: pointer;
 }
 
+.artist-card {
+    width: 100%;
+    padding: 0;
+}
+
 .artist-card:hover,
 .album-card:hover {
     transform: translateY(-4px);
@@ -80,6 +97,7 @@
 }
 
 .image-container {
+    display: block;
     position: relative;
     width: 100%;
     aspect-ratio: 1 / 1;
@@ -121,6 +139,7 @@
 }
 
 .artist-card:hover .artist-name,
+.artist-card:focus-visible .artist-name,
 .album-card:hover .artist-name {
     transform: translateY(0);
     opacity: 1;
@@ -138,7 +157,34 @@
     color: var(--console-muted);
 }
 
-#editModal {
+.artist-editor {
+    --bs-modal-width: 680px;
+    height: 100dvh;
+}
+
+.artist-editor .modal-body {
+    overscroll-behavior: contain;
+}
+
+.artist-editor .form-actions {
+    margin-top: 0;
+    padding-bottom: max(.75rem, env(safe-area-inset-bottom));
+}
+
+.artist-editor .form-actions button {
+    min-height: 44px;
+    min-width: 72px;
+}
+
+.artist-editor .form-actions .btn-primary {
+    --console-brand: var(--ink, var(--bs-primary));
+}
+
+.artist-editor .form-actions .btn-secondary {
+    background-color: var(--bs-secondary-bg);
+}
+
+.album-editor {
     display: none;
     position: fixed;
     inset: 0;
@@ -148,11 +194,11 @@
     justify-content: center;
 }
 
-#editModal.show {
+.album-editor.show {
     display: flex;
 }
 
-#editModal > .modal-content {
+.album-editor > .modal-content {
     position: relative;
     background: var(--console-surface-strong);
     color: var(--console-text);
@@ -180,7 +226,7 @@
 
 .tab-btn.active {
     background: var(--console-brand);
-    color: #fff;
+    color: var(--button-text);
     border-color: var(--console-brand);
 }
 
@@ -233,7 +279,6 @@
     padding: 10px 12px;
     border: 1px solid var(--console-border);
     border-radius: 12px;
-    background: #fff;
 }
 
 .form-group textarea {
@@ -269,7 +314,7 @@
 .btn-primary,
 #addTrackBtn {
     background-color: var(--console-brand);
-    color: white;
+    color: var(--button-text);
 }
 
 .btn-secondary,
@@ -283,7 +328,7 @@
     top: 20px;
     right: 20px;
     background-color: var(--console-success);
-    color: white;
+    color: var(--button-text, white);
     padding: 15px;
     border-radius: 14px;
     box-shadow: var(--console-shadow);
@@ -310,7 +355,7 @@
 .list-group-item:active {
     background: var(--console-brand);
     border-color: var(--console-brand);
-    color: #fff;
+    color: var(--button-text);
 }
 
 @media (max-width: 640px) {
@@ -318,6 +363,11 @@
     .album-search-bar {
         align-items: stretch;
         flex-direction: column;
+    }
+
+    .artist-search-field,
+    .album-search-field {
+        flex-basis: auto;
     }
 
     .artist-search-count,
@@ -343,7 +393,7 @@
 
 .list-group-item.active .artist-autocomplete-match,
 .list-group-item:active .artist-autocomplete-match {
-    color: #fff;
+    color: inherit;
 }
 
 .metadata-review-hero {

@@ -478,6 +478,89 @@ async function verifyBilingualNotices(browser) {
   log({bilingualPlaylistAndDaemonNotices:true});
 }
 
+async function verifyMetadataFields(page) {
+  const viewport = page.viewportSize();
+  const scheme = await page.evaluate(() => document.documentElement.dataset.bsTheme);
+  const checkField = async field => {
+    const ratios = await field.evaluate(node => {
+      const style = getComputedStyle(node);
+      const luminance = color => color.match(/\d+/g).slice(0,3).reduce((sum,value,i) => {
+        const s = value/255;
+        return sum + [0.2126,0.7152,0.0722][i]*(s<=0.04045 ? s/12.92 : ((s+0.055)/1.055)**2.4);
+      },0);
+      const bg = luminance(style.backgroundColor);
+      const colors = [style.color,style.caretColor];
+      if (node.placeholder) colors.push(getComputedStyle(node,'::placeholder').color);
+      return colors.map(luminance).map(fg => (Math.max(fg,bg)+0.05)/(Math.min(fg,bg)+0.05));
+    });
+    assert.ok(ratios.every(value => value>=4.5),JSON.stringify(ratios));
+  };
+  for (const colorScheme of ['dark','light']) {
+    await page.emulateMedia({colorScheme});
+    for (const [width,height] of [[390,844],[1440,900]]) {
+      await page.setViewportSize({width,height});
+      for (const tab of ['albums','artists']) {
+        await page.goto(base+'/metadata?tab='+tab);
+        await page.waitForFunction(theme => document.documentElement.dataset.bsTheme===theme,colorScheme);
+        const input = page.locator('.album-search-field input,.artist-search-field input');
+        await input.fill('南窗');
+        await checkField(input);
+        assert.ok(await input.evaluate(node => node.matches(':focus') && getComputedStyle(node).outlineStyle!=='none'));
+        assert.ok(await input.evaluate(node => node.parentElement.getBoundingClientRect().bottom
+          - node.getBoundingClientRect().bottom < 2));
+        await input.clear();
+      }
+      const card = page.locator('.artist-card').first();
+      await card.click();
+      const modal = page.locator('#editModal.show');
+      await modal.locator('#primaryArtist').fill('南窗');
+      await modal.locator('#biography').fill('临时简介');
+      for (const selector of ['#artistName','#primaryArtist','#biography']) await checkField(modal.locator(selector));
+      const apply = modal.locator('button[type=submit]');
+      const cancel = modal.locator('.form-actions button[type=button]');
+      for (const button of [apply,cancel]) {
+        const box = await button.boundingBox();
+        assert.ok(box.width>=44 && box.height>=44 && box.y>=0 && box.y+box.height<=height);
+        await button.click({trial:true});
+      }
+      await cancel.click();
+      await modal.waitFor({state:'hidden'});
+      assert.ok(await card.evaluate(node => document.activeElement===node));
+      await page.keyboard.press('Enter');
+      await modal.waitFor();
+      await page.keyboard.press('Escape');
+      await modal.waitFor({state:'hidden'});
+      assert.ok(await card.evaluate(node => document.activeElement===node));
+      if (width===1440) {
+        const language = colorScheme==='dark' ? 'zh' : 'en';
+        await page.locator('.account-bar [data-bs-toggle=dropdown]').click();
+        await page.locator('[data-language-toggle='+language+']').click();
+        await page.keyboard.press('Escape');
+        await card.click();
+        const text = 'Temporary biography '+language;
+        await modal.locator('#biography').fill(text);
+        const [response] = await Promise.all([
+          page.waitForResponse(r => r.url()===base+'/artists' && r.request().method()==='POST'),
+          apply.click()
+        ]);
+        assert.equal((await response.json()).message,'artist metadata updated');
+        await modal.waitFor({state:'hidden'});
+        const toast = page.locator('#successToast .toast-message');
+        await toast.waitFor();
+        assert.equal(await toast.innerText(),language==='zh'?'艺人资料已更新。':'artist metadata updated');
+        assert.ok(await card.evaluate(node => document.activeElement===node));
+        await page.reload();
+        await card.click();
+        await page.waitForFunction(value => document.getElementById('biography').value===value,text);
+        await cancel.click();
+      }
+    }
+  }
+  await page.setViewportSize(viewport);
+  await page.emulateMedia({colorScheme:scheme});
+  log({metadataFieldContrast:true,artistEditorReachable:true,artistSavedBilingual:true});
+}
+
 async function verifyChineseForms(page) {
   const submit = async (button,expected) => {
     await Promise.all([page.waitForNavigation({waitUntil:'load'}),button.click()]);
@@ -740,6 +823,7 @@ async function run(browser) {
   assert.ok(await input.isEnabled());
   assert.equal(calls,2);
   log({agentExplicitOnly:true,stopAndResubmit:true});
+  await verifyMetadataFields(home);
   for(const url of ['/playlist','/mood-playlists','/user/me','/music-requests','/devices','/admin/tasks','/metadata?tab=albums']) {
     const res = await home.goto(base+url);
     const overflow = await home.evaluate(()=>document.documentElement.scrollWidth-innerWidth);

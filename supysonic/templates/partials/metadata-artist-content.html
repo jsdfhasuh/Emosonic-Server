@@ -25,41 +25,45 @@
   </div>
 </div>
 
-<div id="editModal" class="modal">
-  <div class="modal-content">
-    <h2 data-i18n-en="Set primary artist" data-i18n-zh="设置主要艺人">Set primary artist</h2>
-    <form id="editForm">
-      <input type="hidden" id="artistId">
-      <div class="form-group">
-        <label for="artistName" data-i18n-en="Artist name:" data-i18n-zh="艺人名称：">Artist name:</label>
-        <input type="text" id="artistName" readonly>
+<div id="editModal" class="modal artist-editor" tabindex="-1" aria-labelledby="artist-editor-title">
+  <div class="modal-dialog modal-dialog-centered modal-dialog-scrollable">
+    <form id="editForm" class="modal-content">
+      <div class="modal-header">
+        <h2 id="artist-editor-title" class="modal-title h5" data-i18n-en="Set primary artist" data-i18n-zh="设置主要艺人">Set primary artist</h2>
       </div>
-      <div class="form-group">
-        <label for="primaryArtist" data-i18n-en="Primary artist name:" data-i18n-zh="主要艺人名称：">Primary artist name:</label>
-        <input type="text" id="primaryArtist" placeholder="Primary artist name" data-i18n-en="Primary artist name" data-i18n-zh="主要艺人名称" data-i18n-attr="placeholder" autocomplete="off">
-        <div id="primary-artist-suggestions" class="list-group mt-2 d-none"></div>
+      <div class="modal-body">
+        <input type="hidden" id="artistId">
+        <div class="form-group">
+          <label for="artistName" data-i18n-en="Artist name:" data-i18n-zh="艺人名称：">Artist name:</label>
+          <input type="text" id="artistName" readonly>
+        </div>
+        <div class="form-group">
+          <label for="primaryArtist" data-i18n-en="Primary artist name:" data-i18n-zh="主要艺人名称：">Primary artist name:</label>
+          <input type="text" id="primaryArtist" placeholder="Primary artist name" data-i18n-en="Primary artist name" data-i18n-zh="主要艺人名称" data-i18n-attr="placeholder" autocomplete="off">
+          <div id="primary-artist-suggestions" class="list-group mt-2 d-none"></div>
+        </div>
+        <div class="form-group">
+          <label for="biography" data-i18n-en="Biography:" data-i18n-zh="艺人简介：">Biography:</label>
+          <textarea id="biography" rows="6" placeholder="Artist biography" data-i18n-en="Artist biography" data-i18n-zh="艺人简介" data-i18n-attr="placeholder"></textarea>
+        </div>
+        <div class="form-group">
+          <label data-i18n-en="Current photo:" data-i18n-zh="当前照片：">Current photo:</label>
+          <img id="artistPhotoPreview" class="artist-photo-preview" alt="Artist photo preview" data-i18n-en="Artist photo preview" data-i18n-zh="艺人照片预览" data-i18n-attr="alt">
+        </div>
+        <div class="form-group">
+          <label for="artistPhoto" data-i18n-en="Artist photo:" data-i18n-zh="艺人照片：">Artist photo:</label>
+          <input type="file" id="artistPhoto" accept="image/*">
+        </div>
       </div>
-      <div class="form-group">
-        <label for="biography" data-i18n-en="Biography:" data-i18n-zh="艺人简介：">Biography:</label>
-        <textarea id="biography" rows="6" placeholder="Artist biography" data-i18n-en="Artist biography" data-i18n-zh="艺人简介" data-i18n-attr="placeholder"></textarea>
-      </div>
-      <div class="form-group">
-        <label data-i18n-en="Current photo:" data-i18n-zh="当前照片：">Current photo:</label>
-        <img id="artistPhotoPreview" class="artist-photo-preview" alt="Artist photo preview" data-i18n-en="Artist photo preview" data-i18n-zh="艺人照片预览" data-i18n-attr="alt">
-      </div>
-      <div class="form-group">
-        <label for="artistPhoto" data-i18n-en="Artist photo:" data-i18n-zh="艺人照片：">Artist photo:</label>
-        <input type="file" id="artistPhoto" accept="image/*">
-      </div>
-      <div class="form-actions">
-        <button type="submit" class="btn-primary" data-i18n-en="Apply" data-i18n-zh="应用">Apply</button>
-        <button type="button" class="btn-secondary" onclick="closeModal()" data-i18n-en="Cancel" data-i18n-zh="取消">Cancel</button>
+      <div class="modal-footer form-actions">
+        <button type="submit" class="btn btn-primary" data-i18n-en="Apply" data-i18n-zh="应用">Apply</button>
+        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal" data-i18n-en="Cancel" data-i18n-zh="取消">Cancel</button>
       </div>
     </form>
   </div>
 </div>
 
-<div id="successToast" class="toast">
+<div id="successToast" class="toast" role="status">
   <div class="toast-content">
     <i class="toast-icon">✓</i>
     <span class="toast-message" data-i18n-en="Saved successfully." data-i18n-zh="保存成功。">Saved successfully.</span>
@@ -103,31 +107,29 @@ async function loadData() {
     }
 }
 
-async function loadArtistMetadataForModal(artist) {
+async function loadArtistMetadataForModal(artist, signal) {
     const biographyField = document.getElementById('biography');
     const photoPreview = document.getElementById('artistPhotoPreview');
-    const photoPreviewUrl = photoPreview.dataset.previewUrl;
-    if (photoPreviewUrl) {
-        URL.revokeObjectURL(photoPreviewUrl);
-        delete photoPreview.dataset.previewUrl;
-    }
     biographyField.value = '';
+    let biographyEdited = false;
+    biographyField.addEventListener('input', () => { biographyEdited = true; }, { once: true, signal });
     photoPreview.src = artist.image;
     photoPreview.style.display = 'block';
 
     try {
-        const response = await webFetch(`${artistInfoUrl}?f=json&id=${artist.id}${password}`);
+        const response = await webFetch(`${artistInfoUrl}?f=json&id=${artist.id}${password}`, { signal });
         if (!response.ok) {
             return;
         }
         const data = await response.json();
+        if (signal.aborted) return;
         const info = data['subsonic-response'].artistInfo2 || {};
-        biographyField.value = info.biography || '';
-        if (info.largeImageUrl || info.mediumImageUrl || info.smallImageUrl) {
+        if (!biographyEdited) biographyField.value = info.biography || '';
+        if (!photoPreview.dataset.previewUrl && (info.largeImageUrl || info.mediumImageUrl || info.smallImageUrl)) {
             photoPreview.src = info.largeImageUrl || info.mediumImageUrl || info.smallImageUrl;
         }
     } catch (error) {
-        console.error('Error loading artist metadata:', error);
+        if (!signal.aborted) console.error('Error loading artist metadata:', error);
     }
 }
 
@@ -219,17 +221,20 @@ function renderArtistCards(artistsArray) {
 }
 
 function createArtistCardElement(artist) {
-    const card = document.createElement('div');
+    const card = document.createElement('button');
+    card.type = 'button';
+    card.setAttribute('aria-haspopup', 'dialog');
+    card.setAttribute('aria-label', artist.name);
     card.className = 'artist-card';
     card.dataset.artistCardId = artist.id;
     card.dataset.artistName = artist.name;
     card.dataset.artistImage = artist.image || '';
-    card.onclick = () => openEditModal({id: artist.id, name: artist.name, image: artist.image});
+    card.onclick = () => openEditModal(artist, card);
 
-    const imgContainer = document.createElement('div');
+    const imgContainer = document.createElement('span');
     imgContainer.className = 'image-container';
 
-    const placeholder = document.createElement('div');
+    const placeholder = document.createElement('span');
     placeholder.className = 'placeholder';
     const firstChar = (artist.name && artist.name.length > 0) ? artist.name[0].toUpperCase() : '?';
     placeholder.textContent = firstChar;
@@ -247,7 +252,7 @@ function createArtistCardElement(artist) {
     };
     imgContainer.appendChild(img);
 
-    const name = document.createElement('div');
+    const name = document.createElement('span');
     name.className = 'artist-name';
     name.textContent = artist.name;
 
@@ -292,20 +297,47 @@ function applyArtistModalChanges(successData) {
     }
 }
 
-function openEditModal(artist) {
-    const modal = document.getElementById('editModal');
+const artistEditor = document.getElementById('editModal');
+let activeArtistEdit;
+
+function openEditModal(artist, card) {
+    const load = new AbortController();
+    const edit = { returnId: artist.id };
+    activeArtistEdit = edit;
     document.getElementById('artistId').value = artist.id;
     document.getElementById('artistName').value = artist.name;
     document.getElementById('primaryArtist').value = '';
     document.getElementById('artistPhoto').value = '';
-    modal.classList.add('show');
-    loadArtistMetadataForModal(artist);
+    artistEditor.querySelector('.modal-body').scrollTop = 0;
+    artistEditor.addEventListener('hidden.bs.modal', () => {
+        activeArtistEdit = null;
+        load.abort();
+        activeArtistAutocomplete?.clear();
+        const preview = document.getElementById('artistPhotoPreview');
+        if (preview.dataset.previewUrl) {
+            URL.revokeObjectURL(preview.dataset.previewUrl);
+            delete preview.dataset.previewUrl;
+        }
+        // A successful save can rebuild the wall or merge the artist into another card.
+        const target = document.querySelector(`[data-artist-card-id="${CSS.escape(edit.returnId)}"]`);
+        (target || artistSearchInput).focus();
+    }, { once: true });
+    bootstrap.Modal.getOrCreateInstance(artistEditor).show(card);
+    loadArtistMetadataForModal(artist, load.signal);
 }
 
-function showSuccessToast(message = metadataArtistI18nText('Saved successfully.', '保存成功。')) {
+function showSuccessToast(message = 'Saved successfully.') {
     const toast = document.getElementById('successToast');
     const messageEl = toast.querySelector('.toast-message');
-    messageEl.textContent = message;
+    const chinese = {
+        'artist metadata updated': '艺人资料已更新。',
+        'primary artist updated': '主要艺人已更新。',
+        'primary artist and metadata updated': '主要艺人和资料已更新。',
+        'no change needed': '无需更改。'
+    }[message] || '保存成功。';
+    messageEl.dataset.i18nEn = message;
+    messageEl.dataset.i18nZh = chinese;
+    messageEl.textContent = metadataArtistI18nText(message, chinese);
     toast.style.display = 'block';
     setTimeout(() => {
         toast.style.animation = 'fadeOut 0.3s ease';
@@ -319,6 +351,9 @@ function showSuccessToast(message = metadataArtistI18nText('Saved successfully.'
 document.getElementById('editForm').onsubmit = async function(e) {
     e.preventDefault();
 
+    const edit = activeArtistEdit;
+    if (!edit || edit.saving) return;
+    edit.saving = true;
     const artistId = document.getElementById('artistId').value;
     const artistName = document.getElementById('artistName').value;
     const primaryArtist = document.getElementById('primaryArtist').value.trim();
@@ -346,29 +381,17 @@ document.getElementById('editForm').onsubmit = async function(e) {
         }
         const successData = await response.json();
         applyArtistModalChanges(successData);
-        closeModal();
+        if (activeArtistEdit === edit) {
+            edit.returnId = successData.artist?.id || artistId;
+            bootstrap.Modal.getInstance(artistEditor).hide();
+        }
         showSuccessToast(successData.message);
 
     } catch (error) {
         console.error('Save failed:', error);
         alert(metadataArtistI18nText('Save failed:', '保存失败：') + ' ' + error.message);
-    }
-};
-
-function closeModal() {
-    const photoPreview = document.getElementById('artistPhotoPreview');
-    const previewUrl = photoPreview.dataset.previewUrl;
-    if (previewUrl) {
-        URL.revokeObjectURL(previewUrl);
-        delete photoPreview.dataset.previewUrl;
-    }
-    document.getElementById('editModal').classList.remove('show');
-}
-
-window.onclick = function(event) {
-    const modal = document.getElementById('editModal');
-    if (event.target === modal) {
-        closeModal();
+    } finally {
+        edit.saving = false;
     }
 };
 

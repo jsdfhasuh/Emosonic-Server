@@ -3,7 +3,7 @@ from pathlib import Path
 
 
 class MetadataTemplateTestCase(unittest.TestCase):
-    def test_artists_modal_uses_show_class(self):
+    def test_artists_modal_uses_scrollable_bootstrap_dialog(self):
         templatePath = Path(__file__).resolve().parents[2] / "supysonic" / "templates" / "partials" / "metadata-artist-content.html"
         template = templatePath.read_text(encoding="utf-8")
 
@@ -16,8 +16,12 @@ class MetadataTemplateTestCase(unittest.TestCase):
         self.assertIn("URL.createObjectURL", template)
         self.assertIn("artistPhotoInput.addEventListener('change'", template)
         self.assertNotIn("Canonical artist name:", template)
-        self.assertIn("modal.classList.add('show');", template)
-        self.assertIn("document.getElementById('editModal').classList.remove('show');", template)
+        self.assertIn("modal-dialog-scrollable", template)
+        self.assertIn("bootstrap.Modal.getOrCreateInstance(artistEditor).show(card)", template)
+        self.assertIn("bootstrap.Modal.getInstance(artistEditor).hide()", template)
+        self.assertIn('data-bs-dismiss="modal"', template)
+        self.assertIn("hidden.bs.modal", template)
+        self.assertNotIn("modal.classList.add('show')", template)
         self.assertNotIn("modal.style.display = 'block';", template)
 
     def test_artists_wall_has_search_filter(self):

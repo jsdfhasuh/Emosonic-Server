@@ -1,5 +1,6 @@
 import json
 from datetime import timedelta
+from pathlib import Path
 
 from supysonic.db import (
     Album, Artist, Folder, Image, Track, TrackMetadata, User, User_Play_Activity, now,
@@ -79,6 +80,11 @@ class ProfileHomeTestCase(FrontendTestBase):
         week = self.client.get("/user/me?period=wrong")
         self.assertEqual(week.status_code, 200)
         self.assertEqual(week.headers["Cache-Control"], "private, no-store")
+        self.assertIn("css/listening-home.css", week.data)
+        self.assertIn('class="listening-hero"', week.data)
+        self.assertNotIn("console-hero", week.data)
+        css = Path(__file__).resolve().parents[2] / "supysonic/static/css/listening-home.css"
+        self.assertNotIn("console-hero", css.read_text(encoding="utf-8"))
         self.assertNotIn("Beyond this week", week.data)
         month = self.client.get("/user/me?period=30")
         self.assertIn("Beyond this week", month.data)
