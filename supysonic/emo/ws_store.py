@@ -3397,22 +3397,17 @@ def _broadcast_source_samples(
     sampled = payload["positionSampledAtServerMs"]
     passive = payload["origin"] == "passive"
 
-    # A pre-upgrade row may have no proof for earlier requests. Neither
-    # sequence 1 nor a timestamp just after registration proves the report
-    # came from this socket. The old source clock could have been ahead.
+    # clientSeq is scoped to a connection. Even a final sequence of 1
+    # cannot bound the missing reports of a previous connection.
     legacy = window.get("legacy")
     last = previous.get("_canonicalUpdate") or {}
-    if "prior" not in window and last and previous.get("_requestFingerprint"):
+    missing_history = "prior" not in window and last and previous.get("_requestFingerprint")
+    if missing_history:
         prior[previous["_requestFingerprint"]] = last["positionSampledAtServerMs"]
-        # The final sequence is known exactly by its fingerprint. Only the
-        # earlier numbers are ambiguous when reused by the new connection.
-        if last["clientSeq"] > 1:
-            legacy = {"through": last["clientSeq"] - 1}
-    if legacy and "ceilingMs" not in legacy:
-        # Also migrate windows that only recorded registration. Freeze this
-        # bound once, never advance it on subsequent reports or reconnects.
+    if missing_history or (legacy and "ceilingMs" not in legacy):
+        # Freeze the original receipt bound, also for registration-only
+        # windows. Never extend it on a new report or reconnect.
         legacy = {
-            "through": legacy["through"],
             "ceilingMs": last["serverUpdatedAtMs"] + _MAX_PLAYBACK_SAMPLE_LEAD_MS,
             # Handoff completion stores the verified applied version of the
             # new authority, without an ordinary playback.update cursor.
@@ -3425,9 +3420,9 @@ def _broadcast_source_samples(
     # Its queue occurrence and execution still have to pass the usual
     # transaction checks, including the current connection's queue ACK.
     if (
-        passive and resumed and legacy and payload["clientSeq"] <= legacy["through"]
+        passive and resumed and legacy
         and payload["appliedControlVersion"] <= legacy["controlVersion"]
-        and sampled <= max(registered_ms, legacy["ceilingMs"])
+        and sampled <= legacy["ceilingMs"]
     ):
         raise PlaybackControlTransactionConflictError(
             "Source playback needs a post-registration sample"
