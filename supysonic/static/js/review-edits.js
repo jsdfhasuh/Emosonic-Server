@@ -17,6 +17,7 @@
     const list = document.querySelector('[data-review-issue-status-list]');
     const summary = document.querySelector('[data-review-ready-to-confirm]');
     const banner = document.querySelector('[data-review-ready-to-confirm-banner]');
+    const detected = document.querySelectorAll('[data-review-detected]');
     const feedback = document.getElementById('metadata-review-feedback');
     // Language switching also reads these attributes after the initial render.
     function setReviewText(node, en, zh = translations.get(en) || en) {
@@ -42,13 +43,18 @@
       for (const issue of issues) {
         const [en, zh] = issue.pending_save ? ['Will resolve after save', '保存后将解决']
           : issue.resolved ? ['Resolved', '已解决'] : ['Waiting for changes', '等待修改'];
-        item(`${issue.label}: ${en}`, `${translations.get(issue.label) || issue.label}：${zh}`);
+        const label = translations.get(issue.label) || issue.label;
+        item(`${issue.label}: ${en}`, `${label}：${zh}`);
+        for (const node of detected) {
+          if (node.dataset.reviewDetected !== issue.label) continue;
+          if (issue.resolved || issue.pending_save) setReviewText(node, `${issue.label} · ${en}`, `${label} · ${zh}`);
+          else setReviewText(node, issue.label, label);
+        }
       }
       if (!editable) setReviewText(summary, 'This review task is resolved and now read-only.');
-      else if (ready) setReviewText(summary, 'All detected issues are resolved. You can confirm this task now.',
-        '所有检测到的问题都已解决，现在可以确认该任务。');
+      else if (ready) setReviewText(summary, 'All detected issues are resolved. You can confirm this task now.');
       else if (issues.some(issue => issue.pending_save)) setReviewText(summary, 'Save your edits first.', '请先保存已修改的内容。');
-      else setReviewText(summary, 'Waiting for changes', '等待修改');
+      else setReviewText(summary, 'Waiting for changes');
       banner.classList.toggle('d-none', !ready || !editable);
     }
     return { renderIssueStatus, setReviewText, showReviewFeedback };

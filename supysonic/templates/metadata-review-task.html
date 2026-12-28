@@ -6,6 +6,7 @@
 {% block page_title %}<span data-i18n-en="Album Review Task" data-i18n-zh="专辑审核任务">Album Review Task</span>{% endblock %}
 {% block page_subtitle %}<span data-i18n-en="Review one album task at a time. Album, track, and artist edits stay scoped to the current review task." data-i18n-zh="一次审核一个专辑任务。专辑、曲目和艺人编辑都限定在当前审核任务内。">Review one album task at a time. Album, track, and artist edits stay scoped to the current review task.</span>{% endblock %}
 {% block body %}
+{% set displayIssues = reviewSummary.issue_status|map(attribute='label')|list if reviewSummary.ready_to_confirm and reviewSummary.issue_status else reviewSummary.issues %}
 <link rel="stylesheet" type="text/css" href="{{ url_for('static', filename='css/metadata.css') }}">
 <div class="console-section-spacer" data-review-editable="{{ 'true' if reviewIsEditable else 'false' }}">
   <div class="metadata-review-return-bar">
@@ -30,8 +31,8 @@
               <span class="console-chip" data-review-track-total data-i18n-en="{{ reviewTracks|length }} tracks" data-i18n-zh="{{ reviewTracks|length }} 首曲目">{{ reviewTracks|length }} tracks</span>
             </div>
             <div class="d-flex flex-wrap gap-2 metadata-review-issue-list">
-              {% for issue in reviewSummary.issues %}
-                <span class="console-chip metadata-review-issue-chip">{{ review.text(issue) }}</span>
+              {% for issue in displayIssues %}
+                <span class="console-chip metadata-review-issue-chip" data-review-detected="{{ issue }}">{{ review.text(issue) }}</span>
               {% endfor %}
             </div>
           </div>
@@ -89,16 +90,14 @@
           <div class="mb-4">
             <h3 class="h6 mb-2" data-i18n-en="Detected issues" data-i18n-zh="检测到的问题">Detected issues</h3>
             <ul class="metadata-review-summary-issues mb-0">
-              {% for issue in reviewSummary.issues %}
-                <li>{{ review.text(issue) }}</li>
+              {% for issue in displayIssues %}
+                <li data-review-detected="{{ issue }}">{{ review.text(issue) }}</li>
               {% endfor %}
             </ul>
           </div>
           <div class="mb-4">
             <h3 class="h6 mb-2" data-i18n-en="Issue status" data-i18n-zh="问题状态">Issue status</h3>
-            <p class="text-body-secondary mb-2" data-review-ready-to-confirm data-i18n-en="Waiting for changes" data-i18n-zh="等待修改">Waiting for changes</p>
-            <ul class="metadata-review-summary-issues mb-3" data-review-issue-status-list></ul>
-            <div class="alert alert-success{% if not reviewSummary.ready_to_confirm %} d-none{% endif %} mb-0" data-review-ready-to-confirm-banner data-i18n-en="Ready to confirm" data-i18n-zh="可以确认">Ready to confirm</div>
+            {{ review.progress(reviewSummary, reviewIsEditable) }}
           </div>
           <div id="metadata-review-feedback" class="alert d-none" role="status"></div>
           <div class="d-flex flex-wrap gap-2">

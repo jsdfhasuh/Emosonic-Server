@@ -693,6 +693,9 @@ async function verifyReviewTabsAndStatus(page, url) {
   await page.goto(url,{waitUntil:'commit'});
   try {
     await requested;
+    assert.equal(await tab('artists').innerText(),'艺人');
+    assert.equal(await page.locator('[data-review-summary-status]').innerText(),'待处理');
+    assert.equal(await page.locator('.metadata-review-issue-chip').first().innerText(),'缺少发行年份');
     await tab('artists').click();
     assert.equal(await page.evaluate(()=>document.readyState),'loading');
     await check('artists');
@@ -739,6 +742,8 @@ async function verifyReviewTabsAndStatus(page, url) {
   await page.reload();
   await check('album');
   assert.match(await ready.innerText(),/现在可以确认/);
+  assert.deepEqual(await page.locator('[data-review-detected]').allInnerTexts(),
+    ['缺少发行年份 · 已解决','缺少发行年份 · 已解决']);
   assert.equal(posts.length,1);
   await page.context().close();
   log({reviewEarlyInput:true,reviewDraftProtected:true,reviewStatusBilingual:true});

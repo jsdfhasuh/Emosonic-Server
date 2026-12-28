@@ -18,12 +18,27 @@
   'artist removed from album review task': '已从专辑审核任务移除艺人。',
   'review task dismissed': '已忽略审阅任务。', 'review task confirmed': '已确认审阅任务。',
   'review task reopened': '已重新打开审阅任务。',
+  'Waiting for changes': '等待修改', 'Resolved': '已解决',
+  'All detected issues are resolved. You can confirm this task now.': '所有检测到的问题都已解决，现在可以确认该任务。',
   'This review task is resolved and now read-only.': '该审核任务已处理，现在为只读状态。'
 } %}
 
 {% macro text(value) -%}
   <span data-i18n-en="{{ value }}" data-i18n-zh="{{ labels.get(value, value) }}">{{ value }}</span>
 {%- endmacro %}
+
+{% macro progress(summary, editable) %}
+  {% set ready = summary.ready_to_confirm and editable %}
+  {% set message = 'This review task is resolved and now read-only.' if not editable else
+                   'All detected issues are resolved. You can confirm this task now.' if ready else 'Waiting for changes' %}
+  <p class="text-body-secondary mb-2" data-review-ready-to-confirm data-i18n-en="{{ message }}" data-i18n-zh="{{ labels[message] }}">{{ message }}</p>
+  <ul class="metadata-review-summary-issues mb-3" data-review-issue-status-list>
+    {% for issue in summary.issue_status %}
+      <li>{{ text(issue.label) }} · {{ text('Resolved' if issue.resolved else 'Waiting for changes') }}</li>
+    {% endfor %}
+  </ul>
+  <div class="alert alert-success{% if not ready %} d-none{% endif %} mb-0" data-review-ready-to-confirm-banner data-i18n-en="Ready to confirm" data-i18n-zh="可以确认">Ready to confirm</div>
+{% endmacro %}
 
 {% macro description(task) -%}
   {%- if task.issue_codes -%}

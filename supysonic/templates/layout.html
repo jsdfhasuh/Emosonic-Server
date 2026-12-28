@@ -18,6 +18,22 @@
       document.documentElement.dataset.bsTheme = ['light','dark'].includes(theme) ? theme : matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
       window.getLanguage = function () { return document.documentElement.lang === 'zh-Hans' ? 'zh' : 'en'; };
       window.i18nText = function (en, zh) { return getLanguage() === 'zh' ? zh || en : en || zh; };
+      {% if request.endpoint == 'frontend.metadata_review_task' or (request.endpoint == 'frontend.metadata' and activeTab == 'inbox') %}
+      // Review pages can paint while their editor or the shell script is still
+      // downloading. Translate labeled text as it is parsed, before that paint.
+      if (language === 'zh') {
+        document.title = document.querySelector('meta[name="i18n-title"]').dataset.i18nZh || document.title;
+        const initialText = new MutationObserver(records => {
+          for (const {target} of records) {
+            const data = target.dataset;
+            if (data?.i18nZh && !data.i18nAttr && target.textContent === data.i18nEn
+              && data.i18nEn !== data.i18nZh) target.textContent = data.i18nZh;
+          }
+        });
+        initialText.observe(document.documentElement, {childList: true, subtree: true});
+        document.addEventListener('readystatechange', () => initialText.disconnect(), {once: true});
+      }
+      {% endif %}
       window.webFetch = (url, options = {}) => {
         if ((options.method || 'GET').toUpperCase() === 'POST') {
           if (new URL(url, location.href).origin !== location.origin) throw new Error('Invalid request origin');
