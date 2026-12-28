@@ -1224,6 +1224,16 @@ class EmoFollowStoreTestCase(unittest.TestCase):
         device.save()
         self.assertEqual(sweepFollowSafetyLeaseDeadlines(5000), [])
 
+    def test_healthy_source_progress_needs_no_second_write_transaction(self) -> None:
+        original, _created = self._create_lease()
+        with mock.patch.object(follow_store, "_follow_transaction") as transaction:
+            refreshed = refreshFollowSourceGeneration(
+                "alice", "context-source", "source-1", "device:source-1",
+                "source-nonce-1", 1, 1500,
+            )
+        transaction.assert_not_called()
+        self.assertEqual(refreshed, [original])
+
     def test_source_generation_refresh_and_close_preserve_fence(self):
         original, _created = self._create_lease()
         markFollowConnectionUnavailable(

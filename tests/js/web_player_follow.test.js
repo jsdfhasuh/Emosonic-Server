@@ -148,6 +148,66 @@ test('source track selection publishes playback only with the new version and ig
     && payload.state === 'playing' && payload.appliedControlVersion === 4));
 });
 
+test('slow progress ACK coalesces timer ticks and samples once at send time', async t => {
+  const p = await setup(t);
+  await p.click('play');
+  const prior = p.options.respond;
+  let release;
+  p.options.respond = (message, respond) => {
+    if (message.action !== 'playback.update' || release) return prior(message, respond);
+    release = () => p.push(message.action, { ...message.payload, sourceClientId: own.authorityClientId });
+    return true;
+  };
+  const count = p.updates();
+  await p.tick(1000);
+  for (let i = 0; i < 3; i++) {
+    await p.advance(1000);
+    await p.tick(1000);
+  }
+  assert.equal(p.updates(), count + 1);
+  p.audio.currentTime = 7.5;
+  release();
+  await p.flush();
+  assert.equal(p.updates(), count + 2);
+  const last = p.requests('playback.update').at(-1).payload;
+  assert.equal(last.positionMs, 7500);
+  assert.equal(last.positionSampledAtServerMs, p.now());
+  assert.equal(p.audio.paused, false);
+});
+
+test('only one follower poll waits and its late failure cannot displace newer progress', async t => {
+  const p = await setup(t);
+  await p.start();
+  const prior = p.options.respond;
+  const replies = [];
+  p.options.respond = (message, respond) => {
+    if (message.action !== 'playback.context.status' || message.payload.playbackContextId !== 'source') {
+      return prior(message, respond);
+    }
+    replies.push(respond);
+    return true;
+  };
+  await p.tick(1000);
+  await p.tick(1000);
+  assert.equal(replies.length, 1);
+  await p.advance(800);
+  p.push('playback.update', {
+    playbackContextId: 'source', sourceClientId: 'other', deviceSessionId: 'other-session',
+    origin: 'passive', trackId: 'd', state: 'playing', playbackRate: 1, positionMs: 2000,
+    controlVersion: 3, appliedControlVersion: 3, clientSeq: 3,
+    positionSampledAtServerMs: p.now(), serverUpdatedAtMs: p.now(),
+  });
+  await p.flush();
+  replies[0]('system.error', { action: 'playback.context.status', code: 'unavailable' });
+  await p.flush();
+  await p.advance(2000);
+  assert.equal(p.audio.paused, false);
+  await p.advance(1);
+  assert.equal(p.audio.paused, true);
+  await p.stop();
+  assert.equal(p.audio.dataset.trackId, 'b');
+});
+
 test('mirror EOF does not advance independently and idle holds the relationship', async t => {
   const p = await setup(t);
   await p.start();

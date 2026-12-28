@@ -10106,7 +10106,8 @@ class EmoNamespace(Namespace):
         current_client = state.get_client_for_sid(request.sid)
         # These handlers cross stores, starting with the durable device revocation check.
         scoped = action in {
-            "playback.update", "follow.start", "broadcast.start", "broadcast.feedback"
+            "playback.update", "playback.context.status", "follow.start", "follow.stop",
+            "broadcast.start", "broadcast.feedback",
         } and _is_strict_playback_context_v2(current_client)
         with connection_scope(reuse=True) if scoped else nullcontext():
             return self._dispatch_message(message, action, request_id, session_info, current_client)

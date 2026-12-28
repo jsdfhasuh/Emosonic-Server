@@ -922,8 +922,18 @@ def refreshFollowSourceGeneration(
         ]
     finally:
         close_connection()
-    if not leases:
-        return []
+    # The source's physical generation is locked by the dispatcher. Ordinary
+    # progress does not change a healthy lease. Avoid taking a second write
+    # transaction before delivering every sample to the subscribed players.
+    if all(
+        lease["sourceAuthorityClientId"] == source_authority_client_id
+        and lease["sourceAuthorityDeviceSessionId"] == source_authority_device_session_id
+        and lease["sourceConnectionNonce"] == source_connection_nonce
+        and lease["sourceConnectionEpoch"] == source_connection_epoch
+        and "sourceRecoveryDeadlineAtMs" not in lease
+        for lease in leases
+    ):
+        return leases
     lease_ids = [lease["leaseId"] for lease in leases]
     refreshed = []
     valid_source_fact = None

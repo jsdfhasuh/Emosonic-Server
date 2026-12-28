@@ -90,12 +90,15 @@ async function createPage(options = {}) {
     },
     removeItem: (key) => store.delete(key),
   };
+  const intervals = new Map();
   const context = vm.createContext({
     console, document, localStorage, sessionStorage: localStorage, URL, URLSearchParams,
     Date: class extends Date { static now() { return now; } },
     performance: { now: () => now },
     setTimeout(fn, delay) { const id = ++timerId; timers.set(id, { fn, at: now + delay }); return id; },
-    clearTimeout(id) { timers.delete(id); }, setInterval() { return ++timerId; }, clearInterval() {},
+    clearTimeout(id) { timers.delete(id); },
+    setInterval(fn, delay) { const id = ++timerId; intervals.set(id, { fn, delay }); return id; },
+    clearInterval(id) { intervals.delete(id); },
     fetch: async (url) => {
       if (String(url).includes('/lease')) return { ok: true, json: async () => ({ lease: options.followLease || null }) };
       if (String(url).startsWith('/search')) return { ok: true, json: async () => ({ tracks: [] }) };
@@ -230,6 +233,10 @@ async function createPage(options = {}) {
   await flush();
   return {
     audio, client, sent, store, document, push, flush, advance,
+    async tick(delay) {
+      for (const timer of [...intervals.values()]) if (timer.delay === delay) timer.fn();
+      await flush();
+    },
     now: () => now,
     loseOwnership() { ownerLock.release(); ownerLock.onLost(); },
     snapshot: () => context.__emoStrictV2Acceptance.snapshot(),

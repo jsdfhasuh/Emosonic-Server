@@ -60,6 +60,7 @@
     followLeasePhase: null,
     followLeaseKnown: false,
     followTimer: null,
+    followPoll: null,
     followRecord: null,
     followDelivery: null,
     followExpiry: null,
@@ -97,6 +98,7 @@
     localSelection: null,
     queueMutation: Promise.resolve(),
     feedbackMutation: Promise.resolve(),
+    queuedProgress: null,
     volumeMutation: Promise.resolve(),
     logLines: [],
   };
@@ -189,6 +191,7 @@
     cancelFollowDelivery();
     clearInterval(state.followTimer);
     state.followTimer = null;
+    state.followPoll = null;
     clearTimeout(state.followRecoveryTimer);
     state.followRecoveryTimer = null;
     clearTimeout(state.followLoadTimer);
@@ -460,11 +463,30 @@
   }
 
   function reportFeedback(playbackContextId = null, terminal = null) {
+    // An explicit transition supersedes a timer tick still waiting to sample.
+    state.queuedProgress = null;
     const operation = state.feedbackMutation
       .catch(() => {})
       .then(() => sendFeedback(playbackContextId, terminal));
     state.feedbackMutation = operation;
     return operation;
+  }
+
+  function reportProgress() {
+    const id = activeFeedbackContextId();
+    if (!id || state.queuedProgress || state.client.state !== 'ready'
+      || audio.paused || state.playbackState !== 'playing') return;
+    // Keep one unsampled tick behind an outstanding ACK. Sample the actual
+    // media when it can be sent, never a backlog of old positions.
+    const generation = state.client.bootstrapGeneration;
+    const pending = state.feedbackMutation.catch(() => {}).then(() => {
+      if (state.queuedProgress !== pending) return;
+      state.queuedProgress = null;
+      if (generation !== state.client.bootstrapGeneration || id !== activeFeedbackContextId()
+        || audio.paused || state.playbackState !== 'playing') return;
+      return sendFeedback(id);
+    });
+    state.queuedProgress = state.feedbackMutation = pending;
   }
 
   async function sendDeviceVolume() {
@@ -1072,12 +1094,23 @@
 
   function refreshFollowSource() {
     const record = state.followRecord;
-    if (state.followLeasePhase !== 'active') return;
-    state.client.refreshContext(record.sourcePlaybackContextId).catch((error) => {
+    if (state.followLeasePhase !== 'active' || state.followPoll) return;
+    const delivery = state.followDelivery;
+    const poll = state.client.refreshContext(record.sourcePlaybackContextId);
+    state.followPoll = poll;
+    poll.catch((error) => {
       if (state.followRecord !== record || state.followLeasePhase !== 'active') return;
       if (['not_found', 'context_closed'].includes(error.code)) {
         stopFollow('source closed').catch((failure) => showError(failure.message));
-      } else followSourceUnavailable('status unavailable');
+      } else {
+        // A transient poll failure is superseded by a newer canonical delivery.
+        // Protocol and authorization failures must still fence playback.
+        if (delivery !== state.followDelivery && !(error instanceof api.StrictProtocolError)
+          && (!error.code || error.code === 'unavailable')) return;
+        followSourceUnavailable('status unavailable');
+      }
+    }).finally(() => {
+      if (state.followPoll === poll) state.followPoll = null;
     });
   }
 
@@ -3042,14 +3075,7 @@
     setInterval(() => {
       if (state.client.state === 'ready') refreshBindings().catch(() => {});
     }, 10000);
-    setInterval(() => {
-      if (
-        state.client.state === 'ready'
-        && activeFeedbackContextId()
-        && !audio.paused
-        && state.playbackState === 'playing'
-      ) reportFeedback();
-    }, 1000);
+    setInterval(reportProgress, 1000);
   }
 
   start().catch((error) => showError(error.message));

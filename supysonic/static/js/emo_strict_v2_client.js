@@ -583,7 +583,22 @@
         const sample = { at: receivedAt, rtt, offset: serverTimeMs - (receivedAt - rtt / 2) };
         this.clockSamples.push(sample);
         this.clockSamples = this.clockSamples.slice(-5);
-        this.serverClockSample = { serverTimeMs: serverTimeMs + rtt / 2, monotonicMs: receivedAt };
+        // A queued ping can spend almost its entire RTT before reaching the
+        // server. Keep a recent precise anchor for position timestamps, but
+        // retain the raw sample above for the strict effective-at gate.
+        if (rtt > 100) {
+          // The pong only establishes bounds on the time at reception. Keep
+          // extrapolating on this connection while those bounds agree, even
+          // across a burst of slow pings. Do not refresh the anchor's age.
+          const anchor = this.serverClockSample;
+          if (anchor) {
+            const estimate = anchor.serverTimeMs + (receivedAt - anchor.monotonicMs);
+            if (estimate >= serverTimeMs && estimate <= serverTimeMs + rtt) return;
+          }
+          this.serverClockSample = { serverTimeMs, monotonicMs: receivedAt };
+        } else {
+          this.serverClockSample = { serverTimeMs: serverTimeMs + rtt / 2, monotonicMs: receivedAt };
+        }
         return;
       }
       if (this.clockSamples.length) return;

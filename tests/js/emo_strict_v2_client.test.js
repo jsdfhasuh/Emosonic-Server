@@ -116,11 +116,29 @@ test('effective-at clock uses current physical ping RTT and bounded fresh sample
   await ping(); assert.equal(client.isClockSynchronized(), true);
   assert.equal(client.serverNowMs(), 1780000000000 + now);
   await ping(102); assert.equal(client.isClockSynchronized(), false);
+  // A real pong after 1100 ms of outbound queuing must not move the
+  // playback sample into the future and block the next follow.start.
+  await ping(1100, 550);
+  assert.equal(client.serverNowMs(), 1780000000000 + now);
+  assert.equal(client.isClockSynchronized(), false);
+  await ping(1100, -550);
+  assert.equal(client.serverNowMs(), 1780000000000 + now);
+  assert.equal(client.isClockSynchronized(), false);
+  const anchor = client.serverClockSample;
+  for (let i = 0; i < 6; i += 1) {
+    now += 6880;
+    await ping(1120, 560);
+    assert.equal(client.serverClockSample, anchor);
+    assert.equal(client.serverNowMs(), 1780000000000 + now);
+    assert.equal(client.isClockSynchronized(), false);
+  }
   for (let i = 0; i < 6; i += 1) await ping();
   assert.equal(client.clockSamples.length, 5); assert.equal(client.isClockSynchronized(), true);
   await ping(20, 51); assert.equal(client.isClockSynchronized(), false);
   for (let i = 0; i < 5; i += 1) await ping();
   now += 15001; assert.equal(client.isClockSynchronized(), false);
+  await ping(220, 900);
+  assert.equal(client.serverNowMs(), 1780000000000 + now + 790);
   client._onDisconnect('new generation');
   assert.equal(client.clockSamples.length, 0); assert.equal(client.isClockSynchronized(), false);
 });
