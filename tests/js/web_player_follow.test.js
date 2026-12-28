@@ -254,6 +254,51 @@ test('a report between polls refreshes the actual source before the old sample e
   assert.equal(p.audio.paused, true);
 });
 
+test('progress received while loading the first mirror is not lost at the first expiry', async t => {
+  const p = await setup(t);
+  const initial = p.now() - 1042;
+  p.options.sourceFact = { positionSampledAtServerMs: initial, serverUpdatedAtMs: initial + 19, playbackRate: 1 };
+  const wait = deferred();
+  p.options.metaWait = wait;
+  await p.start();
+  await p.advance(30);
+  assert.equal(p.audio.paused, true);
+  const report = {
+    playbackContextId: 'source', sourceClientId: 'other', deviceSessionId: 'other-session',
+    origin: 'passive', trackId: 'd', state: 'playing', controlVersion: 3, appliedControlVersion: 3,
+    positionSampledAtServerMs: initial + 995, serverUpdatedAtMs: initial + 1024,
+    clientSeq: 3, positionMs: 2195, playbackRate: 1,
+  };
+  p.push('playback.update', report);
+  p.push('playback.update', { ...report, deviceSessionId: 'retired', positionMs: 30000 });
+  await p.advance(49);
+  wait.resolve();
+  await p.flush();
+  assert.equal(p.audio.paused, false);
+  assert.equal(p.audio.currentTime, 2.321);
+  const { playCalls, pauseCalls } = p.audio;
+  await p.advance(984 - 79);
+  assert.equal(p.audio.paused, false);
+  assert.equal(p.audio.playCalls, playCalls);
+  assert.equal(p.audio.pauseCalls, pauseCalls);
+  assert.equal(p.audio.currentTime, 2.321);
+  await p.advance(report.positionSampledAtServerMs + 2001 - p.now());
+  assert.equal(p.audio.paused, true);
+});
+
+test('joining on an old first snapshot catches up once without renewing a duplicate', async t => {
+  const p = await setup(t);
+  p.options.sourceFact = { positionSampledAtServerMs: p.now() - 1042, serverUpdatedAtMs: p.now() - 1023 };
+  await p.start();
+  const reads = () => p.requests('playback.context.status').filter(r => r.payload.playbackContextId === 'source').length;
+  assert.equal(reads(), 2);
+  await p.advance(958);
+  assert.equal(p.audio.paused, false);
+  await p.advance(1);
+  assert.equal(p.audio.paused, true);
+  assert.equal(reads(), 2);
+});
+
 test('only a confirmed playing source can drive a seek between status polls', async t => {
   const p = await setup(t);
   const report = clientSeq => p.push('playback.update', {

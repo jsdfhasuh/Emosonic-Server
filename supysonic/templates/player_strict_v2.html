@@ -1014,7 +1014,8 @@
       }
       audio.playbackRate = fact.playbackRate;
       if (audio.playbackRate !== fact.playbackRate) throw new Error('无法设置跟播倍速');
-      if (playing && audio.paused) {
+      const starting = playing && audio.paused;
+      if (starting) {
         state.followPlay = delivery;
         try {
           await audio.play();
@@ -1030,6 +1031,10 @@
       clearTimeout(state.followLoadTimer);
       state.followLoadTimer = null;
       state.playbackState = fact.state;
+      // Do not lose the first heartbeat while the mirror is decoding or starting.
+      // If we joined just after a report, check once before the next regular poll.
+      if (delivery.progress) followProgress(delivery.progress);
+      else if (starting && state.client.serverNowMs() - sampled >= 1000) refreshFollowSource();
     } catch (error) {
       if (!current()) return;
       showError(error.message);
@@ -1042,7 +1047,7 @@
     // Only advance an established, playing mirror from a newer canonical event.
     // Queue, authority and transport changes still require the full snapshot.
     const delivery = state.followDelivery;
-    if (state.followLeasePhase !== 'active' || !delivery?.current() || audio.paused) return;
+    if (state.followLeasePhase !== 'active' || !delivery?.current()) return;
     const { context, fact } = delivery;
     if (fact?.state !== 'playing' || update?.state !== 'playing' || update.origin !== 'passive'
       || update.playbackContextId !== state.followingContextId
@@ -1055,6 +1060,12 @@
       || !Number.isSafeInteger(update.serverUpdatedAtMs) || update.serverUpdatedAtMs <= fact.serverUpdatedAtMs
       || !Number.isSafeInteger(update.positionSampledAtServerMs)
       || update.positionSampledAtServerMs <= fact.positionSampledAtServerMs) return;
+    if (audio.paused || state.followPlay === delivery) {
+      if (state.followLoadTimer && (!delivery.progress || update.clientSeq > delivery.progress.clientSeq)) {
+        delivery.progress = update;
+      }
+      return;
+    }
     applyFollowStatus(context, [{ ...update, clientId: update.sourceClientId }])
       .catch((error) => showError(error.message));
   }
