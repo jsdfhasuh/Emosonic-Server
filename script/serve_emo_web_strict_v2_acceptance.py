@@ -27,7 +27,7 @@ from flask import abort, jsonify, request
 from werkzeug.wrappers import Request, Response
 
 from supysonic.db import (
-    Album, AlbumArtist, AlbumReviewTask, Artist, Folder, Playlist, Track,
+    Album, AlbumArtist, AlbumReviewTask, Artist, Folder, Image, Playlist, Track,
     TrackArtist, TrackMetadata, User, close_connection,
 )
 from supysonic.emo.ws_store import (
@@ -120,6 +120,9 @@ def _seed_discovery(state_dir: Path) -> None:
         album = Album.create(name=title, artist=artist)
         AlbumArtist.create(album_id=album, artist_id=artist, position=1)
         if index == 0:
+            cover = state_dir / "media" / "review-cover.jpg"
+            shutil.copyfile(ROOT / "tests" / "assets" / "cover.jpg", cover)
+            Image.create(path=str(cover), image_type="album", related_id=str(album.id))
             AlbumReviewTask.create(
                 album=album, task_type="metadata_review", status="pending", reason="missing_year",
                 snapshot_json=json.dumps({"album_name": title, "artist_name": artist.name,
