@@ -953,6 +953,11 @@
     const fact = devices?.find((item) => item.clientId === context.authorityClientId
       && item.deviceSessionId === context.authorityDeviceSessionId
       && item.appliedControlVersion === context.controlVersion);
+    // An older poll may arrive after a newer server-confirmed progress event.
+    const previous = state.followDelivery?.fact;
+    if (!idle && previous && previous.clientId === fact?.clientId && previous.deviceSessionId === fact.deviceSessionId
+      && previous.appliedControlVersion === fact.appliedControlVersion
+      && previous.serverUpdatedAtMs > fact.serverUpdatedAtMs) return;
     const now = state.client.serverNowMs();
     const playing = fact?.state === 'playing';
     const sampled = Math.min(fact?.serverUpdatedAtMs, fact?.positionSampledAtServerMs);
@@ -965,10 +970,6 @@
       followSourceUnavailable('source stale');
       return;
     }
-    const previous = state.followDelivery?.fact;
-    if (previous && previous.clientId === fact?.clientId && previous.deviceSessionId === fact.deviceSessionId
-      && previous.appliedControlVersion === fact.appliedControlVersion
-      && previous.serverUpdatedAtMs > fact.serverUpdatedAtMs) return;
     clearTimeout(state.followRecoveryTimer);
     state.followRecoveryTimer = null;
     text('strict-follow-state', `following ${state.followingContextId}`);
@@ -1034,6 +1035,28 @@
       showError(error.message);
       await stopFollow('media failed');
     }
+  }
+
+  function followProgress(update) {
+    // The source reports every second, independently of our 1 s fallback poll.
+    // Only advance an established, playing mirror from a newer canonical event.
+    // Queue, authority and transport changes still require the full snapshot.
+    const delivery = state.followDelivery;
+    if (state.followLeasePhase !== 'active' || !delivery?.current() || audio.paused) return;
+    const { context, fact } = delivery;
+    if (fact?.state !== 'playing' || update?.state !== 'playing' || update.origin !== 'passive'
+      || update.playbackContextId !== state.followingContextId
+      || update.sourceClientId !== context.authorityClientId
+      || update.deviceSessionId !== context.authorityDeviceSessionId
+      || update.trackId !== fact.trackId || update.controlVersion !== context.controlVersion
+      || update.appliedControlVersion !== context.controlVersion
+      || state.client.cursor(state.followingContextId)?.controlVersion !== context.controlVersion
+      || !Number.isSafeInteger(update.clientSeq) || update.clientSeq <= fact.clientSeq
+      || !Number.isSafeInteger(update.serverUpdatedAtMs) || update.serverUpdatedAtMs <= fact.serverUpdatedAtMs
+      || !Number.isSafeInteger(update.positionSampledAtServerMs)
+      || update.positionSampledAtServerMs <= fact.positionSampledAtServerMs) return;
+    applyFollowStatus(context, [{ ...update, clientId: update.sourceClientId }])
+      .catch((error) => showError(error.message));
   }
 
   function refreshFollowSource() {
@@ -2403,6 +2426,8 @@
       refreshBindings().catch((error) => showError(error.message));
     } else if (action === 'playback.context.bindings.changed' && localAuthority(message.payload)) {
       checkSourceBinding().catch((error) => showError(error.message));
+    } else if (action === 'playback.update') {
+      followProgress(message.payload);
     } else if (action === 'playback.context.status') {
       const context = message.payload.playbackContext;
       if (state.handoffNeedsRecovery || state.handoffRecovery || state.handoffClosing) return;

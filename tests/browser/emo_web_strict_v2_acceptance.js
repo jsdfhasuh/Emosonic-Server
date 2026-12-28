@@ -756,6 +756,10 @@ async function run() {
     const followStartPosition = await playerTwo.evaluate(() => {
       const audioElement = document.querySelector('#strict-player-audio');
       window.__emoFollowSeekEvents = [];
+      window.__emoFollowPauseEvents = [];
+      audioElement.addEventListener('pause', () => {
+        window.__emoFollowPauseEvents.push(audioElement.currentTime);
+      });
       audioElement.addEventListener('seeking', () => {
         window.__emoFollowSeekEvents.push(audioElement.currentTime);
       });
@@ -768,12 +772,14 @@ async function run() {
       ready: document.querySelector('#strict-player-audio').readyState,
       follow: window.__emoStrictV2Acceptance.snapshot(),
       seekEvents: window.__emoFollowSeekEvents.slice(),
+      pauseEvents: window.__emoFollowPauseEvents.slice(),
     }));
     assert.ok(followTrace.currentTime > followStartPosition + 8, JSON.stringify({
       followStartPosition,
       followTrace,
     }));
     assert.deepEqual(followTrace.seekEvents, []);
+    assert.deepEqual(followTrace.pauseEvents, []);
     assert.equal(followTrace.follow.followingContextId, sourceContextId);
     assert.equal(followTrace.follow.followLeasePhase, 'active');
     assert.equal(followTrace.paused, false);

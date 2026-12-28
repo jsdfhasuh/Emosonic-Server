@@ -439,6 +439,45 @@ async function verifySelectionBoundaries(control,player,second,otherHome) {
   log({explicitSelectionPreserved:true,newSessionRequiresSelection:true});
 }
 
+async function verifyBilingualNotices(browser) {
+  const page = await account(browser,'alice','Alic3');
+  const check = async (zh,en) => {
+    const alert = page.locator('main .alert[role=alert]');
+    assert.deepEqual(await alert.allInnerTexts(),[zh]);
+    for (const [language,expected] of [['en',en],['zh',zh]]) {
+      await page.locator('.account-bar [data-bs-toggle=dropdown]').click();
+      await page.locator('[data-language-toggle='+language+']').click();
+      await page.keyboard.press('Escape');
+      assert.deepEqual(await alert.allInnerTexts(),[expected]);
+    }
+  };
+  await page.goto(base+'/playlist');
+  const input = page.locator('main input[name=name]');
+  const submit = async name => {
+    await input.fill(name);
+    await Promise.all([page.waitForNavigation(),input.press('Enter')]);
+  };
+  await submit('   ');
+  await check('请填写有效的歌单名称。','Missing or invalid playlist name.');
+  const name = 'Temporary notice test';
+  await submit(name);
+  const edit = page.locator('main details summary');
+  await edit.click();
+  await submit('   ');
+  await check('请填写有效的歌单名称。','Missing or invalid playlist name');
+  await edit.click();
+  assert.equal(await input.inputValue(),name);
+  await page.locator('button[data-bs-target="#confirm-delete"]').click();
+  await Promise.all([page.waitForNavigation(),page.locator('#confirm-delete.show .btn-danger').click()]);
+  await check('歌单已删除。','Playlist deleted');
+  assert.equal(await page.locator('a.song-copy').filter({hasText:name}).count(),0);
+  await page.goto(base+'/folder');
+  await check('后台服务不可用，无法在网页上扫描曲库。请使用命令行扫描。',
+    "The daemon is unavailable, can't scan from the web interface, use the CLI to do so.");
+  await page.context().close();
+  log({bilingualPlaylistAndDaemonNotices:true});
+}
+
 async function verifyChineseForms(page) {
   const submit = async (button,expected) => {
     await Promise.all([page.waitForNavigation({waitUntil:'load'}),button.click()]);
@@ -893,6 +932,7 @@ async function run(browser) {
   assert.ok(await direct.locator('audio').evaluate(audio=>audio.paused && !audio.getAttribute('src')));
   log({resumeWithoutEnqueue:true,accountChangeRevoked:true});
   for (const locale of ['zh-CN','en-US']) await verifySelectionAndAccountMessages(browser,locale);
+  await verifyBilingualNotices(browser);
   assert.deepEqual(errors,[]);
   assert.deepEqual(external,[]);
   log({passed:true});

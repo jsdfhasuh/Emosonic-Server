@@ -213,6 +213,97 @@ test('missing new playing samples expire but fresh pause cancels recovery', asyn
   assert.deepEqual(p.stopSnapshots, [['b', true, 3.15, 1.25]]);
 });
 
+test('a report between polls refreshes the actual source before the old sample expires', async t => {
+  const p = await setup(t);
+  const initial = p.now() - 936;
+  p.options.sourceFact = { positionSampledAtServerMs: initial, playbackRate: 1 };
+  await p.start();
+  const { playCalls, pauseCalls } = p.audio;
+  const report = { playbackContextId: 'source', sourceClientId: 'other', deviceSessionId: 'other-session',
+    origin: 'passive', trackId: 'd', state: 'playing', controlVersion: 3, appliedControlVersion: 3 };
+  const reads = () => p.requests('playback.context.status').filter(r => r.payload.playbackContextId === 'source').length;
+  assert.equal(reads(), 1);
+  await p.advance(120);
+  p.audio.currentTime = 2.256;
+  p.options.sourceFact = { positionSampledAtServerMs: initial + 1000, serverUpdatedAtMs: p.now(),
+    playbackRate: 1, positionMs: 2200, clientSeq: 3 };
+  const progress = { ...report, ...p.options.sourceFact };
+  for (const mismatch of [{ deviceSessionId: 'retired' }, { playbackContextId: 'another' },
+    { sourceClientId: 'another' }, { controlVersion: 4 }, { appliedControlVersion: 2 },
+    { clientSeq: 2 }, { trackId: 'c' }, { origin: 'remoteCommand' }]) {
+    p.push('playback.update', { ...progress, positionMs: 30000, ...mismatch });
+  }
+  await p.flush();
+  assert.equal(p.audio.currentTime, 2.256);
+  assert.equal(reads(), 1);
+  p.push('playback.update', progress);
+  await p.flush();
+  // The next polling reply used to arrive 46 ms after this sample's deadline.
+  await p.advance(1111 - 120);
+  await p.pushFact({ positionSampledAtServerMs: initial, serverUpdatedAtMs: initial + 20 });
+  assert.equal(reads(), 1);
+  assert.equal(p.audio.paused, false);
+  assert.equal(p.audio.pauseCalls, pauseCalls);
+  assert.equal(p.audio.playCalls, playCalls);
+  assert.equal(p.audio.currentTime, 2.256);
+  assert.equal(p.snapshot().followLeasePhase, 'active');
+  assert.equal(p.updates(), p.updateCount);
+  await p.advance(p.options.sourceFact.positionSampledAtServerMs + 2000 - p.now());
+  assert.equal(p.audio.paused, false);
+  await p.advance(1);
+  assert.equal(p.audio.paused, true);
+});
+
+test('only a confirmed playing source can drive a seek between status polls', async t => {
+  const p = await setup(t);
+  const report = clientSeq => p.push('playback.update', {
+    playbackContextId: 'source', sourceClientId: 'other', deviceSessionId: 'other-session',
+    origin: 'passive', trackId: 'd', state: 'playing', controlVersion: 3, appliedControlVersion: 3,
+    positionSampledAtServerMs: p.now(), serverUpdatedAtMs: p.now(), playbackRate: 1, positionMs: 30000, clientSeq,
+  });
+  await p.start();
+  report(3);
+  await p.flush();
+  assert.equal(p.audio.currentTime, 30);
+  assert.equal(p.audio.paused, false);
+  await p.advance(500);
+  await p.pushFact({ state: 'paused', positionMs: 31000, clientSeq: 4 });
+  report(5);
+  await p.flush();
+  assert.equal(p.audio.currentTime, 31);
+  assert.equal(p.audio.paused, true);
+  assert.equal(p.snapshot().followLeasePhase, 'active');
+  await p.stop();
+  report(6);
+  await p.flush();
+  assert.equal(p.snapshot().followingContextId, null);
+  assert.equal(p.audio.dataset.trackId, 'b');
+});
+
+test('replayed or incomplete events cannot renew an old sample or resume a stale mirror', async t => {
+  const p = await setup(t);
+  await p.start();
+  const sampled = p.now() - 700;
+  await p.advance(1000);
+  const progress = {
+    playbackContextId: 'source', sourceClientId: 'other', deviceSessionId: 'other-session',
+    origin: 'passive', trackId: 'd', state: 'playing', playbackRate: 1, positionMs: 30000,
+    controlVersion: 3, appliedControlVersion: 3, clientSeq: 3,
+    positionSampledAtServerMs: p.now(), serverUpdatedAtMs: p.now(),
+  };
+  p.push('playback.update', { ...progress, positionSampledAtServerMs: sampled });
+  p.push('playback.update', { ...progress, serverUpdatedAtMs: sampled });
+  p.push('playback.update', { ...progress, controlVersion: undefined });
+  await p.flush();
+  assert.equal(p.audio.currentTime, 2.25);
+  await p.advance(301);
+  assert.equal(p.audio.paused, true);
+  p.push('playback.update', progress);
+  await p.flush();
+  assert.equal(p.audio.currentTime, 2.25);
+  assert.equal(p.audio.paused, true);
+});
+
 test('media failure restores the original task and releases only after successful restoration', async t => {
   const p = await setup(t);
   p.options.mediaFailure = true;
