@@ -3376,22 +3376,56 @@ def _strict_playback_update_canonical(
 
 
 def _broadcast_source_samples(
-    previous: dict, broadcast_id: str, resuming: bool, registered_ms: int,
-    payload: dict, fingerprint: str, now_ms: int,
+    previous: dict, broadcast_id: Optional[str], resuming: bool, registered_ms: int,
+    payload: dict, fingerprint: str, now_ms: int, *, current_target: bool,
 ) -> dict:
-    # Sequence numbers restart on reconnect. Keep only the fingerprints in
-    # the clock tolerance window, so a small correction or an equal timestamp
-    # is distinguishable from an actual replay on the resumed connection.
+    # The device can start a group in the middle of a playback session.
+    # Retain the short sample history across that boundary, but never carry
+    # the old group's recovery status to a new group or to solo playback.
     window = previous.get("_broadcastSamples", {})
-    if window.get("broadcastId") != broadcast_id:
-        window = {}
+    prior = window.get("prior", {})
     recent = window.get("recent", {})
+    same_group = broadcast_id is not None and window.get("broadcastId") == broadcast_id
+    resumed = resuming or (same_group and window.get("resumed", False))
+    if window.get("broadcastId") != broadcast_id:
+        prior = {**prior, **recent}
+        recent = {}
     latest = max(registered_ms, window.get("latestMs", 0))
     sampled = payload["positionSampledAtServerMs"]
     passive = payload["origin"] == "passive"
-    cutoff = max(latest - 100, now_ms - 2000)
-    if passive and (resuming or window.get("resumed")) and (
-        sampled < cutoff or fingerprint in recent
+
+    # A pre-upgrade row has the last request but no complete history. For
+    # sequence numbers reused from that connection, require a new baseline
+    # (a sequence restart or a sample made after registration). Once resumed,
+    # older unproven samples cannot precede that baseline even within skew.
+    legacy = window.get("legacy")
+    last = previous.get("_canonicalUpdate") or {}
+    if "prior" not in window and last and previous.get("_requestFingerprint"):
+        prior[previous["_requestFingerprint"]] = last["positionSampledAtServerMs"]
+        # The final sequence is known exactly by its fingerprint. Only the
+        # earlier numbers are ambiguous when reused by the new connection.
+        if last["clientSeq"] > 1:
+            legacy = {"through": last["clientSeq"] - 1, "beforeMs": registered_ms}
+    if legacy and resuming:
+        legacy["beforeMs"] = max(legacy["beforeMs"], registered_ms)
+    ambiguous = (
+        legacy and payload["clientSeq"] <= legacy["through"]
+        and sampled < legacy["beforeMs"]
+        and not (resuming and payload["clientSeq"] == 1)
+    )
+    # Paused and stopped positions do not advance in transit. Only a
+    # non-regressing observation of this connection's confirmed item can
+    # settle late. Never use this exception to resume or project playback.
+    stationary = (
+        not resuming and current_target and sampled >= latest
+        and last.get("state") == "playing"
+        and last.get("trackId") == payload.get("trackId")
+        and last.get("appliedControlVersion") == payload.get("appliedControlVersion")
+        and payload["state"] in ("paused", "stopped")
+    )
+    if passive and resumed and (
+        sampled < latest - 100 or fingerprint in recent or fingerprint in prior
+        or ambiguous or (sampled < now_ms - 2000 and not stationary)
     ):
         raise PlaybackControlTransactionConflictError(
             "Source resume position sample is not fresh" if resuming
@@ -3401,12 +3435,18 @@ def _broadcast_source_samples(
     if passive:
         latest = max(latest, min(sampled, now_ms + 50))
         recent[fingerprint] = sampled
-        cutoff = max(cutoff, latest - 100)
+    # Keep the history bounded even if a device's sample clock stalls. The
+    # current observation is still available in the canonical device record.
+    cutoff = max(latest - 100, now_ms - 2000)
+    if legacy and resuming:
+        legacy["beforeMs"] = min(registered_ms, sampled)
     return {
         "broadcastId": broadcast_id,
-        "resumed": resuming or window.get("resumed", False),
+        "resumed": resumed,
         "latestMs": latest,
         "recent": {key: at for key, at in recent.items() if at >= cutoff},
+        "prior": {key: at for key, at in prior.items() if at >= cutoff},
+        "legacy": legacy if legacy and legacy["beforeMs"] >= cutoff else None,
     }
 
 
@@ -3861,12 +3901,12 @@ def applyStrictPlaybackUpdate(
                 if existing is not None and existing.playback_json
                 else {}
             )
-            same_scope = bool(
+            same_device = bool(
                 existing is not None
                 and existing.context_epoch == record.epoch
                 and existing.device_session_id == device_session_id
-                and existing_json.get("_connectionNonce") == connection_nonce
             )
+            same_scope = same_device and existing_json.get("_connectionNonce") == connection_nonce
             settled_client_seq = existing_json.get(
                 "_settledClientSeq",
                 existing.client_seq if existing is not None else 0,
@@ -3946,10 +3986,15 @@ def applyStrictPlaybackUpdate(
                         "Source resume position sample is not fresh"
                     )
             broadcast_samples = None
-            if source_broadcast_id is not None:
+            if registered_at_ms is not None:
                 broadcast_samples = _broadcast_source_samples(
-                    existing_json, source_broadcast_id, bool(waiting_broadcast),
+                    existing_json if same_device else {}, source_broadcast_id, bool(waiting_broadcast),
                     registered_at_ms, payload, request_fingerprint, server_updated_at_ms,
+                    current_target=(
+                        same_scope and record.track_id is not None
+                        and payload.get("trackId") == record.track_id
+                        and payload.get("appliedControlVersion") == record.control_version
+                    ),
                 )
             if staged_queue and payload["origin"] == "passive":
                 if payload.get("trackId") != record.track_id:
