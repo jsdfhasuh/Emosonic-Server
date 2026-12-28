@@ -3375,6 +3375,41 @@ def _strict_playback_update_canonical(
     return canonical
 
 
+def _broadcast_source_samples(
+    previous: dict, broadcast_id: str, resuming: bool, registered_ms: int,
+    payload: dict, fingerprint: str, now_ms: int,
+) -> dict:
+    # Sequence numbers restart on reconnect. Keep only the fingerprints in
+    # the clock tolerance window, so a small correction or an equal timestamp
+    # is distinguishable from an actual replay on the resumed connection.
+    window = previous.get("_broadcastSamples", {})
+    if window.get("broadcastId") != broadcast_id:
+        window = {}
+    recent = window.get("recent", {})
+    latest = max(registered_ms, window.get("latestMs", 0))
+    sampled = payload["positionSampledAtServerMs"]
+    passive = payload["origin"] == "passive"
+    cutoff = max(latest - 100, now_ms - 2000)
+    if passive and (resuming or window.get("resumed")) and (
+        sampled < cutoff or fingerprint in recent
+    ):
+        raise PlaybackControlTransactionConflictError(
+            "Source resume position sample is not fresh" if resuming
+            else "Source playback position sample is not fresh"
+        )
+
+    if passive:
+        latest = max(latest, min(sampled, now_ms + 50))
+        recent[fingerprint] = sampled
+        cutoff = max(cutoff, latest - 100)
+    return {
+        "broadcastId": broadcast_id,
+        "resumed": resuming or window.get("resumed", False),
+        "latestMs": latest,
+        "recent": {key: at for key, at in recent.items() if at >= cutoff},
+    }
+
+
 def _save_strict_device_state_record(
     record,
     existing,
@@ -3384,8 +3419,11 @@ def _save_strict_device_state_record(
     connection_nonce,
     request_fingerprint,
     canonical_update,
+    broadcast_samples=None,
 ):
     playback_json = dict(canonical_update)
+    if broadcast_samples is not None:
+        playback_json["_broadcastSamples"] = broadcast_samples
     playback_json.update(
         {
             "_connectionNonce": connection_nonce,
@@ -3787,6 +3825,7 @@ def applyStrictPlaybackUpdate(
     require_execution_eligible=False,
     waiting_broadcast=None,
     registered_at_ms=None,
+    source_broadcast_id=None,
 ):
     payload = dict(payload)
     payload.setdefault("positionSampledAtServerMs", 0)
@@ -3906,6 +3945,12 @@ def applyStrictPlaybackUpdate(
                     raise PlaybackControlTransactionConflictError(
                         "Source resume position sample is not fresh"
                     )
+            broadcast_samples = None
+            if source_broadcast_id is not None:
+                broadcast_samples = _broadcast_source_samples(
+                    existing_json, source_broadcast_id, bool(waiting_broadcast),
+                    registered_at_ms, payload, request_fingerprint, server_updated_at_ms,
+                )
             if staged_queue and payload["origin"] == "passive":
                 if payload.get("trackId") != record.track_id:
                     raise PlaybackControlTransactionConflictError(
@@ -4352,6 +4397,7 @@ def applyStrictPlaybackUpdate(
                 connection_nonce,
                 request_fingerprint,
                 canonical,
+                broadcast_samples,
             )
             result = {
                 "playbackContext": _playback_context_payload(record),
@@ -7670,6 +7716,7 @@ def _handoff_lock_keys(records):
 
 def _device_playback_state_payload(record):
     payload = json.loads(record.playback_json) if record.playback_json else {}
+    payload.pop("_broadcastSamples", None)
     _strip_transient_playback_fields(payload)
     payload.update(
         {

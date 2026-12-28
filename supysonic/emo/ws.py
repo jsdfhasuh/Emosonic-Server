@@ -8428,6 +8428,9 @@ def _handle_strict_v2_playback_update(
                         payload,
                         server_time_ms,
                         registered_at_ms=int(current_client["connectedAt"] * 1000),
+                        source_broadcast_id=(
+                            persisted_broadcast["broadcastId"] if persisted_broadcast else None
+                        ),
                         post_mutation_hook=(
                             projection_hook if persisted_broadcast else None
                         ),
