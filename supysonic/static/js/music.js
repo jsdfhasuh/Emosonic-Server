@@ -34,6 +34,17 @@
   }
   const stopped = () => t('The selection changed. Refresh and choose again.','内容或账号已变化，请刷新后重选。');
   const unknown = () => t('Result unknown. Check the original player.','结果待核对，请查看原播放器。');
+  const invalidTracks = () => t('Invalid track information. Choose again.','曲目信息无效，请重新选择。');
+  class InvalidTracksError extends Error {}
+  function validateTracks(tracks) {
+    if (!Array.isArray(tracks) || !tracks.length) throw new InvalidTracksError(invalidTracks());
+    for (const track of tracks) {
+      if (typeof track?.id !== 'string' || !track.id.trim()
+          || typeof track.streamUrl !== 'string' || !track.streamUrl.trim()) {
+        throw new InvalidTracksError(invalidTracks());
+      }
+    }
+  }
   function invalidate() {
     if (invalid) return;
     invalid = true;
@@ -74,7 +85,7 @@
     if (!single && (payload.key !== key || (revision && revision !== payload.revision))) throw new Error(stopped());
     const tracks = single ? [payload[key]] : payload.tracks;
     if (!Array.isArray(tracks)) throw new Error(failed);
-    if (!tracks.length || tracks.some(track => !track?.id || !track.streamUrl)) throw new Error(stopped());
+    validateTracks(tracks);
     return tracks;
   }
   function clearCandidate() {
@@ -99,7 +110,7 @@
     const req = requests.get(id);
     if (!req) return;
     requests.delete(id);
-    if (result.error) notice(result.error, null, true);
+    if (result.error) notice(result.invalidTracks ? invalidTracks() : result.error, null, true);
     else if (result.blocked) notice(t('Queued. Press Play in the player.','已入队，请在播放器点击播放。'), null, true);
     else notice(result.queued ? t('Added to the web queue','已加入网页队列') : t('Playing in the web player','网页正在播放'));
   }
@@ -115,7 +126,7 @@
       if (!ready() || !local.current(guard)) throw new Error(stopped());
       result = await local.commit(tracks, intent.kind.startsWith('enqueue'), guard);
     } catch (error) {
-      result = {error:error.message};
+      result = {error:error.message,invalidTracks:error instanceof InvalidTracksError};
       notice(result.error, null, true);
     }
     if (intent.from === page) finish(intent.requestId,result);
@@ -285,7 +296,7 @@
     renderSummary();
     window.dispatchEvent(new CustomEvent('emosonic:devices',{detail:{devices,groups,stale}}));
   }
-  window.emoMusic = {read,resolve,dispatch,controlUrl,notice,refresh,art,stateName,deviceLabel,
+  window.emoMusic = {read,resolve,validateTracks,dispatch,controlUrl,notice,refresh,art,stateName,deviceLabel,
     orderedTarget: () => !invalid && owner?.until > Date.now() ? owner.proof : null};
   setInterval(refresh,byId('strict-control-root') ? 5000 : 30000);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) {refresh(); probe();} });

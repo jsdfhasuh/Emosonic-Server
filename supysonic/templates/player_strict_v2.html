@@ -2591,8 +2591,9 @@
 
   function submitTracks(tracks, append, guard = captureTarget(), selected = 0) {
     return runQueueMutation(() => {
-      if (!currentTarget(guard) || !tracks.length || !tracks[selected]
-        || tracks.some(track => !track.id || !track.streamUrl)) throw new Error(i18nText('Cannot play this selection.','当前选择不可播放。'));
+      if (!currentTarget(guard)) throw new Error(i18nText('Cannot play this selection.','当前选择不可播放。'));
+      window.emoMusic.validateTracks(tracks);
+      if (!tracks[selected]) throw new Error(i18nText('Cannot play this selection.','当前选择不可播放。'));
       const ids = Array.from(new Set([...(append ? state.queue : []), ...tracks.map(t => t.id)]));
       if (ids.length > 1000) throw new Error(i18nText('Queue limited to 1000 tracks.','队列上限为 1000 首。'));
       if (append && ids.length === state.queue.length) throw new Error(i18nText('Already queued.','已在播放队列中。'));

@@ -11,8 +11,8 @@ const base = 'http://127.0.0.1:' + port;
 const errors = [], external = [], generated = [];
 const log = value => console.log(JSON.stringify(value));
 
-async function account(browser, user, password) {
-  const context = await browser.newContext({locale:'zh-CN',colorScheme:'dark', viewport:{width:1440,height:900}});
+async function account(browser, user, password, locale='zh-CN') {
+  const context = await browser.newContext({locale,colorScheme:'dark', viewport:{width:1440,height:900}});
   context.setDefaultTimeout(12000);
   context.on('page',page => page.on('pageerror',e => {errors.push(e.message);log(e.stack);}));
   await context.route('**/*', async route => {
@@ -253,6 +253,83 @@ async function verifyTrackReadFailures(home,player,smart) {
     catch (error) { return error.name; }
   }),'AbortError');
   log({trackReadErrors:reads,originalQueuePreserved:true,cancellationPreserved:true});
+}
+
+async function verifySelectionAndAccountMessages(browser, locale) {
+  const zh = locale==='zh-CN';
+  const home = await account(browser,'listener','Listen1',locale);
+  const messages = () => home.locator('main .alert[role=alert]').allInnerTexts();
+  assert.deepEqual(await messages(),[zh?'已登录。':'Logged in!']);
+  const smart = home.locator('[data-play=playSmartCard][data-key=night]').first();
+  const [player] = await Promise.all([home.waitForEvent('popup'),smart.click()]);
+  await player.waitForFunction(()=>document.querySelectorAll('#strict-player-queue li').length>1);
+  await home.waitForFunction(()=>document.querySelector('#music-notice').textContent.trim());
+  if (await player.locator('#strict-play').isVisible()) await player.locator('#strict-play').click();
+  await player.locator('#strict-next').click();
+  await player.waitForFunction(()=>emoPlayer.capture().index===1 && document.querySelector('audio').currentTime>.4
+    && !document.querySelector('audio').paused);
+
+  let writes = 0;
+  player.on('request',req=>{
+    if (req.method()==='POST' && new URL(req.url()).pathname==='/emo/ws/') {
+      writes += (req.postData()?.match(/"action":"queue\.context\.sync"/g) || []).length;
+    }
+  });
+  const before = await player.evaluate(()=>{
+    const audio = document.querySelector('audio');
+    window.selectionLoads = 0;
+    audio.addEventListener('loadstart',()=>window.selectionLoads++);
+    return {capture:emoPlayer.capture(),url:audio.currentSrc,title:document.querySelector('#strict-now-playing').textContent};
+  });
+  const retry = zh ? /重新选择/ : /choose again/i;
+  for (const change of [{streamUrl:true},{id:123}]) {
+    await player.route('**/player/smart-cards/night',async route=>{
+      const response = await route.fetch();
+      const data = await response.json();
+      Object.assign(data.tracks[0],change);
+      await route.fulfill({response,json:data});
+    },{times:1});
+    await home.bringToFront();
+    await smart.click();
+    await home.locator('#music-notice button').waitFor();
+    for (const page of [home,player]) {
+      assert.match(await page.locator('#music-notice').innerText(),retry);
+      await page.locator('#music-notice button').click();
+    }
+  }
+  // The direct commit path must validate the last entry before caching even the first.
+  const {tracks} = await (await home.context().request.get(base+'/player/smart-cards/night')).json();
+  for (const change of [{streamUrl:'  '},{id:'  '},{streamUrl:true},{id:123}]) {
+    const rejected = await player.evaluate(async rows=>{
+      try { await emoPlayer.commit(rows,false); }
+      catch (error) { return error.message; }
+    },[{...tracks[1],title:'Unexpected metadata write'},{...tracks[0],...change}]);
+    assert.match(rejected,retry);
+  }
+  await player.evaluate(()=>emoPlayer.render());
+  assert.deepEqual(await player.evaluate(()=>emoPlayer.capture()),before.capture);
+  assert.equal(await player.locator('#strict-now-playing').textContent(),before.title);
+  const audio = player.locator('audio');
+  const position = await audio.evaluate(a=>a.currentTime);
+  await player.waitForFunction(t=>document.querySelector('audio').currentTime>t+.3,position);
+  assert.deepEqual(await audio.evaluate(a=>[a.currentSrc,a.paused,a.error?.code,selectionLoads]),[before.url,false,undefined,0]);
+  assert.equal(writes,0);
+  await smart.click();
+  await player.waitForFunction(rev=>emoPlayer.capture().index===0 && emoPlayer.capture().queue===rev+1
+    && !document.querySelector('audio').paused && document.querySelector('audio').currentTime>0,before.capture.queue);
+  assert.equal(writes,1);
+  await player.close();
+
+  await home.locator('.account-bar [data-bs-toggle=dropdown]').click();
+  await home.locator('.account-bar form button').click();
+  await home.waitForURL(base+'/user/login**');
+  assert.deepEqual(await messages(),[zh?'已退出登录。':'Logged out!']);
+  await home.setViewportSize({width:390,height:844});
+  await home.goto(base+'/user/register');
+  await Promise.all([home.waitForNavigation(),home.locator('main form button[type=submit]').first().click()]);
+  assert.deepEqual(await messages(),zh?['请填写用户名。','请填写密码。']:['The name is required.','Please provide a password.']);
+  await home.context().close();
+  log({locale,invalidSelectionNoWrite:true,validRetryWrites:writes,accountFeedback:true});
 }
 
 async function verifyHandoffConfirmation(control,player,playerId,otherId) {
@@ -815,6 +892,7 @@ async function run(browser) {
   await direct.waitForFunction(()=>document.querySelector('#strict-player-root').inert);
   assert.ok(await direct.locator('audio').evaluate(audio=>audio.paused && !audio.getAttribute('src')));
   log({resumeWithoutEnqueue:true,accountChangeRevoked:true});
+  for (const locale of ['zh-CN','en-US']) await verifySelectionAndAccountMessages(browser,locale);
   assert.deepEqual(errors,[]);
   assert.deepEqual(external,[]);
   log({passed:true});
