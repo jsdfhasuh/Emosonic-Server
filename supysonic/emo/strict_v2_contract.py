@@ -463,6 +463,11 @@ def _validate_field(
         raise StrictRequestValidationError("No validator exists for %s" % field_name)
 
 
+def _valid_failed_revision_order(previous: int, failed: int, code: str) -> bool:
+    # The store additionally checks the exact pending resync and its nonce.
+    return previous < failed or (previous == failed and code == "effective_at_missed")
+
+
 def _validate_action_combinations(action: str, payload: Dict[str, object]) -> None:
     if (action == "device.register" and "handoffRestoreVersion" in payload
             and "player" not in payload["roles"]):
@@ -651,13 +656,13 @@ def _validate_action_combinations(action: str, payload: Dict[str, object]) -> No
         else:
             missing = failed_fields - shape_fields
             forbidden = shape_fields - failed_fields - {"errorMessage"}
-            if (
-                not missing
-                and payload["lastAppliedBroadcastRevision"]
-                >= payload["failedBroadcastRevision"]
+            if not missing and not _valid_failed_revision_order(
+                payload["lastAppliedBroadcastRevision"],
+                payload["failedBroadcastRevision"],
+                payload["errorCode"],
             ):
                 raise StrictRequestValidationError(
-                    "lastAppliedBroadcastRevision must be below failedBroadcastRevision"
+                    "Invalid lastAppliedBroadcastRevision for failed delivery"
                 )
             if payload.get("errorCode") not in _BROADCAST_FEEDBACK_ERROR_CODES:
                 raise StrictRequestValidationError(
@@ -1675,7 +1680,7 @@ def _validate_broadcast_feedback_output(payload: object) -> None:
                 feedback["lastAppliedBroadcastRevision"],
                 "broadcast.feedback lastAppliedBroadcastRevision",
             )
-            if last_applied >= failed_revision:
+            if not _valid_failed_revision_order(last_applied, failed_revision, feedback["errorCode"]):
                 _output_error(
                     "broadcast.feedback lastAppliedBroadcastRevision is invalid"
                 )

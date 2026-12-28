@@ -3375,6 +3375,95 @@ def _strict_playback_update_canonical(
     return canonical
 
 
+_MAX_PLAYBACK_SAMPLE_LEAD_MS = 1000
+
+
+def _broadcast_source_samples(
+    previous: dict, broadcast_id: Optional[str], resuming: bool, registered_ms: int,
+    payload: dict, fingerprint: str, now_ms: int, *, current_target: bool,
+) -> dict:
+    # The device can start a group in the middle of a playback session.
+    # Retain the short sample history across that boundary, but never carry
+    # the old group's recovery status to a new group or to solo playback.
+    window = previous.get("_broadcastSamples", {})
+    prior = window.get("prior", {})
+    recent = window.get("recent", {})
+    same_group = broadcast_id is not None and window.get("broadcastId") == broadcast_id
+    resumed = resuming or (same_group and window.get("resumed", False))
+    if window.get("broadcastId") != broadcast_id:
+        prior = {**prior, **recent}
+        recent = {}
+    latest = max(registered_ms, window.get("latestMs", 0))
+    sampled = payload["positionSampledAtServerMs"]
+    passive = payload["origin"] == "passive"
+
+    # clientSeq is scoped to a connection. Even a final sequence of 1
+    # cannot bound the missing reports of a previous connection.
+    legacy = window.get("legacy")
+    last = previous.get("_canonicalUpdate") or {}
+    missing_history = "prior" not in window and last and previous.get("_requestFingerprint")
+    if missing_history:
+        prior[previous["_requestFingerprint"]] = last["positionSampledAtServerMs"]
+    if missing_history or (legacy and "ceilingMs" not in legacy):
+        # Freeze the original receipt bound, also for registration-only
+        # windows. Never extend it on a new report or reconnect.
+        legacy = {
+            "ceilingMs": last["serverUpdatedAtMs"] + _MAX_PLAYBACK_SAMPLE_LEAD_MS,
+            # Handoff completion stores the verified applied version of the
+            # new authority, without an ordinary playback.update cursor.
+            "controlVersion": (
+                last["appliedControlVersion"] if last.get("mode") == "handoff"
+                else last["controlVersion"]
+            ),
+        }
+    # No missing request could have applied a later control version.
+    # Its queue occurrence and execution still have to pass the usual
+    # transaction checks, including the current connection's queue ACK.
+    if (
+        passive and resumed and legacy
+        and payload["appliedControlVersion"] <= legacy["controlVersion"]
+        and sampled <= legacy["ceilingMs"]
+    ):
+        raise PlaybackControlTransactionConflictError(
+            "Source playback needs a post-registration sample"
+        )
+    # Paused and stopped positions do not advance in transit. Only a
+    # non-regressing observation of this connection's confirmed item can
+    # settle late. Never use this exception to resume or project playback.
+    stationary = (
+        not resuming and current_target and sampled >= latest
+        and last.get("state") == "playing"
+        and last.get("trackId") == payload.get("trackId")
+        and last.get("appliedControlVersion") == payload.get("appliedControlVersion")
+        and payload["state"] in ("paused", "stopped")
+    )
+    if passive and resumed and (
+        sampled < latest - 100 or fingerprint in recent or fingerprint in prior
+        or (sampled < now_ms - 2000 and not stationary)
+    ):
+        raise PlaybackControlTransactionConflictError(
+            "Source resume position sample is not fresh" if resuming
+            else "Source playback position sample is not fresh"
+        )
+
+    if passive:
+        latest = max(latest, min(sampled, now_ms + 50))
+        recent[fingerprint] = sampled
+    # Keep the history bounded even if a device's sample clock stalls. The
+    # current observation is still available in the canonical device record.
+    cutoff = max(latest - 100, now_ms - 2000)
+    return {
+        "broadcastId": broadcast_id,
+        "resumed": resumed,
+        "latestMs": latest,
+        "recent": {key: at for key, at in recent.items() if at >= cutoff},
+        "prior": {key: at for key, at in prior.items() if at >= cutoff},
+        # A late stop can outlive the packet history. Retire this bound
+        # only when the ordering check alone rejects every missing sample.
+        "legacy": legacy if legacy and legacy["ceilingMs"] >= latest - 100 else None,
+    }
+
+
 def _save_strict_device_state_record(
     record,
     existing,
@@ -3384,8 +3473,11 @@ def _save_strict_device_state_record(
     connection_nonce,
     request_fingerprint,
     canonical_update,
+    broadcast_samples=None,
 ):
     playback_json = dict(canonical_update)
+    if broadcast_samples is not None:
+        playback_json["_broadcastSamples"] = broadcast_samples
     playback_json.update(
         {
             "_connectionNonce": connection_nonce,
@@ -3786,6 +3878,8 @@ def applyStrictPlaybackUpdate(
     post_mutation_hook=None,
     require_execution_eligible=False,
     waiting_broadcast=None,
+    registered_at_ms=None,
+    source_broadcast_id=None,
 ):
     payload = dict(payload)
     payload.setdefault("positionSampledAtServerMs", 0)
@@ -3821,12 +3915,12 @@ def applyStrictPlaybackUpdate(
                 if existing is not None and existing.playback_json
                 else {}
             )
-            same_scope = bool(
+            same_device = bool(
                 existing is not None
                 and existing.context_epoch == record.epoch
                 and existing.device_session_id == device_session_id
-                and existing_json.get("_connectionNonce") == connection_nonce
             )
+            same_scope = same_device and existing_json.get("_connectionNonce") == connection_nonce
             settled_client_seq = existing_json.get(
                 "_settledClientSeq",
                 existing.client_seq if existing is not None else 0,
@@ -3846,13 +3940,9 @@ def applyStrictPlaybackUpdate(
             current_client_seq = settled_client_seq if same_scope else 0
             incoming_client_seq = payload["clientSeq"]
             if (
-                waiting_broadcast and not same_scope
-                and existing_json.get("_requestFingerprint") == request_fingerprint
+                payload["positionSampledAtServerMs"]
+                > server_updated_at_ms + _MAX_PLAYBACK_SAMPLE_LEAD_MS
             ):
-                raise PlaybackControlTransactionConflictError(
-                    "Source resume position sample is not fresh"
-                )
-            if payload["positionSampledAtServerMs"] > server_updated_at_ms + 1000:
                 raise ValueError(
                     "positionSampledAtServerMs is too far in the future"
                 )
@@ -3883,26 +3973,50 @@ def applyStrictPlaybackUpdate(
             )
             staged_queue = _waiting_broadcast_queue_proof(record, waiting_broadcast)
             gap_baseline = staged_queue.get("gapBaseline") if staged_queue else None
-            if staged_queue and waiting_broadcast and (
+            if staged_queue and (
                 staged_queue["connectionNonce"] != connection_nonce or (
-                    payload["origin"] == "passive" and gap_baseline is None
+                    waiting_broadcast and payload["origin"] == "passive" and gap_baseline is None
                     and payload["appliedControlVersion"] < record.control_version
                 )
             ):
                 raise PlaybackControlTransactionConflictError(
                     "Source queue occurrence must be confirmed on this connection"
                 )
+            broadcast_samples = None
+            if registered_at_ms is not None:
+                broadcast_samples = _broadcast_source_samples(
+                    existing_json if same_device else {}, source_broadcast_id, bool(waiting_broadcast),
+                    registered_at_ms, payload, request_fingerprint, server_updated_at_ms,
+                    current_target=(
+                        same_scope and record.track_id is not None
+                        and payload.get("trackId") == record.track_id
+                        and payload.get("appliedControlVersion") == record.control_version
+                    ),
+                )
+            if waiting_broadcast or staged_queue:
+                # A queue ACK is not an observation. Check the migration
+                # window first so an old clock ahead of this sample gets
+                # one deferred resample instead of an immediate retry.
+                sampled_ms = payload["positionSampledAtServerMs"]
+                previous = existing_json.get("_canonicalUpdate") or {}
+                if (
+                    (registered_at_ms is not None and sampled_ms < registered_at_ms - 100)
+                    or (not same_scope and (
+                        existing_json.get("_requestFingerprint") == request_fingerprint
+                        or sampled_ms <= previous.get("positionSampledAtServerMs", -1)
+                    ))
+                    or (staged_queue and sampled_ms < staged_queue.get("sampledAtMs", 0))
+                    or (not waiting_broadcast and not (
+                        server_updated_at_ms - 2000 <= sampled_ms <= server_updated_at_ms + 50
+                    ))
+                ):
+                    raise PlaybackControlTransactionConflictError(
+                        "Source resume position sample is not fresh"
+                    )
             if staged_queue and payload["origin"] == "passive":
                 if payload.get("trackId") != record.track_id:
                     raise PlaybackControlTransactionConflictError(
                         "Source playback does not match the current queue occurrence"
-                    )
-                if not waiting_broadcast and (
-                    payload["positionSampledAtServerMs"] < server_updated_at_ms - 2000
-                    or payload["positionSampledAtServerMs"] > server_updated_at_ms + 50
-                ):
-                    raise PlaybackControlTransactionConflictError(
-                        "Source resume position sample is not fresh"
                     )
                 if gap_baseline is not None:
                     # A queue ACK does not execute a failed remote command. Only
@@ -4345,6 +4459,7 @@ def applyStrictPlaybackUpdate(
                 connection_nonce,
                 request_fingerprint,
                 canonical,
+                broadcast_samples,
             )
             result = {
                 "playbackContext": _playback_context_payload(record),
@@ -5927,13 +6042,16 @@ def mutateStrictPlaybackContextQueue(
                 proof = {
                     "broadcastId": waiting_broadcast["broadcastId"],
                     "broadcastRevision": waiting_broadcast["broadcastRevision"] + 1,
-                    "connectionNonce": connection_nonce,
                 }
                 if gap_baseline is not None:
                     proof.update(gapBaseline=gap_baseline, gapThrough=gap_through)
-            elif control_changed or previous_queue != queue_song_ids:
+            elif control_changed:
                 proof = None
             if proof:
+                # Edits outside the current occurrence leave the staged control
+                # intact. Rebind it only to this validated queue and connection.
+                proof["connectionNonce"] = connection_nonce
+                proof["sampledAtMs"] = position_sampled_at_server_ms
                 proof["cursors"] = _context_cursors(record)
                 playback_json["_waitingBroadcastQueue"] = proof
             else:
@@ -5941,7 +6059,7 @@ def mutateStrictPlaybackContextQueue(
             record.playback_json = json.dumps(playback_json, ensure_ascii=True)
             record.updated_at = updated_at
             record.save()
-            if not waiting_broadcast and (
+            if not waiting_broadcast and not proof and (
                 control_changed
                 or position_changed
                 or (isinstance(connection_nonce, str) and connection_nonce)
@@ -7660,6 +7778,7 @@ def _handoff_lock_keys(records):
 
 def _device_playback_state_payload(record):
     payload = json.loads(record.playback_json) if record.playback_json else {}
+    payload.pop("_broadcastSamples", None)
     _strip_transient_playback_fields(payload)
     payload.update(
         {

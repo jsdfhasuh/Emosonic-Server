@@ -12,7 +12,7 @@
 | executionStatus | 必需字段 | 禁止/条件规则 |
 | --- | --- | --- |
 | `applied` | `appliedBroadcastRevision:int>=1`、`queueIndex:int>=0`、`trackId:string`、`state:playing\|paused\|stopped`、`positionMs:int>=0`、`playbackRate:number 0.5..2.0` | 禁止 failed/error 字段；revision/deliveryId/queueIndex/trackId/state/playbackRate 必须严格匹配该 delivery target。positionMs 按下文的媒体时长和历史结束记录规则校验。terminal revision 还必须 `state:"stopped"`、`restoreCompleted:true`；非 terminal 禁止 restoreCompleted。 |
-| `failed` | `failedBroadcastRevision:int>=1`、`lastAppliedBroadcastRevision:int>=0`、`errorCode:string` | `lastAppliedBroadcastRevision < failedBroadcastRevision`；`errorMessage:O string`；禁止 applied revision、queue/track/state/position/rate/restoreCompleted。 |
+| `failed` | `failedBroadcastRevision:int>=1`、`lastAppliedBroadcastRevision:int>=0`、`errorCode:string` | 通常要求 `lastAppliedBroadcastRevision < failedBroadcastRevision`。仅下述同版重连错过生效时间时可相等。可选 `errorMessage:O string`。禁止 applied revision、queue/track/state/position/rate/restoreCompleted。 |
 
 failed errorCode 必须是 `track_load_failed|queue_apply_failed|effective_at_missed|clock_unsynchronized|rate_unsupported|restore_failed|execution_failed` 之一；errorMessage 遵守第 4.2 节脱敏与长度限制。
 
@@ -187,19 +187,26 @@ suspended Context，也不得重新捕获已被镜像覆盖的当前队列作为
 音箱先上线时保持等待。主控先恢复时，晚到的音箱完成校时后通过上述 resync 追上进度。
 
 校时达标与主控恢复同时发生时，音箱应收到一次有效的 resume 或 resync。校时完成后按提交的
-最新状态判断，已有同连接有效投递时不重复推送。当前连接已校时、当前版本尚未执行且首次
+最新状态判断，已有同连接有效投递时不重复推送。当前连接已校时、本次投递尚未执行且首次
 resume 或 resync 反馈 `failed/effective_at_missed` 时，允许仅对该成员按当前状态补发一次
 带新 deliveryId 和新生效时间的 resync。每个成员、连接和群播版本最多补发一次。重复回执
 不得再次触发补发。音箱不执行过期指令，第二次错过后保留失败状态。
 
-主控原生播放器尚未确认起播时暂缓上报新曲的播放状态和队列位置，实播或明确暂停后重新采样。
-主控离线时仍可操作本机和记录队列。新连接不得重用上一连接最后一次已接受的回报。
-等待恢复时保留既有采样时效检查，另允许采样时间因校时偏差最多早于注册时间 100 毫秒。
+同版重连时，上一连接已经执行的版本保留。仅当 active 群播的当前版本、当前连接、
+目标 deliveryId 和待执行的 resync 均匹配，且错误为 `effective_at_missed`，失败版本才可等于
+历史已执行版本。已成功结算的投递不得重新标为失败。该情形沿用同一补发上限。
+
+原生播放器尚未起播、再次缓冲或已完成当前曲目时，暂缓对外投影 playing，实播或明确暂停、
+停止后重新采样。队列应答不得触发已结束的上一首重新播放。主控仍可操作本机和记录队列。
+恢复或终止后确认暂存队列时，新连接的采样须晚于上一连接已接受的实播样本，保留既有时效检查。
+允许采样时间因校时偏差最多早于注册时间 100 毫秒。队列已暂存时须在当前连接确认同一曲目和
+序号，播放样本不得早于这次队列采样。仅编辑其他曲目时可以延续确认，不能视作实播。
 
 等待期仅允许确认原队列及当前曲目序号。若旧指令已失败且无待执行指令，可先确认队列，
 随后用真实播放回报对账，队列应答本身不代表已执行旧指令。队列确认途中发生的本机暂停或
 定位按操作前的版本和曲目序号校验，按操作结果同步。停止或过期后，对应队列可由后续单机
-实播回报完成对账。因等待而被拒的队列变更只在原群组结束后重新同步，不能复活旧群播。
+实播回报完成对账。因等待或到达截止时间而被拒的队列和播放上报，在原群组结束后按单机
+现状重新同步。结束通知可早于或晚于拒绝结果，不得解除无关阻塞或复活旧群播。
 
 相同 `(authorityClientId, authorityDeviceSessionId)` 在等待期限内重连时，服务端必须等待该新物理连接
 完成 register/ensure 并发送新的合法 `playback.update`。只有 source Context 已完成 pending 对账且

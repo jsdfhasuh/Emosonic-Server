@@ -347,6 +347,31 @@ class FollowHandoffContinuityTestCase(ws_tests.EmoWebSocketTestCase):
         self.complete_handoff(target, handoff_id, commit, "valid-complete")
         self._assert_migrated(before)
 
+    def test_follow_receives_progress_after_handoff_with_prior_device_activity(self) -> None:
+        _, target, controller = self.connect_handoff_devices()
+        follower, before = self._connect_follower()
+        handoff_id, commit = self._commit(target, controller)
+        # A Web player has already reported volume and local playback before takeover.
+        self.complete_handoff(target, handoff_id, commit, "complete-3", client_seq=3)
+        self._assert_migrated(before)
+        self.get_messages(follower)
+        tick = commit["payload"]["effectiveAtServerMs"] + 1000
+        position = commit["payload"]["positionMs"] + 1000
+        with mock.patch.object(emo_ws, "_server_time_ms", return_value=tick):
+            messages = self.report_strict_playback_context(
+                target, "new-source-fact", "context-handoff-1", "device:target-1",
+                client_seq=4, position_ms=position,
+            )
+        self.assertEqual([m["payload"] for m in messages if m["action"] == "system.error"], [])
+        updates = [
+            m["payload"] for m in self.get_messages(follower)
+            if m["action"] == "playback.update"
+        ]
+        self.assertEqual(len(updates), 1)
+        self.assertEqual(updates[0]["sourceClientId"], "target-1")
+        self.assertEqual(updates[0]["appliedControlVersion"], commit["payload"]["controlVersion"])
+        self.assertEqual(updates[0]["positionMs"], position)
+
     def test_follow_handoff_current_target_updates_continue_beyond_source_recovery_window(self):
         _, target, controller = self.connect_handoff_devices()
         _, before = self._connect_follower()
