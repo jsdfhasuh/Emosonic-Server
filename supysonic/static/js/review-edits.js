@@ -32,6 +32,9 @@
         if (biography) {
           if (payload.artist) biography.value = payload.artist.biography;
           biography.defaultValue = biography.value;
+          if (form.elements.artist_photo.files.length || (payload.artist && !payload.artist.is_cover_art_fallback)) {
+            form.querySelector('[data-review-artist-fallback]')?.remove();
+          }
           form.elements.artist_photo.value = '';
           if (payload.artist?.edit_url) {
             form.action = payload.artist.edit_url;

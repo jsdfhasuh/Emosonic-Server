@@ -715,8 +715,10 @@ async function verifyReviewArtistSave(page, url) {
   await submit(400,false);
   assert.equal(await bio.inputValue(),'Source biography');
   assert.equal(await primary.inputValue(),targetName);
+  assert.ok(await form.locator('[data-review-artist-fallback]').isVisible());
   await file.setInputFiles(photo);
   await submit(200,false);
+  assert.ok(await form.locator('[data-review-artist-fallback]').isHidden());
   assert.equal(await bio.inputValue(),'Target biography');
   await bio.clear();
   await submit(200,true);

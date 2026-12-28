@@ -12,7 +12,7 @@
           <img src="{{ artist.image_url }}" alt="{{ artist.display_name }}" class="metadata-review-artist-image" data-review-artist-image-preview>
           <div class="flex-grow-1">
             {% if artist.is_cover_art_fallback %}
-              <p class="mb-3 text-warning-emphasis" data-i18n-en="Showing album cover fallback. Add a dedicated artist image to resolve this task." data-i18n-zh="当前显示专辑封面兜底图。添加专用艺人图片即可解决该任务。">Showing album cover fallback. Add a dedicated artist image to resolve this task.</p>
+              <p class="mb-3 text-warning-emphasis" data-review-artist-fallback data-i18n-en="Showing album cover fallback. Add a dedicated artist image to resolve this task." data-i18n-zh="当前显示专辑封面兜底图。添加专用艺人图片即可解决该任务。">Showing album cover fallback. Add a dedicated artist image to resolve this task.</p>
             {% endif %}
             <div class="row g-3">
               <div class="col-md-6">
