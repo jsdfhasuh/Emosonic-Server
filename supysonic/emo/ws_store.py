@@ -3394,10 +3394,9 @@ def _broadcast_source_samples(
     sampled = payload["positionSampledAtServerMs"]
     passive = payload["origin"] == "passive"
 
-    # A pre-upgrade row has the last request but no complete history. For
-    # sequence numbers reused from that connection, require a new baseline
-    # (a sequence restart or a sample made after registration). Once resumed,
-    # older unproven samples cannot precede that baseline even within skew.
+    # A pre-upgrade row may have no proof for earlier requests. Neither
+    # sequence 1 nor a timestamp shared with a new pause proves the report
+    # came from this socket. Keep the registration boundary across resume.
     legacy = window.get("legacy")
     last = previous.get("_canonicalUpdate") or {}
     if "prior" not in window and last and previous.get("_requestFingerprint"):
@@ -3408,10 +3407,14 @@ def _broadcast_source_samples(
             legacy = {"through": last["clientSeq"] - 1, "beforeMs": registered_ms}
     if legacy and resuming:
         legacy["beforeMs"] = max(legacy["beforeMs"], registered_ms)
-    ambiguous = (
-        legacy and payload["clientSeq"] <= legacy["through"]
-        and sampled < legacy["beforeMs"]
-        and not (resuming and payload["clientSeq"] == 1)
+    # Within the overlap we can maintain an existing pause on the same
+    # item without starting audio, changing tracks or rolling it back.
+    continuing_pause = (
+        last.get("state") == payload["state"] == "paused"
+        and last.get("trackId") == payload.get("trackId")
+        and last.get("appliedControlVersion") == payload.get("appliedControlVersion")
+        and sampled >= last["positionSampledAtServerMs"]
+        and payload["positionMs"] >= last["positionMs"]
     )
     # Paused and stopped positions do not advance in transit. Only a
     # non-regressing observation of this connection's confirmed item can
@@ -3425,21 +3428,27 @@ def _broadcast_source_samples(
     )
     if passive and resumed and (
         sampled < latest - 100 or fingerprint in recent or fingerprint in prior
-        or ambiguous or (sampled < now_ms - 2000 and not stationary)
+        or (sampled < now_ms - 2000 and not stationary)
     ):
         raise PlaybackControlTransactionConflictError(
             "Source resume position sample is not fresh" if resuming
             else "Source playback position sample is not fresh"
         )
 
+    if (
+        passive and resumed and legacy and not continuing_pause
+        and payload["clientSeq"] <= legacy["through"]
+        and sampled <= legacy["beforeMs"]
+    ):
+        raise PlaybackControlTransactionConflictError(
+            "Source playback needs a post-registration sample"
+        )
     if passive:
         latest = max(latest, min(sampled, now_ms + 50))
         recent[fingerprint] = sampled
     # Keep the history bounded even if a device's sample clock stalls. The
     # current observation is still available in the canonical device record.
     cutoff = max(latest - 100, now_ms - 2000)
-    if legacy and resuming:
-        legacy["beforeMs"] = min(registered_ms, sampled)
     return {
         "broadcastId": broadcast_id,
         "resumed": resumed,
