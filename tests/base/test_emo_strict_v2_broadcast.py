@@ -2890,24 +2890,33 @@ class StrictV2BroadcastTestCase(EmoWebSocketTestCase):
         self.assertNotEqual(paused["deliveryId"], original["deliveryId"])
         self.refresh_strict_clock_gate(member, "restart-member")
         source = self._reconnect_broadcast_source()
-        # Use the same 75 ms source-clock offset as the playback sample below.
-        # Fast runs must not put the live observation before its own queue.
-        self.sync_source_queue(source, original["queueSongIds"], current_index=1,
-                               position_ms=1500, sampled_at_ms=int(time.time() * 1000) - 75)
+        queue = self.sync_source_queue(
+            source, original["queueSongIds"], current_index=1, position_ms=1500,
+        )
         self.get_ack(self.get_messages(source), "source-queue-sync-1")
         self.assertEqual(
             [m["action"] for m in self.get_messages(member) if m["action"].startswith("broadcast.")],
             ["broadcast.waiting"],
         )
-        now_ms = int(time.time() * 1000)
-        self.update_source_playback(source, 1, now_ms - 3000, trackId="source-song-2")
-        self.get_error(self.get_messages(source), "source-update-1")
-        self.assertEqual(emo_ws.getPersistentBroadcastState(broadcast_id)["lifecycleState"],
-                         "waitingForSource")
-        sample = int(time.time() * 1000) - 75
-        self.update_source_playback(
-            source, 2, sample, trackId="source-song-2", positionMs=4823, playbackRate=1.0,
-        )
+        # Test both sides of the queue boundary with a fixed 75 ms transit time.
+        # The speed of the host must not decide which sample can resume the group.
+        queue_at = queue["positionSampledAtServerMs"]
+        sample = queue_at + 1
+        received_at = sample + 75
+        with mock.patch.object(emo_ws, "_server_time_ms", return_value=received_at):
+            for seq, stale_at in enumerate((received_at - 3000, queue_at - 1), 1):
+                self.update_source_playback(source, seq, stale_at, trackId="source-song-2")
+                error = self.get_error(self.get_messages(source), f"source-update-{seq}")["payload"]
+                self.assertEqual(error["code"], "conflict")
+                self.assertEqual(error["message"], "Source resume position sample is not fresh")
+                self.assertEqual(self._broadcast_events(member), [])
+                self.assertEqual(
+                    emo_ws.getPersistentBroadcastState(broadcast_id)["lifecycleState"],
+                    "waitingForSource",
+                )
+            self.update_source_playback(
+                source, 3, sample, trackId="source-song-2", positionMs=4823, playbackRate=1.0,
+            )
         source_events = self.get_messages(source)
         self.assertFalse(any(m["action"].startswith("player.") for m in source_events))
         notice = self._push(source_events, "broadcast.resume")["payload"]
