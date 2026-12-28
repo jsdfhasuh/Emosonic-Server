@@ -1,6 +1,7 @@
 import json
 import logging
 from functools import wraps
+from time import time_ns
 
 from flask import (
     current_app,
@@ -1112,9 +1113,12 @@ def update_metadata_review_task_artist(task_id, artist_id):
             if primary_changed and task.is_album_task():
                 task = getMetadataReviewTask(task_id)
             issue_summary = buildTaskIssueStatus(task)
-            if primary_changed:
+            if primary_changed or (photo_updated and task.is_album_task()):
                 card = buildArtistReviewCard(target_artist)
                 if task.is_album_task():
+                    if photo_updated:
+                        # The artist's cover URL is unchanged when only the portrait changes.
+                        card["image_url"] = getMetadataCoverArtUrl(f"ar-{target_artist.id}") + f"&rev={time_ns()}"
                     card["edit_url"] = url_for(
                         "frontend.update_metadata_review_task_artist", task_id=task.id, artist_id=target_artist.id,
                     )

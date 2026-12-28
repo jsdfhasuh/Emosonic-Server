@@ -295,6 +295,26 @@ class MetadataReviewActionsTestCase(FrontendTestBase):
         self.assertEqual(Album.get_by_id(self.album.id).artist_id, self.artist.id)
         self.assertEqual(Track.get_by_id(self.track.id).artist_id, self.artist.id)
 
+    def test_album_review_photo_only_returns_fresh_artist_image(self) -> None:
+        guest = Artist.create(name="Guest portrait")
+        AlbumArtist.create(album_id=self.album, artist_id=guest, position=2)
+        action = f"/metadata/review-tasks/{self.task.id}/artists/{guest.id}"
+        urls = set()
+        for color in [(20, 40, 60), (0, 0, 0)]:
+            response = self.client.post(
+                action, data={"artist_photo": (self.createImageUpload(color), "portrait.png")},
+            )
+            self.assertEqual(response.status_code, 200)
+            card = response.json["artist"]
+            self.assertEqual(card["id"], str(guest.id))
+            self.assertEqual(card["edit_url"], action)
+            self.assertEqual(card["remove_url"], action + "/remove")
+            self.assertFalse(card["is_cover_art_fallback"])
+            self.assertIn(f"id=ar-{guest.id}&", card["image_url"])
+            urls.add(card["image_url"])
+        self.assertEqual(len(urls), 2)
+        self.assertEqual(Album.get_by_id(self.album.id).artist_id, self.artist.id)
+
     def test_review_task_artist_update_persists_uploaded_photo(self):
         artist_task = ReviewTask.create(
             entity_type="artist",

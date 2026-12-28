@@ -725,8 +725,36 @@ async function verifyReviewArtistSave(page, url) {
   await open();
   assert.equal(await form.locator('input[readonly]').inputValue(),targetName);
   assert.equal(await bio.inputValue(),'');
+  assert.equal(await primary.inputValue(),'');
+
+  // A photo-only retry must repaint this artist, leaving the album cover alone.
+  const portrait = form.locator('[data-review-artist-image-preview]');
+  const album = page.locator('.metadata-review-hero .metadata-review-cover');
+  const pixel = image => image.evaluate(async node => {
+    await node.decode();
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 1;
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(node,0,0,1,1);
+    return Array.from(ctx.getImageData(0,0,1,1).data);
+  });
+  const original = await pixel(portrait);
+  const cover = await pixel(album);
+  const black = [0,0,0,255];
+  assert.notDeepEqual(original,black);
+  await file.setInputFiles({name:'bad.jpg',mimeType:'image/jpeg',buffer:fs.readFileSync(photo).subarray(0,6)});
+  await submit(400,false);
+  assert.deepEqual(await pixel(portrait),original);
+  await file.setInputFiles({name:'black.png',mimeType:'image/png',
+    buffer:Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=','base64')});
+  await submit(200,false);
+  assert.deepEqual(await pixel(portrait),black);
+  assert.deepEqual(await pixel(album),cover);
+  await open();
+  assert.deepEqual(await pixel(portrait),black);
+  assert.deepEqual(await pixel(album),cover);
   await page.context().close();
-  log({artistReviewRetry:true,untouchedBiographyOmitted:true,explicitClearPersisted:true});
+  log({artistReviewRetry:true,untouchedBiographyOmitted:true,explicitClearPersisted:true,portraitRefreshed:true});
 }
 
 async function verifyMetadataFields(page) {
