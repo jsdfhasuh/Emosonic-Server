@@ -36,6 +36,16 @@ class TrackMetadata(_Model):
     created_at = DateTimeField(default=now)
     updated_at = DateTimeField(default=now)
 
+    @classmethod
+    def for_ranking(cls, track_ids: Iterable[object]) -> dict:
+        """Read only scoring features for one batch, omitting raw model output."""
+        rows = cls.select(
+            cls.track, cls.language, cls.mood_json, cls.scene_json, cls.tags_json,
+            cls.energy, cls.valence, cls.danceability, cls.confidence,
+            cls.provider, cls.source,
+        ).where(cls.track.in_(list(track_ids)))
+        return {item.track_id: item for item in rows.iterator()}
+
     def save(self, *args, **kwargs):
         self.updated_at = now()
         return super().save(*args, **kwargs)

@@ -168,6 +168,28 @@ class DailyRecommendationPersonalizationTestCase(TestBase):
 
         self.assertEqual([t.id for t in tracks], [fresh.id, once.id, repeated.id])
 
+    def test_small_batches_preserve_seeds_feedback_and_full_track_fields(self):
+        artist = self._artist_album("Mixed Artist")
+        seed, blocked, popular, quiet = [
+            self._track(title, artist, "zh")
+            for title in ("Seed", "Blocked", "Z Popular", "A Quiet")
+        ]
+        for track, count in ((blocked, 1000), (seed, 500), (popular, 100), (quiet, 1)):
+            track.play_count = count
+            track.save()
+        with patch("supysonic.recommendation_selection.RANKING_BATCH_SIZE", 1), patch.object(
+            TrackMetadata, "for_ranking", wraps=TrackMetadata.for_ranking,
+        ) as load:
+            ranked = _buildRecommendedTracks(
+                {seed.id: 1}, 3, seedTracks=[seed],
+                preferences={"disliked_song_ids": {str(blocked.id)}},
+            )
+        self.assertEqual(load.call_count, 2)
+        self.assertEqual([t.id for t in ranked], [seed.id, popular.id, quiet.id])
+        self.assertIs(ranked[0], seed)
+        self.assertEqual([t.path for t in ranked], [seed.path, popular.path, quiet.path])
+        self.assertEqual([t.duration for t in ranked], [180, 180, 180])
+
     def test_recent_exposures_count_distinct_days_and_respect_user_and_window(self):
         artist = self._artist_album("Exposure Artist")
         track = self._track("Repeated", artist)

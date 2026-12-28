@@ -7,7 +7,8 @@ import time
 
 from collections import Counter
 from datetime import datetime, timedelta
-from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
+from uuid import UUID
 
 from peewee import SqliteDatabase, fn
 
@@ -31,7 +32,11 @@ from .recommendation_feedback import (
     get_recommendation_feedback_preferences,
     track_matches_negative_recommendation_feedback,
 )
-from .recommendation_selection import select_diverse_recommendations
+from .recommendation_selection import (
+    eligible_track_batches,
+    load_selected_tracks,
+    select_diverse_recommendations,
+)
 from .recommendation_openai_daily import (
     daily_candidate_limit,
     openai_daily_selection_enabled,
@@ -443,6 +448,11 @@ def _dailyRecommendationJitter(track, recommendationDay) -> float:
     return int(digest[:8], 16) / 0xFFFFFFFF * 0.000001
 
 
+class _RankedTrack(NamedTuple):
+    id: UUID
+    artist_id: UUID
+
+
 def _buildRecommendedTracks(
     trackPlayCounts: Mapping[object, float],
     numSongs: int,
@@ -470,29 +480,11 @@ def _buildRecommendedTracks(
     exposureCounts.update(recentRecommendationCounts or {})
     recentTrackIds.update(exposureCounts)
 
-    candidateQuery = Track.select()
-    if listenedTrackIds:
-        candidateQuery = candidateQuery.where(Track.id.not_in(list(listenedTrackIds)))
-
-    candidates = []
-    for track in candidateQuery:
-        trackId = str(track.id)
-        if trackId in selectedTrackIds:
-            continue
-        if track_matches_negative_recommendation_feedback(track, preferences):
-            continue
-        candidates.append(track)
-
-    maxPopularity = max((int(track.play_count or 0) for track in candidates), default=0)
-    candidateMetadata = {
-        metadata.track_id: metadata
-        for metadata in TrackMetadata.select().where(
-            TrackMetadata.track.in_([track.id for track in candidates])
-        )
-    } if candidates else {}
-    scoredCandidates = [
-        (
-            _scoreRecommendationCandidate(
+    scoredCandidates = []
+    for maxPopularity, batch in eligible_track_batches(preferences, selectedTrackIds):
+        candidateMetadata = TrackMetadata.for_ranking(t.id for t in batch)
+        for track in batch:
+            score = _scoreRecommendationCandidate(
                 track,
                 listenedTrackIds,
                 genreCounts,
@@ -502,21 +494,18 @@ def _buildRecommendedTracks(
                 likedMoreProfile,
                 metadata=candidateMetadata.get(track.id),
                 metadataProfile=metadataProfile,
-            ) * RECENT_RECOMMENDATION_SCORE_DECAY ** exposureCounts.get(
-                str(track.id), 0
-            ),
-            int(track.play_count or 0),
-            _dailyRecommendationJitter(track, recommendationDay),
-            str(track.title or "").casefold(),
-            str(track.id),
-            track,
-        )
-        for track in candidates
-    ]
-    scoredCandidates.sort(
-        key=lambda item: (-item[0], -item[1], -item[2], item[3], item[4])
-    )
-    rankedTracks = [track for _, _, _, _, _, track in scoredCandidates]
+            ) * RECENT_RECOMMENDATION_SCORE_DECAY ** exposureCounts.get(str(track.id), 0)
+            scoredCandidates.append((
+                -score,
+                -int(track.play_count or 0),
+                -_dailyRecommendationJitter(track, recommendationDay),
+                str(track.title or "").casefold(),
+                str(track.id),
+                _RankedTrack(track.id, track.artist_id),
+            ))
+    scoredCandidates.sort()
+    rankedTracks = [item[-1] for item in scoredCandidates]
+    del scoredCandidates
     if seedTracks:
         # Retain the current daily list during API backfill, even if a seed was
         # heard after generation. Newly added candidates still exclude history.
@@ -532,12 +521,16 @@ def _buildRecommendedTracks(
         rankedTracks = retainedTracks + [
             track for track in rankedTracks if str(track.id) not in retainedIds
         ]
-    return select_diverse_recommendations(
+    selected = select_diverse_recommendations(
         rankedTracks,
         numSongs,
         recent_track_ids=recentTrackIds,
         minimum_fresh_tracks=minimumFreshTracks,
     )
+    # API backfills retain the exact supplied seeds. Only re-read new winners.
+    resolved = load_selected_tracks(t.id for t in selected if isinstance(t, _RankedTrack))
+    resolved.update((t.id, t) for t in selected if not isinstance(t, _RankedTrack))
+    return [resolved[t.id] for t in selected if t.id in resolved]
 
 
 def _setPlaylistTracks(playlist, tracks):
