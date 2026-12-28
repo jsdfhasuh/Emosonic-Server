@@ -585,6 +585,148 @@ async function verifyArtistBiography(page) {
   log({artistBiographyGuard:true,explicitClear:true,photoAndMergePreserved:true,writes:writes.length});
 }
 
+async function verifyArtistSaveFailures(page) {
+  const jpeg = path.join(__dirname,'../assets/cover.jpg');
+  const broken = {name:'partial.jpg',mimeType:'image/jpeg',buffer:fs.readFileSync(jpeg).subarray(0,6)};
+  const editor = page.locator('#editModal.show');
+  const apply = editor.locator('button[type=submit]');
+  const primary = editor.locator('#primaryArtist');
+  const bio = editor.locator('#biography');
+  const file = editor.locator('#artistPhoto');
+  const post = req => req.url()===base+'/artists' && req.method()==='POST';
+  let writes = 0;
+  page.on('request',req=>{ if (post(req)) writes++; });
+  await page.goto(base+'/metadata?tab=artists');
+  const cards = page.locator('.artist-card');
+  await cards.nth(1).waitFor();
+  const [source,target] = await cards.evaluateAll(nodes=>nodes.slice(0,2).map(n=>n.dataset.artistCardId));
+  const card = id => page.locator('[data-artist-card-id="'+id+'"]');
+  const name = await card(target).getAttribute('data-artist-name');
+  const focused = locator => locator.evaluate(el=>el===document.activeElement);
+  const open = async id => {
+    await card(id).click();
+    await editor.locator('#biographyLoading').waitFor({state:'hidden'});
+    assert.ok(await editor.locator('#biographyFailed').isHidden());
+  };
+  const escape = async () => {
+    await page.keyboard.press('Escape');
+    await editor.waitFor({state:'hidden'});
+    assert.ok(await focused(card(source)));
+  };
+  const reject = async (status,method) => {
+    const before = writes;
+    if (method==='keyboard') {
+      await file.focus();
+      await page.keyboard.press('Tab');
+      assert.ok(await focused(apply));
+    }
+    const [response,message] = await Promise.all([
+      page.waitForResponse(r=>post(r.request())),
+      page.waitForEvent('dialog').then(async dialog=>{await dialog.accept();return dialog.message();}),
+      method==='click' ? apply.click() : method==='field' ? primary.press('Enter') : page.keyboard.press('Enter')
+    ]);
+    assert.equal(response.status(),status);
+    await editor.locator('button[type=submit]:enabled').waitFor();
+    assert.equal(writes,before+1);
+    assert.ok(await focused(method==='field'?primary:apply));
+    return message;
+  };
+  for (const method of ['click','keyboard','field']) {
+    await open(source);
+    await bio.fill('Keep this draft');
+    await page.route(base+'/artists',route=>route.fulfill({status:503,json:{message:'503'}}),{times:1});
+    await reject(503,method);
+    assert.equal(await bio.inputValue(),'Keep this draft');
+    await escape();
+  }
+  for (const lang of ['zh','en']) {
+    await page.locator('.account-bar [data-bs-toggle=dropdown]').click();
+    await page.locator('[data-language-toggle='+lang+']').click();
+    await page.keyboard.press('Escape');
+    const invalid = lang==='zh'?'保存失败：图片无法读取，请重新选择。':'Save failed: Invalid artist image';
+    await open(source);
+    await file.setInputFiles(broken);
+    assert.equal(await reject(400,'click'),invalid);
+    await escape();
+    await open(source);
+    await primary.fill(name);
+    await file.setInputFiles(broken);
+    assert.equal(await reject(400,'keyboard'),invalid);
+    assert.equal(await primary.inputValue(),name);
+    if (lang==='zh') {
+      await escape();
+      await page.reload();
+      await card(source).waitFor();
+      assert.ok(await card(target).isVisible());
+    }
+  }
+  const before = writes;
+  await file.setInputFiles(jpeg);
+  const [saved] = await Promise.all([page.waitForResponse(r=>post(r.request())),apply.click()]);
+  assert.equal(saved.status(),200);
+  await editor.waitFor({state:'hidden'});
+  assert.equal(writes,before+1);
+  assert.ok(await focused(card(target)));
+  await page.reload();
+  await card(target).waitFor();
+  assert.equal(await card(source).count(),0);
+  await page.context().close();
+  log({artistSaveFailureFocus:true,invalidArtistImageBilingual:true,photoRetryMergedOnce:true});
+}
+
+async function verifyReviewArtistSave(page, url) {
+  const form = page.locator('[data-review-artist-form]').first();
+  const bio = form.locator('[name=biography]');
+  const primary = form.locator('[name=primary_name]');
+  const file = form.locator('[name=artist_photo]');
+  const feedback = page.locator('#metadata-review-feedback');
+  const photo = path.join(__dirname,'../assets/cover.jpg');
+  const open = async () => {
+    await page.goto(url);
+    await page.locator('[data-review-tab=artists]').click();
+    await bio.waitFor();
+  };
+  const submit = async (status, includeBio) => {
+    const action = await form.evaluate(node=>node.action);
+    const [response] = await Promise.all([
+      page.waitForResponse(r=>r.url()===action && r.request().method()==='POST'),
+      form.locator('button[type=submit]').click()
+    ]);
+    assert.equal(response.status(),status);
+    assert.equal(response.request().postDataBuffer().includes(Buffer.from('name="biography"')),includeBio);
+    await page.waitForFunction(()=>!document.querySelector('[data-review-artist-form] textarea').disabled);
+    assert.equal(await feedback.innerText(),status===400?'图片无法读取，请重新选择。':'艺人资料已更新。');
+  };
+  await open();
+  const sourceName = await form.locator('input[readonly]').inputValue();
+  await bio.fill('Source biography');
+  await submit(200,true);
+  await page.goto(base+'/metadata?tab=artists');
+  const target = page.locator('.artist-card').filter({hasNotText:sourceName}).first();
+  const targetName = await target.getAttribute('data-artist-name');
+  await target.click();
+  await page.locator('#biography').fill('Target biography');
+  await page.locator('#editForm button[type=submit]').click();
+  await page.locator('#editModal').waitFor({state:'hidden'});
+  await open();
+  assert.equal(await bio.inputValue(),'Source biography');
+  await primary.fill(targetName);
+  await file.setInputFiles({name:'bad.jpg',mimeType:'image/jpeg',buffer:fs.readFileSync(photo).subarray(0,6)});
+  await submit(400,false);
+  assert.equal(await bio.inputValue(),'Source biography');
+  assert.equal(await primary.inputValue(),targetName);
+  await file.setInputFiles(photo);
+  await submit(200,false);
+  assert.equal(await bio.inputValue(),'Target biography');
+  await bio.clear();
+  await submit(200,true);
+  await open();
+  assert.equal(await form.locator('input[readonly]').inputValue(),targetName);
+  assert.equal(await bio.inputValue(),'');
+  await page.context().close();
+  log({artistReviewRetry:true,untouchedBiographyOmitted:true,explicitClearPersisted:true});
+}
+
 async function verifyMetadataFields(page) {
   const viewport = page.viewportSize();
   const scheme = await page.evaluate(() => document.documentElement.dataset.bsTheme);
@@ -1124,7 +1266,9 @@ async function run(browser) {
   log({resumeWithoutEnqueue:true,accountChangeRevoked:true});
   for (const locale of ['zh-CN','en-US']) await verifySelectionAndAccountMessages(browser,locale);
   await verifyBilingualNotices(browser);
+  await verifyReviewArtistSave(await account(browser,'alice','Alic3'),new URL(editor,base).href);
   await verifyArtistBiography(await account(browser,'alice','Alic3'));
+  await verifyArtistSaveFailures(await account(browser,'alice','Alic3'));
   assert.deepEqual(errors,[]);
   assert.deepEqual(external,[]);
   log({passed:true});

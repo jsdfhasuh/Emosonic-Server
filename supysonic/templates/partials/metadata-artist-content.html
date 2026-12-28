@@ -78,6 +78,7 @@
 </div>
 
 <script src="{{ url_for('static', filename='js/artist-autocomplete.js') }}"></script>
+<script src="{{ url_for('static', filename='js/artist-feedback.js') }}"></script>
 <script>
 password = "&v=1.15.0&c=web";
 artistInfoUrl = {{ url_for('api.artist_info2')|tojson }};
@@ -365,15 +366,7 @@ function openEditModal(artist, card) {
 function showSuccessToast(message = 'Saved successfully.') {
     const toast = document.getElementById('successToast');
     const messageEl = toast.querySelector('.toast-message');
-    const chinese = {
-        'artist metadata updated': '艺人资料已更新。',
-        'primary artist updated': '主要艺人已更新。',
-        'primary artist and metadata updated': '主要艺人和资料已更新。',
-        'no change needed': '无需更改。'
-    }[message] || '保存成功。';
-    messageEl.dataset.i18nEn = message;
-    messageEl.dataset.i18nZh = chinese;
-    messageEl.textContent = metadataArtistI18nText(message, chinese);
+    setArtistFeedback(messageEl, message);
     toast.style.display = 'block';
     setTimeout(() => {
         toast.style.animation = 'fadeOut 0.3s ease';
@@ -384,11 +377,18 @@ function showSuccessToast(message = 'Saved successfully.') {
     }, 3000);
 }
 
+function artistSaveError(message) {
+    const reason = artistMessagesZh.get(message);
+    return metadataArtistI18nText(`Save failed: ${message}`, `保存失败：${reason || message}`);
+}
+
 document.getElementById('editForm').onsubmit = async function(e) {
     e.preventDefault();
 
     const edit = activeArtistEdit;
     if (!edit || edit.saving || applyArtist.disabled) return;
+    // Keep Escape inside the Bootstrap modal when disabling the focused submit button.
+    if (document.activeElement === applyArtist) artistEditor.focus({preventScroll: true});
     edit.saving = true;
     updateArtistForm(edit);
     const artistId = document.getElementById('artistId').value;
@@ -426,10 +426,15 @@ document.getElementById('editForm').onsubmit = async function(e) {
 
     } catch (error) {
         console.error('Save failed:', error);
-        alert(metadataArtistI18nText('Save failed:', '保存失败：') + ' ' + error.message);
+        if (activeArtistEdit === edit) alert(artistSaveError(error.message));
     } finally {
         edit.saving = false;
-        if (activeArtistEdit === edit) updateArtistForm(edit);
+        if (activeArtistEdit === edit) {
+            updateArtistForm(edit);
+            if (document.activeElement === artistEditor || document.activeElement === document.body) {
+                (applyArtist.disabled ? biographyField : applyArtist).focus();
+            }
+        }
     }
 };
 

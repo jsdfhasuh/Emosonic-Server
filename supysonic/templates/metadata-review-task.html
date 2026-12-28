@@ -113,6 +113,7 @@
 </div>
 
 <script src="{{ url_for('static', filename='js/artist-autocomplete.js') }}"></script>
+<script src="{{ url_for('static', filename='js/artist-feedback.js') }}"></script>
 <script src="{{ url_for('static', filename='js/review-edits.js') }}"></script>
 <script>
   (function() {
@@ -158,7 +159,7 @@
       if (!feedbackNode) {
         return;
       }
-      feedbackNode.textContent = message;
+      setArtistFeedback(feedbackNode, message);
       feedbackNode.classList.remove('d-none', 'alert-success', 'alert-danger');
       feedbackNode.classList.add(isError ? 'alert-danger' : 'alert-success');
     }
@@ -379,12 +380,16 @@
     }
 
     function applyArtistFormChanges(payload, artistForm) {
-      const primaryNameField = artistForm.querySelector('input[name="primary_name"]');
-      const readonlyNameField = artistForm.querySelector('input[readonly]');
+      if (!payload.artist) return;
+      const artist = payload.artist;
+      artistForm.querySelector('input[readonly]').value = artist.name;
       const imageNode = artistForm.querySelector('img');
-      if (readonlyNameField && primaryNameField && primaryNameField.value.trim()) {
-        readonlyNameField.value = primaryNameField.value.trim();
-        imageNode.alt = primaryNameField.value.trim();
+      imageNode.alt = artist.display_name;
+      imageNode.src = artist.image_url;
+      const remove = artistForm.querySelector('[data-review-artist-remove]');
+      if (remove) {
+        if (artist.remove_url) remove.dataset.reviewArtistRemoveAction = artist.remove_url;
+        else remove.remove();
       }
     }
 

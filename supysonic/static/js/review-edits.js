@@ -17,6 +17,11 @@
     scan,
     async save(form,options) {
       if (pending.has(form)) throw new Error(i18nText('Saving…','正在保存…'));
+      const biography = form.matches('[data-review-artist-form]') && form.elements.biography;
+      if (biography && biography.value === biography.defaultValue) {
+        // The prefilled text belongs to the source, not necessarily the merge target.
+        options.body.delete('biography');
+      }
       pending.add(form);
       const disabled = controls(form).filter(field => !field.disabled);
       disabled.forEach(field => field.disabled = true);
@@ -24,6 +29,15 @@
         const response = await webFetch(form.action,options);
         const payload = await response.json();
         if (!response.ok || payload.status !== 'success') throw new Error(payload.message || i18nText('Save failed','保存失败'));
+        if (biography) {
+          if (payload.artist) biography.value = payload.artist.biography;
+          biography.defaultValue = biography.value;
+          form.elements.artist_photo.value = '';
+          if (payload.artist?.edit_url) {
+            form.action = payload.artist.edit_url;
+            form.elements.primary_name.value = '';
+          }
+        }
         saved.set(form,snapshot(form));
         return payload;
       } finally {

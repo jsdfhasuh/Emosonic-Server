@@ -98,6 +98,7 @@
 </div>
 
 <script src="{{ url_for('static', filename='js/artist-autocomplete.js') }}"></script>
+<script src="{{ url_for('static', filename='js/artist-feedback.js') }}"></script>
 <script src="{{ url_for('static', filename='js/review-edits.js') }}"></script>
 <script>
   (function() {
@@ -118,7 +119,7 @@
       if (!feedbackNode) {
         return;
       }
-      feedbackNode.textContent = message;
+      setArtistFeedback(feedbackNode, message);
       feedbackNode.classList.remove('d-none', 'alert-success', 'alert-danger');
       feedbackNode.classList.add(isError ? 'alert-danger' : 'alert-success');
     }

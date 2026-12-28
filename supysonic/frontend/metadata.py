@@ -44,7 +44,7 @@ from ..scanner_func.scanner_review_tasks import (
     LOW_CONFIDENCE_TRACK_METADATA_REASON,
     getTrackMetadataReviewIssues,
 )
-from .metadata_actions import assignPrimaryArtist, resolvePrimaryArtist, updateArtistMetadata
+from .metadata_actions import editArtist, resolvePrimaryArtist
 from .metadata_nfo import writeReviewAlbumNfo
 from .metadata_review import (
     confirmMetadataReviewTask,
@@ -710,7 +710,7 @@ def getArtistMetadataRequestData():
         return request.get_json(silent=True) or {}, None
 
     artistPhoto = request.files.get("artist_photo")
-    if artistPhoto and not artistPhoto.filename:
+    if artistPhoto is not None and not artistPhoto.filename:
         artistPhoto = None
     return request.form.to_dict(), artistPhoto
 
@@ -1105,16 +1105,27 @@ def update_metadata_review_task_artist(task_id, artist_id):
     photo_updated = artist_photo is not None
 
     try:
-        if primary_name:
-            primary_artist, _ = Artist.get_or_create(name=primary_name)
-            target_artist = assignPrimaryArtist(target_artist, primary_artist)
-        if biography is not None or artist_photo is not None:
-            updateArtistMetadata(
-                current_app.config,
-                target_artist,
-                biography=biography,
-                imageFile=artist_photo,
-            )
+        with editArtist(
+            current_app.config, target_artist, primary_name=primary_name,
+            biography=biography, image_file=artist_photo,
+        ) as target_artist:
+            if primary_changed and task.is_album_task():
+                task = getMetadataReviewTask(task_id)
+            issue_summary = buildTaskIssueStatus(task)
+            if primary_changed:
+                card = buildArtistReviewCard(target_artist)
+                if task.is_album_task():
+                    card["edit_url"] = url_for(
+                        "frontend.update_metadata_review_task_artist", task_id=task.id, artist_id=target_artist.id,
+                    )
+                    if task.album.artist_id != target_artist.id:
+                        card["remove_url"] = url_for(
+                            "frontend.remove_metadata_review_task_artist", task_id=task.id, artist_id=target_artist.id,
+                        )
+                issue_summary["artist"] = card
+    except (OSError, DatabaseError):
+        logger.exception("Could not save artist %s for review task %s", artist_id, task_id)
+        return {"status": "error", "message": "Could not save artist metadata"}, 500
     except ValueError as exc:
         logMetadataEvent(
             logging.WARNING,
@@ -1143,7 +1154,6 @@ def update_metadata_review_task_artist(task_id, artist_id):
         photo_updated=photo_updated,
     )
 
-    issue_summary = buildTaskIssueStatus(task)
     return {"status": "success", "message": "artist updated", **issue_summary}
 
 
@@ -1431,13 +1441,7 @@ def metadata_artists():
             biography_updated = biography is not None
             photo_updated = artist_photo is not None
 
-            if primary_changed:
-                new_artist, status = Artist.get_or_create(name=new_name)
-                # fill new_artist with old_artist's artist_info_json
-                if status and old_artist.artist_info_json and not new_artist.artist_info_json:
-                    new_artist.artist_info_json = old_artist.artist_info_json
-                    new_artist.save()
-            elif not (biography_updated or photo_updated):
+            if not (primary_changed or biography_updated or photo_updated):
                 logMetadataEvent(
                     logging.INFO,
                     "artist_form_update",
@@ -1452,15 +1456,15 @@ def metadata_artists():
                 return {"status": "success", "message": "no change needed"}
 
             try:
-                if primary_changed:
-                    target_artist = assignPrimaryArtist(old_artist, new_artist)
-                if biography is not None or artist_photo is not None:
-                    updateArtistMetadata(
-                        current_app.config,
-                        target_artist,
-                        biography=biography,
-                        imageFile=artist_photo,
-                    )
+                with editArtist(
+                    current_app.config, old_artist if primary_changed else target_artist,
+                    primary_name=new_name if primary_changed else None,
+                    biography=biography, image_file=artist_photo, inherit_profile=True,
+                ) as target_artist:
+                    card = buildMetadataArtistCardData(target_artist)
+            except (OSError, DatabaseError):
+                logger.exception("Could not save artist %s", artist_id)
+                return {"status": "error", "message": "Could not save artist metadata"}, 500
             except ValueError as exc:
                 logMetadataEvent(
                     logging.WARNING,
@@ -1489,7 +1493,7 @@ def metadata_artists():
 
             responsePayload = {
                 "status": "success",
-                "artist": buildMetadataArtistCardData(target_artist),
+                "artist": card,
                 "removed_artist_id": str(old_artist.id) if primary_changed else None,
             }
 

@@ -283,6 +283,18 @@ class MetadataReviewActionsTestCase(FrontendTestBase):
         self.assertIn(f"task_id={self.task.id}", log_content)
         self.assertIn(f"requested_artist_id={self.artist.id}", log_content)
 
+    def test_review_artist_rejects_bad_photo_before_creating_primary(self) -> None:
+        response = self.client.post(
+            f"/metadata/review-tasks/{self.task.id}/artists/{self.artist.id}",
+            data={"primary_name": "New target", "artist_photo": (io.BytesIO(b"bad"), "bad.jpg")},
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json["message"], "Invalid artist image")
+        self.assertIsNone(Artist.get_or_none(Artist.name == "New target"))
+        self.assertIsNone(Artist.get_by_id(self.artist.id).real_artist_id)
+        self.assertEqual(Album.get_by_id(self.album.id).artist_id, self.artist.id)
+        self.assertEqual(Track.get_by_id(self.track.id).artist_id, self.artist.id)
+
     def test_review_task_artist_update_persists_uploaded_photo(self):
         artist_task = ReviewTask.create(
             entity_type="artist",
