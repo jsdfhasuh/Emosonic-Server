@@ -44,7 +44,14 @@
         </div>
         <div class="form-group">
           <label for="biography" data-i18n-en="Biography:" data-i18n-zh="艺人简介：">Biography:</label>
-          <textarea id="biography" rows="6" placeholder="Artist biography" data-i18n-en="Artist biography" data-i18n-zh="艺人简介" data-i18n-attr="placeholder"></textarea>
+          <textarea id="biography" rows="6" aria-describedby="biographyStatus" placeholder="Artist biography" data-i18n-en="Artist biography" data-i18n-zh="艺人简介" data-i18n-attr="placeholder"></textarea>
+          <div id="biographyStatus" class="form-text" role="status">
+            <span id="biographyLoading" data-i18n-en="Loading biography…" data-i18n-zh="正在读取简介…">Loading biography…</span>
+            <span id="biographyFailed" hidden>
+              <span data-i18n-en="Could not load the biography. Leave it untouched to keep the saved text." data-i18n-zh="简介读取失败。未编辑时会保留原简介。">Could not load the biography. Leave it untouched to keep the saved text.</span>
+              <button type="button" class="btn btn-link py-3" id="retryBiography" data-i18n-en="Retry" data-i18n-zh="重试">Retry</button>
+            </span>
+          </div>
         </div>
         <div class="form-group">
           <label data-i18n-en="Current photo:" data-i18n-zh="当前照片：">Current photo:</label>
@@ -107,30 +114,45 @@ async function loadData() {
     }
 }
 
-async function loadArtistMetadataForModal(artist, signal) {
-    const biographyField = document.getElementById('biography');
+const biographyField = document.getElementById('biography');
+const applyArtist = document.querySelector('#editForm button[type=submit]');
+
+function updateArtistForm(edit) {
+    const primary = document.getElementById('primaryArtist').value.trim();
+    const changed = edit.biographyEdited || artistPhotoInput.files.length > 0
+        || (primary && primary !== document.getElementById('artistName').value);
+    applyArtist.disabled = edit.saving || !changed;
+    document.getElementById('biographyLoading').hidden = edit.read !== 'loading';
+    document.getElementById('biographyFailed').hidden = edit.read !== 'failed';
+}
+
+async function loadArtistMetadataForModal(edit) {
+    const { signal } = edit;
     const photoPreview = document.getElementById('artistPhotoPreview');
-    biographyField.value = '';
-    let biographyEdited = false;
-    biographyField.addEventListener('input', () => { biographyEdited = true; }, { once: true, signal });
-    photoPreview.src = artist.image;
-    photoPreview.style.display = 'block';
+    edit.read = 'loading';
+    updateArtistForm(edit);
 
     try {
-        const response = await webFetch(`${artistInfoUrl}?f=json&id=${artist.id}${password}`, { signal });
-        if (!response.ok) {
-            return;
-        }
+        const response = await webFetch(`${artistInfoUrl}?f=json&id=${edit.returnId}${password}`, { signal });
+        if (!response.ok) throw new Error(`Artist detail HTTP ${response.status}`);
         const data = await response.json();
         if (signal.aborted) return;
-        const info = data['subsonic-response'].artistInfo2 || {};
-        if (!biographyEdited) biographyField.value = info.biography || '';
+        const result = data?.['subsonic-response'];
+        const info = result?.artistInfo2;
+        if (result?.status !== 'ok' || !info || typeof info !== 'object' || Array.isArray(info)
+            || (info.biography != null && typeof info.biography !== 'string')) {
+            throw new Error('Invalid artist detail');
+        }
+        edit.read = 'ready';
+        if (!edit.biographyEdited) biographyField.value = info.biography || '';
         if (!photoPreview.dataset.previewUrl && (info.largeImageUrl || info.mediumImageUrl || info.smallImageUrl)) {
             photoPreview.src = info.largeImageUrl || info.mediumImageUrl || info.smallImageUrl;
         }
     } catch (error) {
-        if (!signal.aborted) console.error('Error loading artist metadata:', error);
+        if (signal.aborted) return;
+        edit.read = 'failed';
     }
+    updateArtistForm(edit);
 }
 
 const artistPhotoInput = document.getElementById('artistPhoto');
@@ -300,20 +322,34 @@ function applyArtistModalChanges(successData) {
 const artistEditor = document.getElementById('editModal');
 let activeArtistEdit;
 
+document.getElementById('editForm').addEventListener('input', event => {
+    if (!activeArtistEdit) return;
+    if (event.target === biographyField) activeArtistEdit.biographyEdited = true;
+    updateArtistForm(activeArtistEdit);
+});
+document.getElementById('retryBiography').addEventListener('click', () => {
+    if (activeArtistEdit?.read !== 'failed') return;
+    biographyField.focus();
+    loadArtistMetadataForModal(activeArtistEdit);
+});
+
 function openEditModal(artist, card) {
     const load = new AbortController();
-    const edit = { returnId: artist.id };
+    const edit = { returnId: artist.id, signal: load.signal, biographyEdited: false };
     activeArtistEdit = edit;
     document.getElementById('artistId').value = artist.id;
     document.getElementById('artistName').value = artist.name;
     document.getElementById('primaryArtist').value = '';
     document.getElementById('artistPhoto').value = '';
+    biographyField.value = '';
+    const preview = document.getElementById('artistPhotoPreview');
+    preview.src = artist.image;
+    preview.style.display = 'block';
     artistEditor.querySelector('.modal-body').scrollTop = 0;
     artistEditor.addEventListener('hidden.bs.modal', () => {
         activeArtistEdit = null;
         load.abort();
         activeArtistAutocomplete?.clear();
-        const preview = document.getElementById('artistPhotoPreview');
         if (preview.dataset.previewUrl) {
             URL.revokeObjectURL(preview.dataset.previewUrl);
             delete preview.dataset.previewUrl;
@@ -323,7 +359,7 @@ function openEditModal(artist, card) {
         (target || artistSearchInput).focus();
     }, { once: true });
     bootstrap.Modal.getOrCreateInstance(artistEditor).show(card);
-    loadArtistMetadataForModal(artist, load.signal);
+    loadArtistMetadataForModal(edit);
 }
 
 function showSuccessToast(message = 'Saved successfully.') {
@@ -352,12 +388,12 @@ document.getElementById('editForm').onsubmit = async function(e) {
     e.preventDefault();
 
     const edit = activeArtistEdit;
-    if (!edit || edit.saving) return;
+    if (!edit || edit.saving || applyArtist.disabled) return;
     edit.saving = true;
+    updateArtistForm(edit);
     const artistId = document.getElementById('artistId').value;
     const artistName = document.getElementById('artistName').value;
     const primaryArtist = document.getElementById('primaryArtist').value.trim();
-    const biography = document.getElementById('biography').value;
     const artistPhoto = document.getElementById('artistPhoto').files[0];
 
     try {
@@ -366,7 +402,8 @@ document.getElementById('editForm').onsubmit = async function(e) {
         requestData.append('id', artistId);
         requestData.append('name', artistName);
         requestData.append('primary_name', primaryArtist || '');
-        requestData.append('biography', biography);
+        // An omitted field preserves the target's biography. An explicit empty value clears it.
+        if (edit.biographyEdited) requestData.append('biography', biographyField.value);
         if (artistPhoto) {
             requestData.append('artist_photo', artistPhoto);
         }
@@ -392,6 +429,7 @@ document.getElementById('editForm').onsubmit = async function(e) {
         alert(metadataArtistI18nText('Save failed:', '保存失败：') + ' ' + error.message);
     } finally {
         edit.saving = false;
+        if (activeArtistEdit === edit) updateArtistForm(edit);
     }
 };
 

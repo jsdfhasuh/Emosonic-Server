@@ -478,6 +478,113 @@ async function verifyBilingualNotices(browser) {
   log({bilingualPlaylistAndDaemonNotices:true});
 }
 
+async function verifyArtistBiography(page) {
+  const details = /\/rest\/getArtistInfo2(?:\.view)?\?/;
+  const editor = page.locator('#editModal.show');
+  const bio = editor.locator('#biography');
+  const apply = editor.locator('button[type=submit]');
+  const primary = editor.locator('#primaryArtist');
+  const post = req => req.url()===base+'/artists' && req.method()==='POST';
+  const writes = [];
+  page.on('request',req => { if (post(req)) writes.push(req); });
+  await page.goto(base+'/metadata?tab=artists');
+  const cards = page.locator('.artist-card');
+  await cards.nth(1).waitFor();
+  const [source,target] = await cards.evaluateAll(nodes => nodes.slice(0,2).map(n=>n.dataset.artistCardId));
+  const card = id => page.locator('[data-artist-card-id="'+id+'"]');
+  const ready = async value => {
+    await editor.locator('#biographyLoading').waitFor({state:'hidden'});
+    assert.ok(await editor.locator('#biographyFailed').isHidden());
+    if (value!==undefined) assert.equal(await bio.inputValue(),value);
+  };
+  const reopen = async (id,value) => {
+    await page.reload();
+    await card(id).click();
+    await ready(value);
+  };
+  const save = async (id,includesBio) => {
+    const before = writes.length;
+    const [reply] = await Promise.all([page.waitForResponse(r=>post(r.request())),apply.click()]);
+    assert.equal(reply.status(),200);
+    await editor.waitFor({state:'hidden'});
+    assert.equal(writes.length,before+1);
+    assert.equal(writes.at(-1).postDataBuffer().includes(Buffer.from('name="biography"')),includesBio);
+    assert.ok(await card(id).evaluate(n=>n===document.activeElement));
+  };
+  const seed = 'Original biography';
+  await card(source).click();
+  await ready();
+  await bio.fill(seed);
+  await save(source,true);
+
+  // Hold the real response until after an attempted submit, then test a user edit.
+  for (const edit of [false,true]) {
+    let release;
+    const hold = new Promise(resolve=>release=resolve);
+    await page.route(details,async route => {
+      const response = await route.fetch();
+      await hold;
+      await route.fulfill({response});
+    },{times:1});
+    const before = writes.length;
+    try {
+      await card(source).click();
+      await editor.locator('#biographyLoading').waitFor();
+      assert.ok(await apply.isDisabled());
+      await primary.press('Enter');
+      assert.ok(await editor.isVisible());
+      assert.equal(writes.length,before);
+      if (edit) await bio.fill('Typed while loading');
+    } finally { release(); }
+    await ready(edit?'Typed while loading':seed);
+    assert.equal(writes.length,before);
+    if (edit) await save(source,true);
+    else await page.keyboard.press('Escape');
+  }
+  await page.route(details,route=>route.abort('failed'),{times:1});
+  await card(source).click();
+  await editor.locator('#retryBiography').waitFor();
+  assert.ok(await apply.isDisabled());
+  await editor.locator('#retryBiography').click();
+  assert.ok(await bio.evaluate(node=>node===document.activeElement));
+  await ready('Typed while loading');
+  assert.ok(await apply.isDisabled());
+  await bio.clear();
+  await save(source,true);
+  await reopen(source,'');
+  await page.keyboard.press('Escape');
+  await page.route(details,route=>route.fulfill({json:{'subsonic-response':{status:'failed'}}}),{times:1});
+  await card(source).click();
+  await editor.locator('#retryBiography').waitFor();
+  await bio.fill(seed);
+  await save(source,true);
+
+  // Replacing the photo with unavailable details must omit the biography.
+  await page.route(details,route=>route.fulfill({status:503,body:'unavailable'}),{times:1});
+  await card(source).click();
+  await editor.locator('#retryBiography').waitFor();
+  assert.ok(await apply.isDisabled());
+  await editor.locator('#artistPhoto').setInputFiles(path.join(__dirname,'../assets/cover.jpg'));
+  await save(source,false);
+  await reopen(source,seed);
+  await page.keyboard.press('Escape');
+
+  // A loaded but untouched source biography must not replace the target's text.
+  await card(target).click();
+  await ready();
+  const name = await editor.locator('#artistName').inputValue();
+  await bio.fill('Keep target');
+  await save(target,true);
+  await card(source).click();
+  await ready(seed);
+  await primary.fill(name);
+  await save(target,false);
+  await reopen(target,'Keep target');
+  await page.keyboard.press('Escape');
+  assert.equal(writes.length,7);
+  log({artistBiographyGuard:true,explicitClear:true,photoAndMergePreserved:true,writes:writes.length});
+}
+
 async function verifyMetadataFields(page) {
   const viewport = page.viewportSize();
   const scheme = await page.evaluate(() => document.documentElement.dataset.bsTheme);
@@ -1017,6 +1124,7 @@ async function run(browser) {
   log({resumeWithoutEnqueue:true,accountChangeRevoked:true});
   for (const locale of ['zh-CN','en-US']) await verifySelectionAndAccountMessages(browser,locale);
   await verifyBilingualNotices(browser);
+  await verifyArtistBiography(await account(browser,'alice','Alic3'));
   assert.deepEqual(errors,[]);
   assert.deepEqual(external,[]);
   log({passed:true});
