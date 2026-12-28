@@ -3414,7 +3414,12 @@ def _broadcast_source_samples(
         legacy = {
             "through": legacy["through"],
             "ceilingMs": last["serverUpdatedAtMs"] + _MAX_PLAYBACK_SAMPLE_LEAD_MS,
-            "controlVersion": last["controlVersion"],
+            # Handoff completion stores the verified applied version of the
+            # new authority, without an ordinary playback.update cursor.
+            "controlVersion": (
+                last["appliedControlVersion"] if last.get("mode") == "handoff"
+                else last["controlVersion"]
+            ),
         }
     # No missing request could have applied a later control version.
     # Its queue occurrence and execution still have to pass the usual
