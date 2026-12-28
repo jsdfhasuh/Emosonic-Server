@@ -3407,15 +3407,6 @@ def _broadcast_source_samples(
             legacy = {"through": last["clientSeq"] - 1, "beforeMs": registered_ms}
     if legacy and resuming:
         legacy["beforeMs"] = max(legacy["beforeMs"], registered_ms)
-    # Within the overlap we can maintain an existing pause on the same
-    # item without starting audio, changing tracks or rolling it back.
-    continuing_pause = (
-        last.get("state") == payload["state"] == "paused"
-        and last.get("trackId") == payload.get("trackId")
-        and last.get("appliedControlVersion") == payload.get("appliedControlVersion")
-        and sampled >= last["positionSampledAtServerMs"]
-        and payload["positionMs"] >= last["positionMs"]
-    )
     # Paused and stopped positions do not advance in transit. Only a
     # non-regressing observation of this connection's confirmed item can
     # settle late. Never use this exception to resume or project playback.
@@ -3435,8 +3426,10 @@ def _broadcast_source_samples(
             else "Source playback position sample is not fresh"
         )
 
+    # Even a pause further along in the same song can be an old seek.
+    # Reject before writing the device row or consuming the new sequence.
     if (
-        passive and resumed and legacy and not continuing_pause
+        passive and resumed and legacy
         and payload["clientSeq"] <= legacy["through"]
         and sampled <= legacy["beforeMs"]
     ):
