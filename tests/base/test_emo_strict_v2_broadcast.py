@@ -3094,7 +3094,7 @@ class StrictV2BroadcastTestCase(EmoWebSocketTestCase):
 
     def _replay_after_applied_pause(
         self, skew: int, requeue: bool, twice: bool, history: str = "group",
-        *, pause_delta: int = 1, sample_offset: int = 40,
+        *, pause_delta: int = 1, sample_offset: int = 40, lead: int = 0,
     ) -> None:
         if history in ("solo", "previous"):
             source, _, controller = self.connect_broadcast_devices()
@@ -3107,7 +3107,8 @@ class StrictV2BroadcastTestCase(EmoWebSocketTestCase):
             self.update_source_playback(source, seq, at, positionMs=position, state=state)
             return self.get_messages(source)
 
-        old = [(2, sample, 12400, "playing"), (3, sample + pause_delta, 7500, "paused")]
+        old = [(2, sample + lead, 12400, "playing"),
+               (3, sample + lead + pause_delta, 7500, "paused")]
         # Exercise the actual pre-upgrade record layout at write time. Do
         # not clear history after the fact or reject the old request early.
         def group_only(previous, broadcast_id, resuming, registered_ms, payload,
@@ -3124,13 +3125,18 @@ class StrictV2BroadcastTestCase(EmoWebSocketTestCase):
         elif history == "previous":
             # The intermediate release recorded only in-group fingerprints.
             writer = mock.patch.object(emo_store, "_broadcast_source_samples", side_effect=group_only)
-        with writer:
+        with writer, mock.patch.object(emo_ws, "_server_time_ms", return_value=sample) as clock:
             self._push(report(*old[0]), "playback.update")
+            self.assertEqual(getDevicePlaybackState(context, "authority-1")["serverUpdatedAtMs"],
+                             sample)
             if history in ("solo", "previous"):
                 events = self.start_strict_broadcast(controller, participants=["participant-1"])
                 bid = self.get_ack(events, "broadcast-start-1")["payload"]["broadcastId"]
                 self.get_messages(source)
+            clock.return_value = sample + 1
             self._push(report(*old[1]), "playback.update")
+            self.assertEqual(getDevicePlaybackState(context, "authority-1")["serverUpdatedAtMs"],
+                             sample + 1)
         self._restart_socketio()
         if twice:
             self._restart_socketio()
@@ -3145,12 +3151,14 @@ class StrictV2BroadcastTestCase(EmoWebSocketTestCase):
         with mock.patch.object(emo_ws.state, "get_client_for_sid", side_effect=lambda sid: {
             **lookup(sid), "connectedAt": registered / 1000,
         }), mock.patch.object(emo_ws, "_handle_strict_v2_playback_update", wraps=handler) as entry, \
-                mock.patch.object(emo_ws, "_server_time_ms", return_value=registered + 50):
+                mock.patch.object(emo_ws, "_server_time_ms", return_value=registered + 50) as clock:
             fresh = registered - sample_offset
             if requeue:
                 self.sync_source_queue(source, ["source-song-1", "source-song-2"],
                                        current_index=0, position_ms=8050, sampled_at_ms=fresh)
                 self.get_ack(self.get_messages(source), "source-queue-sync-1")
+                self.assertEqual([m["action"] for m in self._broadcast_events(member)],
+                                 ["broadcast.waiting"])
             first = report(1, fresh, 8050, "paused")
             if history in ("legacy", "previous"):
                 # A pause may also be an old forward seek. Never consume a
@@ -3161,7 +3169,9 @@ class StrictV2BroadcastTestCase(EmoWebSocketTestCase):
                 self.assertEqual(emo_ws.getPersistentBroadcastState(bid)["lifecycleState"],
                                  "waitingForSource")
                 self.assertEqual(getDevicePlaybackState(context, "authority-1")["clientSeq"], 3)
-                fresh = registered + 10
+                self.assertEqual(self._broadcast_events(member), [])
+                clock.return_value += 1125
+                fresh = clock.return_value - 90
                 first = self._fresh_source_report(source, 1, fresh, 8050, "paused")
             self._push(first, "broadcast.resume")
             self.assertEqual(round(entry.call_args.args[1]["connectedAt"] * 1000), registered)
@@ -3259,7 +3269,58 @@ class StrictV2BroadcastTestCase(EmoWebSocketTestCase):
     def test_legacy_group_only_history_missing_pre_group_play(self):
         self._replay_after_applied_pause(39, True, True, "previous", pause_delta=-5)
 
-    def _forward_pause_replay(self, *, waiting, skew):
+    def test_legacy_positive_clock_lead_after_registration(self):
+        self._replay_after_applied_pause(39, False, False, "legacy", lead=40, sample_offset=-10)
+
+    def test_legacy_positive_clock_lead_before_group_then_double_restart(self):
+        self._replay_after_applied_pause(39, True, True, "previous", lead=40,
+                                         pause_delta=-5, sample_offset=-10)
+
+    def test_known_positive_clock_lead_allows_new_pause_immediately(self):
+        self._replay_after_applied_pause(39, True, True, "group", lead=40, sample_offset=-10)
+
+    def _legacy_live_report_during_clock_overlap(self, *, local):
+        source, _, _, bid = self._start_source_race()
+        context = "context-broadcast-source"
+        t = int(time.time() * 1000)
+        with mock.patch.object(emo_store, "_broadcast_source_samples", return_value=None), \
+                mock.patch.object(emo_ws, "_server_time_ms", return_value=t):
+            self.update_source_playback(source, 3, t + 40, positionMs=7500, state="paused")
+            self._push(self.get_messages(source), "playback.update")
+        self._restart_socketio()
+        source = self._reconnect_broadcast_source()
+        lookup = emo_ws.state.get_client_for_sid
+        with mock.patch.object(emo_ws.state, "get_client_for_sid", side_effect=lambda sid: {
+            **lookup(sid), "connectedAt": (t + 39) / 1000,
+        }), mock.patch.object(emo_ws, "_server_time_ms", return_value=t + 60):
+            # A forged future version must never be enough to bypass the
+            # queue ACK. The next real operation is still free to use seq 1.
+            self.update_source_playback(source, 2, t + 49, appliedControlVersion=2)
+            self.get_error(self.get_messages(source), "source-update-2")
+            self.assertEqual(getDevicePlaybackState(context, "authority-1")["clientSeq"], 3)
+            self.assertEqual(emo_ws.getPersistentBroadcastState(bid)["lifecycleState"],
+                             "waitingForSource")
+            if local:
+                self.update_source_playback(
+                    source, 1, t + 49, origin="localUser", executionStatus="committed",
+                    epoch=1, queueIndex=0, observedControlVersion=1, intentId="live-seek",
+                    state="paused", positionMs=9600,
+                )
+            else:
+                self.update_source_playback(source, 4, t + 49, state="paused", positionMs=9600)
+            resume = self._push(self.get_messages(source), "broadcast.resume")["payload"]
+            self.assertEqual((resume["state"], resume["positionMs"]), ("paused", 9600))
+            actual = getDevicePlaybackState(context, "authority-1")
+            self.assertEqual(actual["clientSeq"], 1 if local else 4)
+            self.assertEqual(actual["appliedControlVersion"], 2 if local else 1)
+
+    def test_legacy_allows_unused_sequence_during_clock_overlap(self):
+        self._legacy_live_report_during_clock_overlap(local=False)
+
+    def test_legacy_allows_explicit_seek_during_clock_overlap(self):
+        self._legacy_live_report_during_clock_overlap(local=True)
+
+    def _forward_pause_replay(self, *, waiting, skew, lead=0):
         source, _, _, bid = self._start_source_race()
         context = "context-broadcast-source"
         sample = int(time.time() * 1000)
@@ -3268,9 +3329,10 @@ class StrictV2BroadcastTestCase(EmoWebSocketTestCase):
             self.update_source_playback(source, seq, at, positionMs=position, state="paused")
             return self.get_messages(source)
 
-        with mock.patch.object(emo_store, "_broadcast_source_samples", return_value=None):
-            self._push(old_pause(2, sample, 12400), "playback.update")
-            self._push(old_pause(3, sample - 5, 7500), "playback.update")
+        with mock.patch.object(emo_store, "_broadcast_source_samples", return_value=None), \
+                mock.patch.object(emo_ws, "_server_time_ms", return_value=sample):
+            self._push(old_pause(2, sample + lead, 12400), "playback.update")
+            self._push(old_pause(3, sample + lead - 5, 7500), "playback.update")
         self._restart_socketio()
         source = self._reconnect_broadcast_source()
         member, _ = self._register_restarted_member()
@@ -3280,9 +3342,10 @@ class StrictV2BroadcastTestCase(EmoWebSocketTestCase):
         lookup = emo_ws.state.get_client_for_sid
         with mock.patch.object(emo_ws.state, "get_client_for_sid", side_effect=lambda sid: {
             **lookup(sid), "connectedAt": registered / 1000,
-        }), mock.patch.object(emo_ws, "_server_time_ms", return_value=registered + 50):
+        }), mock.patch.object(emo_ws, "_server_time_ms", return_value=registered + 50) as clock:
             if not waiting:
-                self._push(self._fresh_source_report(source, 1, registered + 10, 8050, "paused"),
+                clock.return_value = sample + 1001
+                self._push(self._fresh_source_report(source, 1, clock.return_value, 8050, "paused"),
                            "broadcast.resume")
                 resume = self._push(self.get_messages(member), "broadcast.resume")["payload"]
                 self.send_broadcast_feedback(member, bid, resume)
@@ -3292,14 +3355,15 @@ class StrictV2BroadcastTestCase(EmoWebSocketTestCase):
             self.assertEqual((before["clientSeq"], before["positionMs"]),
                              (3, 7500) if waiting else (1, 8050))
             for _ in range(2):
-                error = self.get_error(old_pause(2, sample, 12400), "source-update-2")["payload"]
+                error = self.get_error(old_pause(2, sample + lead, 12400), "source-update-2")["payload"]
                 self.assertEqual(error["message"], "Source playback needs a post-registration sample")
                 self.assertEqual(self._broadcast_events(member), [])
                 self.assertEqual(getDevicePlaybackState(context, "authority-1"), before)
                 self.assertEqual(emo_ws.getPersistentBroadcastState(bid)["lifecycleState"],
                                  "waitingForSource" if waiting else "active")
             seq = 1 if waiting else 2
-            replies = self._fresh_source_report(source, seq, registered + 30, 9600, "playing")
+            clock.return_value = sample + 1030
+            replies = self._fresh_source_report(source, seq, clock.return_value, 9600, "playing")
             self._push(replies, "playback.update")
             self._push(self.get_messages(member), "broadcast.resume" if waiting else "broadcast.play")
             actual = getDevicePlaybackState(context, "authority-1")
@@ -3312,6 +3376,12 @@ class StrictV2BroadcastTestCase(EmoWebSocketTestCase):
     def test_legacy_forward_pause_after_applied_cannot_consume_sequence(self):
         self._forward_pause_replay(waiting=False, skew=40)
 
+    def test_legacy_forward_pause_positive_clock_lead_waiting(self):
+        self._forward_pause_replay(waiting=True, skew=39, lead=40)
+
+    def test_legacy_forward_pause_at_max_clock_lead_after_applied(self):
+        self._forward_pause_replay(waiting=False, skew=39, lead=1000)
+
     def test_legacy_pause_cannot_stop_playback_after_resampling(self):
         source, _, _, bid = self._start_source_race()
         sample = int(time.time() * 1000)
@@ -3320,7 +3390,8 @@ class StrictV2BroadcastTestCase(EmoWebSocketTestCase):
             self.update_source_playback(source, seq, stamp, positionMs=position, state=state)
             return self.get_messages(source)
 
-        with mock.patch.object(emo_store, "_broadcast_source_samples", return_value=None):
+        with mock.patch.object(emo_store, "_broadcast_source_samples", return_value=None), \
+                mock.patch.object(emo_ws, "_server_time_ms", return_value=sample):
             self._push(report(2, sample, 12400, "paused"), "playback.update")
             self._push(report(3, sample - 5, 7500, "playing"), "playback.update")
         self._restart_socketio()
@@ -3332,10 +3403,10 @@ class StrictV2BroadcastTestCase(EmoWebSocketTestCase):
         lookup = emo_ws.state.get_client_for_sid
         with mock.patch.object(emo_ws.state, "get_client_for_sid", side_effect=lambda sid: {
             **lookup(sid), "connectedAt": registered / 1000,
-        }), mock.patch.object(emo_ws, "_server_time_ms", return_value=registered + 50):
+        }), mock.patch.object(emo_ws, "_server_time_ms", return_value=sample + 1010):
             # Use a distinct request ID on the new socket. Do not consume
             # sequence 2 or its request ID before the reverse replay.
-            self._push(report(1, registered + 10, 8050, "playing"), "broadcast.resume")
+            self._push(report(1, sample + 1010, 8050, "playing"), "broadcast.resume")
             resumed = self._push(self.get_messages(member), "broadcast.resume")["payload"]
             self.send_broadcast_feedback(member, bid, resumed)
             self._push(self.get_messages(member), "broadcast.feedback")
@@ -3349,7 +3420,7 @@ class StrictV2BroadcastTestCase(EmoWebSocketTestCase):
                 self.assertEqual(state["snapshot"]["state"], "playing")
                 self.assertEqual(state["broadcastRevision"], resumed["broadcastRevision"])
                 self.assertEqual(state["participantStates"][0]["syncStatus"], "applied")
-            self._push(report(3, registered + 10, 8050, "paused"), "playback.update")
+            self._push(report(3, sample + 1010, 8050, "paused"), "playback.update")
             self._push(self.get_messages(member), "broadcast.pause")
 
     def test_after_resume_replay_solo_60(self):
@@ -3394,7 +3465,7 @@ class StrictV2BroadcastTestCase(EmoWebSocketTestCase):
         lookup = emo_ws.state.get_client_for_sid
         with mock.patch.object(emo_ws.state, "get_client_for_sid", side_effect=lambda sid: {
             **lookup(sid), "connectedAt": registered / 1000,
-        }), mock.patch.object(emo_ws, "_server_time_ms", return_value=registered + 50):
+        }), mock.patch.object(emo_ws, "_server_time_ms", return_value=registered + 50) as clock:
             error = self.get_error(play(), "source-update-%d" % seq)["payload"]
             self.assertEqual(error["code"], "conflict")
             self.assertEqual(emo_ws.getPersistentBroadcastState(bid)["lifecycleState"],
@@ -3405,7 +3476,9 @@ class StrictV2BroadcastTestCase(EmoWebSocketTestCase):
                 self.update_source_playback(source, 2, registered + 20,
                                             positionMs=8050, state="paused")
             else:
-                stamp = registered + 20 if history == "legacy" else registered - 40
+                if history == "legacy":
+                    clock.return_value += 1125
+                stamp = clock.return_value - 90
                 self.update_source_playback(source, 1, stamp,
                                             positionMs=8050, state="paused")
             resumed = self._push(self.get_messages(source), "broadcast.resume")["payload"]

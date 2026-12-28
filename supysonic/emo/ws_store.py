@@ -3375,6 +3375,9 @@ def _strict_playback_update_canonical(
     return canonical
 
 
+_MAX_PLAYBACK_SAMPLE_LEAD_MS = 1000
+
+
 def _broadcast_source_samples(
     previous: dict, broadcast_id: Optional[str], resuming: bool, registered_ms: int,
     payload: dict, fingerprint: str, now_ms: int, *, current_target: bool,
@@ -3395,8 +3398,8 @@ def _broadcast_source_samples(
     passive = payload["origin"] == "passive"
 
     # A pre-upgrade row may have no proof for earlier requests. Neither
-    # sequence 1 nor a timestamp shared with a new pause proves the report
-    # came from this socket. Keep the registration boundary across resume.
+    # sequence 1 nor a timestamp just after registration proves the report
+    # came from this socket. The old source clock could have been ahead.
     legacy = window.get("legacy")
     last = previous.get("_canonicalUpdate") or {}
     if "prior" not in window and last and previous.get("_requestFingerprint"):
@@ -3404,9 +3407,26 @@ def _broadcast_source_samples(
         # The final sequence is known exactly by its fingerprint. Only the
         # earlier numbers are ambiguous when reused by the new connection.
         if last["clientSeq"] > 1:
-            legacy = {"through": last["clientSeq"] - 1, "beforeMs": registered_ms}
-    if legacy and resuming:
-        legacy["beforeMs"] = max(legacy["beforeMs"], registered_ms)
+            legacy = {"through": last["clientSeq"] - 1}
+    if legacy and "ceilingMs" not in legacy:
+        # Also migrate windows that only recorded registration. Freeze this
+        # bound once, never advance it on subsequent reports or reconnects.
+        legacy = {
+            "through": legacy["through"],
+            "ceilingMs": last["serverUpdatedAtMs"] + _MAX_PLAYBACK_SAMPLE_LEAD_MS,
+            "controlVersion": last["controlVersion"],
+        }
+    # No missing request could have applied a later control version.
+    # Its queue occurrence and execution still have to pass the usual
+    # transaction checks, including the current connection's queue ACK.
+    if (
+        passive and resumed and legacy and payload["clientSeq"] <= legacy["through"]
+        and payload["appliedControlVersion"] <= legacy["controlVersion"]
+        and sampled <= max(registered_ms, legacy["ceilingMs"])
+    ):
+        raise PlaybackControlTransactionConflictError(
+            "Source playback needs a post-registration sample"
+        )
     # Paused and stopped positions do not advance in transit. Only a
     # non-regressing observation of this connection's confirmed item can
     # settle late. Never use this exception to resume or project playback.
@@ -3426,16 +3446,6 @@ def _broadcast_source_samples(
             else "Source playback position sample is not fresh"
         )
 
-    # Even a pause further along in the same song can be an old seek.
-    # Reject before writing the device row or consuming the new sequence.
-    if (
-        passive and resumed and legacy
-        and payload["clientSeq"] <= legacy["through"]
-        and sampled <= legacy["beforeMs"]
-    ):
-        raise PlaybackControlTransactionConflictError(
-            "Source playback needs a post-registration sample"
-        )
     if passive:
         latest = max(latest, min(sampled, now_ms + 50))
         recent[fingerprint] = sampled
@@ -3448,7 +3458,9 @@ def _broadcast_source_samples(
         "latestMs": latest,
         "recent": {key: at for key, at in recent.items() if at >= cutoff},
         "prior": {key: at for key, at in prior.items() if at >= cutoff},
-        "legacy": legacy if legacy and legacy["beforeMs"] >= cutoff else None,
+        # A late stop can outlive the packet history. Retire this bound
+        # only when the ordering check alone rejects every missing sample.
+        "legacy": legacy if legacy and legacy["ceilingMs"] >= latest - 100 else None,
     }
 
 
@@ -3927,7 +3939,10 @@ def applyStrictPlaybackUpdate(
                 )
             current_client_seq = settled_client_seq if same_scope else 0
             incoming_client_seq = payload["clientSeq"]
-            if payload["positionSampledAtServerMs"] > server_updated_at_ms + 1000:
+            if (
+                payload["positionSampledAtServerMs"]
+                > server_updated_at_ms + _MAX_PLAYBACK_SAMPLE_LEAD_MS
+            ):
                 raise ValueError(
                     "positionSampledAtServerMs is too far in the future"
                 )
@@ -3967,10 +3982,21 @@ def applyStrictPlaybackUpdate(
                 raise PlaybackControlTransactionConflictError(
                     "Source queue occurrence must be confirmed on this connection"
                 )
+            broadcast_samples = None
+            if registered_at_ms is not None:
+                broadcast_samples = _broadcast_source_samples(
+                    existing_json if same_device else {}, source_broadcast_id, bool(waiting_broadcast),
+                    registered_at_ms, payload, request_fingerprint, server_updated_at_ms,
+                    current_target=(
+                        same_scope and record.track_id is not None
+                        and payload.get("trackId") == record.track_id
+                        and payload.get("appliedControlVersion") == record.control_version
+                    ),
+                )
             if waiting_broadcast or staged_queue:
-                # A queue ACK is not an observation. Keep the last real sample
-                # across reconnects and reject earlier reports even within the
-                # registration clock tolerance (including play before pause).
+                # A queue ACK is not an observation. Check the migration
+                # window first so an old clock ahead of this sample gets
+                # one deferred resample instead of an immediate retry.
                 sampled_ms = payload["positionSampledAtServerMs"]
                 previous = existing_json.get("_canonicalUpdate") or {}
                 if (
@@ -3987,17 +4013,6 @@ def applyStrictPlaybackUpdate(
                     raise PlaybackControlTransactionConflictError(
                         "Source resume position sample is not fresh"
                     )
-            broadcast_samples = None
-            if registered_at_ms is not None:
-                broadcast_samples = _broadcast_source_samples(
-                    existing_json if same_device else {}, source_broadcast_id, bool(waiting_broadcast),
-                    registered_at_ms, payload, request_fingerprint, server_updated_at_ms,
-                    current_target=(
-                        same_scope and record.track_id is not None
-                        and payload.get("trackId") == record.track_id
-                        and payload.get("appliedControlVersion") == record.control_version
-                    ),
-                )
             if staged_queue and payload["origin"] == "passive":
                 if payload.get("trackId") != record.track_id:
                     raise PlaybackControlTransactionConflictError(
