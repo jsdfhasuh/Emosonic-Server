@@ -148,6 +148,53 @@ test('source track selection publishes playback only with the new version and ig
     && payload.state === 'playing' && payload.appliedControlVersion === 4));
 });
 
+test('a local queue switch must settle before the user can start following', async t => {
+  const p = await setup(t);
+  const prior = p.options.respond;
+  let finish;
+  p.options.respond = (message, respond) => {
+    if (message.action !== 'queue.context.sync') return prior(message, respond);
+    finish = () => {
+      Object.assign(p.options.canonical, { trackId: 'a', currentIndex: 0, state: 'playing',
+        version: 8, controlVersion: 4, queueRevision: 3 });
+      p.options.deviceState = { trackId: 'a', state: 'playing' };
+      respond('system.ack', { action: message.action });
+      p.push(message.action, p.options.canonical);
+    };
+    return true;
+  };
+  await p.click('next');
+  assert.equal(p.node('follow-start').disabled, true);
+  finish();
+  await p.flush();
+  assert.equal(p.node('follow-start').disabled, false);
+  assert.equal(p.requests('follow.start').length, 0);
+});
+
+test('a clock step prompts a real ping before taking a new position, never a replay', async t => {
+  const p = await setup(t);
+  await p.click('play');
+  const before = p.updates();
+  const pings = p.requests('system.ping').length;
+  const prior = p.options.respond;
+  p.client.serverClockSample.serverTimeMs -= 2330;
+  p.options.respond = (message, respond) => {
+    if (message.action !== 'playback.update') return prior(message, respond);
+    p.push(message.action, { ...message.payload, sourceClientId: own.authorityClientId, serverUpdatedAtMs: p.now() });
+    p.audio.currentTime = 8;
+    return true;
+  };
+  await p.tick(1000);
+  const reports = p.requests('playback.update').slice(before).map(r => r.payload);
+  assert.equal(p.requests('system.ping').length, pings + 1);
+  assert.equal(reports.length, 2);
+  assert.equal(reports[0].positionSampledAtServerMs, p.now() - 2330);
+  assert.equal(reports[1].positionSampledAtServerMs, p.now());
+  assert.equal(reports[1].positionMs, 8000);
+  assert.ok(reports[1].clientSeq > reports[0].clientSeq);
+  assert.equal(p.audio.paused, false);
+});
+
 test('slow progress ACK coalesces timer ticks and samples once at send time', async t => {
   const p = await setup(t);
   await p.click('play');

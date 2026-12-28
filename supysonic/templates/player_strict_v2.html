@@ -99,6 +99,7 @@
     queueMutation: Promise.resolve(),
     feedbackMutation: Promise.resolve(),
     queuedProgress: null,
+    clockProbe: null,
     volumeMutation: Promise.resolve(),
     logLines: [],
   };
@@ -168,7 +169,7 @@
       && state.followLeaseKnown
       && state.client.capability('supportsFollow');
     document.getElementById('strict-follow-start').disabled = !followEnabled || followBusy()
-      || handoffBusy() || Boolean(state.activeBroadcastId);
+      || handoffBusy() || Boolean(state.activeBroadcastId) || Boolean(state.localSelection);
     document.getElementById('strict-follow-stop').disabled = !ready || !state.followingContextId
       || state.followStarting || Boolean(state.followStop);
     document.getElementById('strict-follow-source').disabled = followBusy();
@@ -356,6 +357,11 @@
     }
   }
 
+  function setLocalSelection(selection) {
+    state.localSelection = selection;
+    updateCapabilityUi();
+  }
+
   async function playIndex(index, positionMs, autoplay, syncContext = true, sendUpdate = true) {
     if (handoffBusy() || followBusy()) return false;
     if (!state.queue.length) return false;
@@ -367,7 +373,7 @@
     state.index = Math.max(0, Math.min(index, state.queue.length - 1));
     const selection = syncContext && state.contextId && !state.activeBroadcastId
       ? localPlaybackSnapshot() : null;
-    if (selection) state.localSelection = selection;
+    if (selection) setLocalSelection(selection);
     let playbackStarted;
     try {
       loadRequiredCurrent(positionMs);
@@ -395,7 +401,7 @@
         }
       }
     } finally {
-      if (state.localSelection === selection) state.localSelection = null;
+      if (selection && state.localSelection === selection) setLocalSelection(null);
     }
     if (sendUpdate) await reportFeedback();
     return playbackStarted;
@@ -453,6 +459,10 @@
       if (Number.isInteger(canonicalApplied)) {
         state.appliedControlVersions.set(playbackContextId, canonicalApplied);
       }
+      if (!terminal && !restoring && payload.state === 'playing' && response.payload.state === 'playing'
+        && canonicalApplied === appliedControlVersion && response.payload.trackId === trackId) {
+        checkFeedbackClock(payload, response.payload.serverUpdatedAtMs);
+      }
       return canonicalApplied === appliedControlVersion && response.payload.state === payload.state
         && response.payload.trackId === payload.trackId;
     }).catch((error) => {
@@ -487,6 +497,29 @@
       return sendFeedback(id);
     });
     state.queuedProgress = state.feedbackMutation = pending;
+  }
+
+  function checkFeedbackClock(sent, acceptedAt) {
+    const client = state.client;
+    // The matching ACK must fall between sampling and reception, within
+    // clock uncertainty. Its timestamp can reveal a clock step, but cannot
+    // substitute for a real pong or refresh the position already sent.
+    if (!Number.isSafeInteger(acceptedAt) || state.clockProbe
+      || (sent.positionSampledAtServerMs <= acceptedAt + 50 && acceptedAt <= client.serverNowMs() + 50)) return;
+    const generation = client.bootstrapGeneration;
+    const previousOffset = client.serverNowMs() - client.monotonicNow();
+    const probe = client.request('system.ping', {});
+    state.clockProbe = probe;
+    probe.then(() => {
+      if (generation !== client.bootstrapGeneration || client !== state.client
+        || sent.playbackContextId !== activeFeedbackContextId() || sent.trackId !== state.queue[state.index]
+        || sent.appliedControlVersion !== state.appliedControlVersions.get(sent.playbackContextId)
+        || client.serverNowMs() + 50 < acceptedAt
+        || Math.abs(client.serverNowMs() - client.monotonicNow() - previousOffset) <= 50) return;
+      reportProgress();
+    }).catch(error => log(error.message, 'warning')).finally(() => {
+      if (state.clockProbe === probe) state.clockProbe = null;
+    });
   }
 
   async function sendDeviceVolume() {
@@ -679,7 +712,7 @@
       return applyContext(context, deviceStates);
     }
     if (!sameQueue(selected, context)) {
-      state.localSelection = selected;
+      setLocalSelection(selected);
       try {
         const response = await syncAuthorityQueue(false);
         const updated = response.payload.playbackContext;
@@ -692,7 +725,7 @@
             || !playbackMediaMatches(updated) || audio.error || audio.dataset.trackId !== updated.trackId) return;
         state.appliedControlVersions.set(id, updated.controlVersion);
       } finally {
-        if (state.localSelection === selected) state.localSelection = null;
+        if (state.localSelection === selected) setLocalSelection(null);
       }
     }
     await reportFeedback(id);
