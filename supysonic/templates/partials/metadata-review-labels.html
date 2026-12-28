@@ -1,0 +1,36 @@
+{# Translate only review vocabulary. Titles, names, biographies and tags are user data. #}
+{% set labels = {
+  'pending': '待处理', 'confirmed': '已确认', 'dismissed': '已忽略',
+  'new album': '新增专辑', 'new artist': '新增艺人', 'external enrichment': '外部元数据补充',
+  'missing year': '缺少发行年份', 'missing image': '缺少艺人图片',
+  'track artist mapping needs review': '需审核曲目艺人映射',
+  'low confidence': '元数据置信度低', 'abnormal result': '元数据结果异常', 'conflict': '元数据结果冲突',
+  'Missing release year': '缺少发行年份', 'Missing artist image': '缺少艺人图片',
+  'Track artist mapping needs review': '需审核曲目艺人映射',
+  'Low metadata confidence': '元数据置信度低', 'Abnormal metadata result': '元数据结果异常',
+  'Conflicting metadata result': '元数据结果冲突',
+  'Artist metadata review requested': '待审核艺人元数据',
+  'Track metadata review requested': '待审核曲目元数据',
+  'Metadata review requested for new album': '待审核新专辑元数据',
+  'Album metadata review': '专辑元数据审核', 'New album metadata review': '新专辑元数据审核',
+  'Artist metadata review': '艺人元数据审核', 'Track metadata review': '曲目元数据审核',
+  'album updated': '专辑资料已更新。', 'tracks updated': '曲目资料已更新。',
+  'artist removed from album review task': '已从专辑审核任务移除艺人。',
+  'review task dismissed': '已忽略审阅任务。', 'review task confirmed': '已确认审阅任务。',
+  'review task reopened': '已重新打开审阅任务。',
+  'This review task is resolved and now read-only.': '该审核任务已处理，现在为只读状态。'
+} %}
+
+{% macro text(value) -%}
+  <span data-i18n-en="{{ value }}" data-i18n-zh="{{ labels.get(value, value) }}">{{ value }}</span>
+{%- endmacro %}
+
+{% macro description(task) -%}
+  {%- if task.issue_codes -%}
+    {{ '当前问题' if task.status == 'pending' else '检测到的问题' }}：
+    {%- for code in task.issue_codes -%}
+      {% set reason = code.replace('_', ' ') %}{{ labels.get(reason, reason) }}{{ '、' if not loop.last else '。' }}
+    {%- endfor -%}
+  {%- endif -%}
+  {{ labels.get(task.prefix, task.prefix) }}任务创建于 {{ task.created.strftime('%Y-%m-%d %H:%M:%S') }}。
+{%- endmacro %}

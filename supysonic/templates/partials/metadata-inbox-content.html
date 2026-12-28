@@ -1,3 +1,4 @@
+{% import "partials/metadata-review-labels.html" as review %}
 {% macro render_inbox_task(task) %}
   <div class="card">
     <div class="card-body d-flex gap-3 align-items-start">
@@ -5,10 +6,10 @@
       <div class="flex-grow-1">
         <div class="d-flex flex-wrap align-items-center gap-2 mb-2">
           <h5 class="mb-0">{{ task.title }}</h5>
-          <span class="console-chip text-uppercase">{{ task.status }}</span>
+          <span class="console-chip text-uppercase">{{ review.text(task.status) }}</span>
         </div>
-        <p class="mb-2 text-body-secondary">{{ task.subtitle }}</p>
-        <p class="mb-3 text-body-secondary">{{ task.description }}</p>
+        <p class="mb-2 text-body-secondary" data-i18n-en="{{ task.subtitle }}" data-i18n-zh="{{ task.subtitle_zh or review.labels.get(task.subtitle, task.subtitle) }}">{{ task.subtitle }}</p>
+        <p class="mb-3 text-body-secondary" data-i18n-en="{{ task.description }}" data-i18n-zh="{{ review.description(task) }}">{{ task.description }}</p>
         {% if task.album_enrichment and task.album_enrichment.has_enrichment %}
           <div class="mb-3 text-body-secondary">
             {% for line in task.album_enrichment.inbox_lines %}

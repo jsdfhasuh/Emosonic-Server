@@ -428,10 +428,11 @@ def getInboxTaskDescription(task, issue_codes=None):
     created_at = task.created.strftime("%Y-%m-%d %H:%M:%S")
     issues = getTaskIssueLabels(task) if issue_codes is None else [getIssueLabel(c) for c in issue_codes]
     prefix = getInboxTaskPrefix(task)
+    qualifier = "Current" if task.status == "pending" else "Detected"
     if len(issues) == 1:
-        return f"Current issue: {issues[0]}. {prefix} created at {created_at}."
+        return f"{qualifier} issue: {issues[0]}. {prefix} created at {created_at}."
     if len(issues) > 1:
-        return f"Current issues: {', '.join(issues)}. {prefix} created at {created_at}."
+        return f"{qualifier} issues: {', '.join(issues)}. {prefix} created at {created_at}."
     return f"{prefix} created at {created_at}."
 
 
@@ -548,16 +549,18 @@ def buildInboxTaskData(task):
         )
         artist_id = getattr(artist, "id", task.entity_id)
         artist_info = artist.get_info() if artist is not None else {}
-        is_cover_art_fallback = (
-            not hasDedicatedArtistImage(artist_info)
-        ) and hasAlbumCoverFallback(artist)
+        has_image = hasDedicatedArtistImage(artist_info)
+        is_cover_art_fallback = not has_image and hasAlbumCoverFallback(artist)
         issue_codes = getTaskIssueCodes(task)
+        if task.status == "pending" and has_image:
+            issue_codes = [code for code in issue_codes if code != "missing_image"]
         return {
             "id": str(task.id),
             "entity_type": "artist",
             "title": artist_name,
             "subtitle": task.reason.replace("_", " "),
-            "description": getInboxTaskDescription(task),
+            "prefix": getInboxTaskPrefix(task),
+            "description": getInboxTaskDescription(task, issue_codes),
             "status": task.status,
             "created": task.created,
             "expires_at": task.expires_at,
@@ -581,9 +584,11 @@ def buildInboxTaskData(task):
             track.album.name if track is not None and track.album is not None else ""
         )
         subtitle_parts = [value for value in (artist_name, album_name) if value]
+        subtitle_parts_zh = subtitle_parts.copy()
         track_metadata = buildTrackMetadataReviewData(track=track, snapshot=snapshot)
         if track_metadata["confidence"] is not None:
             subtitle_parts.append(f"confidence {track_metadata['confidence']:.2f}")
+            subtitle_parts_zh.append(f"置信度 {track_metadata['confidence']:.2f}")
 
         cover_art_id = str(task.entity_id)
         if track is not None:
@@ -599,7 +604,9 @@ def buildInboxTaskData(task):
             "entity_type": "track",
             "title": track_title,
             "subtitle": " · ".join(subtitle_parts) or task.reason.replace("_", " "),
-            "description": getInboxTaskDescription(task),
+            "subtitle_zh": " · ".join(subtitle_parts_zh),
+            "prefix": getInboxTaskPrefix(task),
+            "description": getInboxTaskDescription(task, issue_codes),
             "status": task.status,
             "created": task.created,
             "expires_at": task.expires_at,
@@ -616,7 +623,9 @@ def buildInboxTaskData(task):
             "entity_type": "album",
             "title": snapshot.get("album_name") or "Unknown album",
             "subtitle": snapshot.get("artist_name") or "Album no longer exists",
-            "description": getInboxTaskDescription(task),
+            "subtitle_zh": snapshot.get("artist_name") or "专辑已不存在",
+            "prefix": getInboxTaskPrefix(task),
+            "description": getInboxTaskDescription(task, issue_codes),
             "status": task.status,
             "created": task.created,
             "expires_at": task.expires_at,
@@ -634,12 +643,13 @@ def buildInboxTaskData(task):
     if year:
         subtitle += f" · {year}"
     count = track_count if live else snapshot.get("track_count", track_count)
-    subtitle += f" · {count} tracks"
     return {
         "id": str(task.id),
         "entity_type": "album",
         "title": album.name if live else snapshot.get("album_name") or album.name,
-        "subtitle": subtitle,
+        "subtitle": f"{subtitle} · {count} tracks",
+        "subtitle_zh": f"{subtitle} · {count} 首曲目",
+        "prefix": getInboxTaskPrefix(task),
         "description": getInboxTaskDescription(task, issue_codes),
         "status": task.status,
         "created": task.created,

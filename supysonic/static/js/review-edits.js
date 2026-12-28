@@ -12,9 +12,51 @@
     if (!saved.has(form)) saved.set(form,snapshot(form));
   });
   const warn = () => window.alert(i18nText('Save your edits first.','请先保存已修改的内容。'));
+  function view(labels) {
+    const translations = new Map(Object.entries(labels));
+    const list = document.querySelector('[data-review-issue-status-list]');
+    const summary = document.querySelector('[data-review-ready-to-confirm]');
+    const banner = document.querySelector('[data-review-ready-to-confirm-banner]');
+    const feedback = document.getElementById('metadata-review-feedback');
+    // Language switching also reads these attributes after the initial render.
+    function setReviewText(node, en, zh = translations.get(en) || en) {
+      node.dataset.i18nEn = en;
+      node.dataset.i18nZh = zh;
+      node.textContent = i18nText(en, zh);
+    }
+    function showReviewFeedback(message, isError) {
+      if (translations.has(message)) setReviewText(feedback, message);
+      else setArtistFeedback(feedback, message);
+      feedback.classList.remove('d-none', 'alert-success', 'alert-danger');
+      feedback.classList.add(isError ? 'alert-danger' : 'alert-success');
+    }
+    function renderIssueStatus(issues, ready) {
+      const editable = document.querySelector('[data-review-editable]').dataset.reviewEditable === 'true';
+      const item = (en, zh) => {
+        const row = document.createElement('li');
+        setReviewText(row, en, zh);
+        list.appendChild(row);
+      };
+      list.replaceChildren();
+      if (!issues.length) item('No blocking issues detected.', '未检测到阻塞问题。');
+      for (const issue of issues) {
+        const [en, zh] = issue.pending_save ? ['Will resolve after save', '保存后将解决']
+          : issue.resolved ? ['Resolved', '已解决'] : ['Waiting for changes', '等待修改'];
+        item(`${issue.label}: ${en}`, `${translations.get(issue.label) || issue.label}：${zh}`);
+      }
+      if (!editable) setReviewText(summary, 'This review task is resolved and now read-only.');
+      else if (ready) setReviewText(summary, 'All detected issues are resolved. You can confirm this task now.',
+        '所有检测到的问题都已解决，现在可以确认该任务。');
+      else if (issues.some(issue => issue.pending_save)) setReviewText(summary, 'Save your edits first.', '请先保存已修改的内容。');
+      else setReviewText(summary, 'Waiting for changes', '等待修改');
+      banner.classList.toggle('d-none', !ready || !editable);
+    }
+    return { renderIssueStatus, setReviewText, showReviewFeedback };
+  }
   scan();
   window.reviewEdits = {
     scan,
+    view,
     async save(form,options) {
       if (pending.has(form)) throw new Error(i18nText('Saving…','正在保存…'));
       const biography = form.matches('[data-review-artist-form]') && form.elements.biography;

@@ -257,6 +257,7 @@ class MetadataInboxTestCase(FrontendTestBase):
         self.assertEqual(rv.status_code, 200)
         self.assertIn("Album metadata review created at", rv.data)
         self.assertIn("Current issue: Missing release year.", rv.data)
+        self.assertIn("当前问题：缺少发行年份。专辑元数据审核任务创建于", rv.data)
         self.assertNotIn("New album metadata review created at", rv.data)
 
     def test_metadata_inbox_describes_legacy_missing_year_album_task_without_snapshot_issues(self):
@@ -311,6 +312,7 @@ class MetadataInboxTestCase(FrontendTestBase):
         self.assertEqual(rv.status_code, 200)
         self.assertIn("Album metadata review created at", rv.data)
         self.assertIn("Current issues: Missing release year, Track artist mapping needs review.", rv.data)
+        self.assertIn("当前问题：缺少发行年份、需审核曲目艺人映射。", rv.data)
 
     def test_metadata_inbox_uses_generic_album_description_for_unknown_reason(self):
         artist = Artist.create(name="Future Artist")
@@ -346,6 +348,7 @@ class MetadataInboxTestCase(FrontendTestBase):
         self.assertEqual(rv.status_code, 200)
         self.assertIn("Artist metadata review created at", rv.data)
         self.assertIn("Current issue: Missing artist image.", rv.data)
+        self.assertIn("当前问题：缺少艺人图片。艺人元数据审核任务创建于", rv.data)
 
     def test_metadata_inbox_groups_album_tasks_before_artist_tasks(self):
         album_artist = Artist.create(name="Album Artist")

@@ -674,6 +674,76 @@ async function verifyArtistSaveFailures(page) {
   log({artistSaveFailureFocus:true,invalidArtistImageBilingual:true,photoRetryMergedOnce:true});
 }
 
+async function verifyReviewTabsAndStatus(page, url) {
+  let release;
+  const blocked = new Promise(resolve => { release = resolve; });
+  const edits = '**/static/js/review-edits.js*';
+  const posts = [];
+  page.on('request', request => {
+    if (request.method()==='POST' && request.url().includes('/metadata/review-tasks/')) posts.push(request.url());
+  });
+  const tab = name => page.locator('[data-review-tab='+name+']');
+  const check = async name => {
+    assert.equal(await page.locator('[data-review-tab][aria-selected=true].active').getAttribute('data-review-tab'),name);
+    assert.equal(await page.locator('[data-review-panel]:visible').getAttribute('data-review-panel'),name);
+    assert.equal(new URL(page.url()).searchParams.get('section'),name);
+  };
+  await page.route(edits,async route => { await blocked; await route.continue(); },{times:1});
+  const requested = page.waitForRequest(edits);
+  await page.goto(url,{waitUntil:'commit'});
+  try {
+    await requested;
+    await tab('artists').click();
+    assert.equal(await page.evaluate(()=>document.readyState),'loading');
+    await check('artists');
+  } finally { release(); }
+  await page.waitForLoadState('load');
+  await check('artists');
+  const bio = page.locator('[data-review-artist-form] textarea').first();
+  const original = await bio.inputValue();
+  await bio.fill('Pending / Missing release year');
+  for (const name of ['tracks','album','artists']) {
+    await tab(name).press('Enter');
+    await check(name);
+  }
+  assert.equal(await bio.inputValue(),'Pending / Missing release year');
+  const dialog = page.waitForEvent('dialog');
+  const confirming = page.locator('[data-review-task-label=confirm]').click();
+  const warning = await dialog;
+  await warning.dismiss();
+  await confirming;
+  assert.equal(warning.type(),'alert');
+  assert.equal(posts.length,0);
+  await bio.fill(original);
+  await page.reload();
+  await check('artists');
+  await tab('album').click();
+  const status = page.locator('[data-review-summary-status]');
+  const issues = page.locator('[data-review-issue-status-list]');
+  const ready = page.locator('[data-review-ready-to-confirm]');
+  assert.equal(await status.innerText(),'待处理');
+  assert.match(await issues.innerText(),/缺少发行年份：等待修改/);
+  await page.locator('#review-album-year').fill('2006');
+  assert.match(await issues.innerText(),/保存后将解决/);
+  await page.locator('#review-album-form button[type=submit]').click();
+  await page.locator('[data-review-ready-to-confirm-banner]:visible').waitFor();
+  for (const lang of ['en','zh']) {
+    await page.locator('.account-bar [data-bs-toggle=dropdown]').click();
+    await page.locator('[data-language-toggle='+lang+']').click();
+    await page.keyboard.press('Escape');
+    assert.equal(await status.innerText(),lang==='zh'?'待处理':'pending');
+    assert.match(await issues.innerText(),lang==='zh'?/缺少发行年份：已解决/:/Missing release year: Resolved/);
+    assert.match(await ready.innerText(),lang==='zh'?/现在可以确认/:/can confirm/);
+    assert.match(await page.locator('#metadata-review-feedback').innerText(),lang==='zh'?/专辑资料已更新/:/album updated/);
+  }
+  await page.reload();
+  await check('album');
+  assert.match(await ready.innerText(),/现在可以确认/);
+  assert.equal(posts.length,1);
+  await page.context().close();
+  log({reviewEarlyInput:true,reviewDraftProtected:true,reviewStatusBilingual:true});
+}
+
 async function verifyReviewArtistSave(page, url) {
   const form = page.locator('[data-review-artist-form]').first();
   const bio = form.locator('[name=biography]');
@@ -1298,6 +1368,7 @@ async function run(browser) {
   log({resumeWithoutEnqueue:true,accountChangeRevoked:true});
   for (const locale of ['zh-CN','en-US']) await verifySelectionAndAccountMessages(browser,locale);
   await verifyBilingualNotices(browser);
+  await verifyReviewTabsAndStatus(await account(browser,'alice','Alic3'),new URL(editor,base).href);
   await verifyReviewArtistSave(await account(browser,'alice','Alic3'),new URL(editor,base).href);
   await verifyArtistBiography(await account(browser,'alice','Alic3'));
   await verifyArtistSaveFailures(await account(browser,'alice','Alic3'));

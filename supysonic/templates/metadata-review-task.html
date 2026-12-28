@@ -1,4 +1,5 @@
 {% extends "layout.html" %}
+{% import "partials/metadata-review-labels.html" as review %}
 {% block title %}Album Review Task - Emosonic Server{% endblock %}
 {% block document_title_en %}Album Review Task - Emosonic Server{% endblock %}
 {% block document_title_zh %}专辑审核任务 - Emosonic Server{% endblock %}
@@ -24,19 +25,19 @@
             <h2 class="h3 mb-1">{{ reviewAlbum.name }}</h2>
             <p class="mb-2 text-body-secondary">{{ reviewAlbum.artist.get_artist_name() }}{% if reviewAlbum.year %} · {{ reviewAlbum.year }}{% endif %}</p>
             <div class="d-flex flex-wrap gap-2 mb-3">
-              <span class="console-chip text-uppercase">{{ reviewTask.status }}</span>
-              <span class="console-chip">{{ reviewTask.reason.replace('_', ' ') }}</span>
-              <span class="console-chip" data-i18n-en="{{ reviewTracks|length }} tracks" data-i18n-zh="{{ reviewTracks|length }} 首曲目">{{ reviewTracks|length }} tracks</span>
+              <span class="console-chip text-uppercase">{{ review.text(reviewTask.status) }}</span>
+              <span class="console-chip">{{ review.text(reviewTask.reason.replace('_', ' ')) }}</span>
+              <span class="console-chip" data-review-track-total data-i18n-en="{{ reviewTracks|length }} tracks" data-i18n-zh="{{ reviewTracks|length }} 首曲目">{{ reviewTracks|length }} tracks</span>
             </div>
             <div class="d-flex flex-wrap gap-2 metadata-review-issue-list">
               {% for issue in reviewSummary.issues %}
-                <span class="console-chip metadata-review-issue-chip">{{ issue }}</span>
+                <span class="console-chip metadata-review-issue-chip">{{ review.text(issue) }}</span>
               {% endfor %}
             </div>
           </div>
         </div>
         <div class="text-body-secondary text-end metadata-review-hero-side">
-          <div data-i18n-en="{{ reviewTracks|length }} tracks" data-i18n-zh="{{ reviewTracks|length }} 首曲目">{{ reviewTracks|length }} tracks</div>
+          <div data-review-track-total data-i18n-en="{{ reviewTracks|length }} tracks" data-i18n-zh="{{ reviewTracks|length }} 首曲目">{{ reviewTracks|length }} tracks</div>
           <div><span data-review-related-artist-count>{{ reviewArtists|length }}</span> <span data-i18n-en="related artists" data-i18n-zh="位相关艺人">related artists</span></div>
           <div>{{ reviewSummary.total_duration }}</div>
         </div>
@@ -51,20 +52,24 @@
       <div class="card">
         <div class="card-body metadata-review-main-card">
           <div class="metadata-review-tabbar mb-4" role="tablist" aria-label="Review sections" data-i18n-en="Review sections" data-i18n-zh="审核分区" data-i18n-attr="aria-label">
-            <button type="button" class="tab-btn{% if activeReviewTab == 'album' %} active{% endif %}" data-review-tab="album"><span data-i18n-en="Album" data-i18n-zh="专辑">Album</span></button>
-            <button type="button" class="tab-btn{% if activeReviewTab == 'tracks' %} active{% endif %}" data-review-tab="tracks"><span data-i18n-en="Tracks" data-i18n-zh="曲目">Tracks</span></button>
-            <button type="button" class="tab-btn{% if activeReviewTab == 'artists' %} active{% endif %}" data-review-tab="artists"><span data-i18n-en="Artists" data-i18n-zh="艺人">Artists</span></button>
+            {% for key, en, zh in [('album', 'Album', '专辑'), ('tracks', 'Tracks', '曲目'), ('artists', 'Artists', '艺人')] %}
+            <button type="button" disabled role="tab" id="review-tab-{{ key }}" aria-controls="review-panel-{{ key }}"
+                    aria-selected="{{ 'true' if activeReviewTab == key else 'false' }}"
+                    class="tab-btn{% if activeReviewTab == key %} active{% endif %}" data-review-tab="{{ key }}"><span data-i18n-en="{{ en }}" data-i18n-zh="{{ zh }}">{{ en }}</span></button>
+            {% endfor %}
           </div>
 
-          <div class="metadata-review-panel{% if activeReviewTab == 'album' %} active{% endif %}" data-review-panel="album">
+          <fieldset disabled data-review-fields>
+          <div role="tabpanel" id="review-panel-album" aria-labelledby="review-tab-album" class="metadata-review-panel{% if activeReviewTab == 'album' %} active{% endif %}" data-review-panel="album">
             {% include "partials/metadata-review-album-panel.html" %}
           </div>
-          <div class="metadata-review-panel{% if activeReviewTab == 'tracks' %} active{% endif %}" data-review-panel="tracks">
+          <div role="tabpanel" id="review-panel-tracks" aria-labelledby="review-tab-tracks" class="metadata-review-panel{% if activeReviewTab == 'tracks' %} active{% endif %}" data-review-panel="tracks">
             {% include "partials/metadata-review-tracks-panel.html" %}
           </div>
-          <div class="metadata-review-panel{% if activeReviewTab == 'artists' %} active{% endif %}" data-review-panel="artists" data-review-artists-panel>
+          <div role="tabpanel" id="review-panel-artists" aria-labelledby="review-tab-artists" class="metadata-review-panel{% if activeReviewTab == 'artists' %} active{% endif %}" data-review-panel="artists" data-review-artists-panel>
             {% include "partials/metadata-review-artists-panel.html" %}
           </div>
+          </fieldset>
         </div>
       </div>
     </div>
@@ -74,10 +79,10 @@
         <div class="card-header"><span data-i18n-en="Review summary" data-i18n-zh="审核摘要">Review summary</span></div>
         <div class="card-body">
           <ul class="console-info-list mb-4">
-            <li><span data-i18n-en="Status" data-i18n-zh="状态">Status</span><strong data-review-summary-status>{{ reviewTask.status }}</strong></li>
+            <li><span data-i18n-en="Status" data-i18n-zh="状态">Status</span><strong data-review-summary-status>{{ review.text(reviewTask.status) }}</strong></li>
             <li><span data-i18n-en="Created" data-i18n-zh="创建时间">Created</span><strong>{{ reviewTask.created.strftime('%Y-%m-%d %H:%M:%S') }}</strong></li>
             <li><span data-i18n-en="Expires" data-i18n-zh="过期时间">Expires</span><strong>{% if reviewSummary.expires_at %}{{ reviewSummary.expires_at.strftime('%Y-%m-%d %H:%M:%S') }}{% else %}<span data-i18n-en="No expiry" data-i18n-zh="无过期时间">No expiry</span>{% endif %}</strong></li>
-            <li><span data-i18n-en="Track count" data-i18n-zh="曲目数">Track count</span><strong>{{ reviewTracks|length }}</strong></li>
+            <li><span data-i18n-en="Track count" data-i18n-zh="曲目数">Track count</span><strong data-review-track-count>{{ reviewTracks|length }}</strong></li>
             <li><span data-i18n-en="Related artists" data-i18n-zh="相关艺人">Related artists</span><strong data-review-related-artist-count>{{ reviewArtists|length }}</strong></li>
             <li><span data-i18n-en="Total duration" data-i18n-zh="总时长">Total duration</span><strong>{{ reviewSummary.total_duration }}</strong></li>
           </ul>
@@ -85,7 +90,7 @@
             <h3 class="h6 mb-2" data-i18n-en="Detected issues" data-i18n-zh="检测到的问题">Detected issues</h3>
             <ul class="metadata-review-summary-issues mb-0">
               {% for issue in reviewSummary.issues %}
-                <li>{{ issue }}</li>
+                <li>{{ review.text(issue) }}</li>
               {% endfor %}
             </ul>
           </div>
@@ -98,8 +103,8 @@
           <div id="metadata-review-feedback" class="alert d-none" role="status"></div>
           <div class="d-flex flex-wrap gap-2">
             {% if reviewIsEditable %}
-              <button type="button" class="btn btn-primary" data-review-task-action="{{ url_for('frontend.confirm_metadata_review_task', task_id=reviewTask.id) }}" data-review-task-label="confirm"><span data-i18n-en="Confirm Task" data-i18n-zh="确认任务">Confirm Task</span></button>
-              <button type="button" class="btn btn-outline-secondary" data-review-task-action="{{ url_for('frontend.dismiss_metadata_review_task', task_id=reviewTask.id) }}" data-review-task-label="dismiss"><span data-i18n-en="Dismiss Task" data-i18n-zh="忽略任务">Dismiss Task</span></button>
+              <button type="button" class="btn btn-primary" disabled data-review-task-action="{{ url_for('frontend.confirm_metadata_review_task', task_id=reviewTask.id) }}" data-review-task-label="confirm"><span data-i18n-en="Confirm Task" data-i18n-zh="确认任务">Confirm Task</span></button>
+              <button type="button" class="btn btn-outline-secondary" disabled data-review-task-action="{{ url_for('frontend.dismiss_metadata_review_task', task_id=reviewTask.id) }}" data-review-task-label="dismiss"><span data-i18n-en="Dismiss Task" data-i18n-zh="忽略任务">Dismiss Task</span></button>
             {% else %}
               <form method="post" action="{{ url_for('frontend.reopen_metadata_review_task', task_id=reviewTask.id) }}?redirect=1&amp;section={{ activeReviewTab }}"><input type="hidden" name="_csrf" value="{{ web_csrf }}"><input type="hidden" name="_inbox" value="{{ selectedInboxStatus|default('') }}">
                 <button type="submit" class="btn btn-warning"><span data-i18n-en="Reopen Task" data-i18n-zh="重新打开任务">Reopen Task</span></button>
@@ -112,26 +117,54 @@
   </div>
 </div>
 
+<script>
+  // Switching sections is local. It must work while the editor scripts load.
+  (() => {
+    const tabs = Array.from(document.querySelectorAll('[data-review-tab]'));
+    const reopen = document.querySelector('form[action*="/reopen"]');
+    tabs.forEach((button, index) => {
+      button.addEventListener('click', () => {
+        const section = button.dataset.reviewTab;
+        tabs.forEach(tab => {
+          const active = tab === button;
+          tab.classList.toggle('active', active);
+          tab.setAttribute('aria-selected', String(active));
+          document.getElementById(tab.getAttribute('aria-controls')).classList.toggle('active', active);
+        });
+        const url = new URL(location.href);
+        url.searchParams.set('section', section);
+        history.replaceState(history.state, '', url);
+        if (reopen) {
+          const action = new URL(reopen.action);
+          action.searchParams.set('section', section);
+          reopen.action = action;
+        }
+      });
+      button.addEventListener('keydown', event => {
+        const target = { ArrowLeft: index - 1, ArrowRight: index + 1, Home: 0, End: tabs.length - 1 }[event.key];
+        if (!Number.isInteger(target)) return;
+        event.preventDefault();
+        const next = tabs[(target + tabs.length) % tabs.length];
+        next.focus();
+        next.click();
+      });
+      button.disabled = false;
+    });
+  })();
+</script>
 <script src="{{ url_for('static', filename='js/artist-autocomplete.js') }}"></script>
 <script src="{{ url_for('static', filename='js/artist-feedback.js') }}"></script>
 <script src="{{ url_for('static', filename='js/review-edits.js') }}"></script>
 <script>
   (function() {
-    const tabButtons = document.querySelectorAll('[data-review-tab]');
-    const panels = document.querySelectorAll('[data-review-panel]');
-    const feedbackNode = document.getElementById('metadata-review-feedback');
+    const { renderIssueStatus, setReviewText, showReviewFeedback } = reviewEdits.view({{ review.labels|tojson }});
     const reviewContainer = document.querySelector('[data-review-editable]');
-    const reviewStatusSummary = document.querySelector('[data-review-summary-status]');
-    const reviewStatusChips = document.querySelectorAll('.metadata-review-hero .console-chip.text-uppercase');
-    const issueStatusListNode = document.querySelector('[data-review-issue-status-list]');
-    const readyToConfirmNode = document.querySelector('[data-review-ready-to-confirm]');
-    const readyToConfirmBanner = document.querySelector('[data-review-ready-to-confirm-banner]');
     const artistsPanelNode = document.querySelector('[data-review-artists-panel]');
     const relatedArtistCountNodes = document.querySelectorAll('[data-review-related-artist-count]');
     const artistSuggestionsUrl = '{{ url_for("frontend.metadata_artist_suggestions") }}';
     const metadataInboxUrl = '{{ url_for("frontend.metadata", tab="inbox") }}';
-    const confirmWritebackMessage = i18nText('Confirm this review task and write the current metadata to album.nfo?', '确认该审核任务并将当前元数据写入 album.nfo？');
-    const confirmRemoveArtistMessage = i18nText('Remove this related artist from the current album task? Tracks credited to this artist on this album will be reassigned to the album primary artist.', '从当前专辑任务中移除该相关艺人？这张专辑中署名给该艺人的曲目会重新分配给专辑主要艺人。');
+    const confirmWritebackMessage = () => i18nText('Confirm this review task and write the current metadata to album.nfo?', '确认该审核任务并将当前元数据写入 album.nfo？');
+    const confirmRemoveArtistMessage = () => i18nText('Remove this related artist from the current album task? Tracks credited to this artist on this album will be reassigned to the album primary artist.', '从当前专辑任务中移除该相关艺人？这张专辑中署名给该艺人的曲目会重新分配给专辑主要艺人。');
     let issueStatusState = {{ reviewSummary.issue_status|tojson }};
     let activeArtistAutocomplete = null;
 
@@ -144,65 +177,19 @@
       return activeButton ? activeButton.dataset.reviewTab : 'album';
     }
 
-    function updateReviewUrl(tabName) {
+    function reloadReviewPage(tabName) {
       const nextUrl = new URL(window.location.href);
       nextUrl.searchParams.set('section', tabName);
-      window.history.replaceState({}, '', nextUrl);
-      return nextUrl.toString();
-    }
-
-    function reloadReviewPage(tabName) {
-      window.location.assign(updateReviewUrl(tabName));
-    }
-
-    function showReviewFeedback(message, isError) {
-      if (!feedbackNode) {
-        return;
-      }
-      setArtistFeedback(feedbackNode, message);
-      feedbackNode.classList.remove('d-none', 'alert-success', 'alert-danger');
-      feedbackNode.classList.add(isError ? 'alert-danger' : 'alert-success');
+      window.location.replace(nextUrl);
     }
 
     function updateReviewSummaryStatus(taskStatus) {
-      if (reviewStatusSummary) {
-        reviewStatusSummary.textContent = taskStatus;
-      }
-      reviewStatusChips.forEach((chip) => {
-        chip.textContent = taskStatus;
-      });
+      document.querySelectorAll('[data-review-summary-status] span, .metadata-review-hero .text-uppercase span')
+        .forEach(node => setReviewText(node, taskStatus));
     }
 
     function normalizeReviewName(value) {
       return String(value || '').trim().toLowerCase();
-    }
-
-    function renderIssueStatus(issueStatus, readyToConfirm) {
-      if (!issueStatusListNode || !readyToConfirmNode || !readyToConfirmBanner) {
-        return;
-      }
-      issueStatusListNode.innerHTML = '';
-      if (!issueStatus.length) {
-        const itemNode = document.createElement('li');
-        itemNode.textContent = i18nText('No blocking issues detected.', '未检测到阻塞问题。');
-        issueStatusListNode.appendChild(itemNode);
-      } else {
-        issueStatus.forEach((issue) => {
-          const itemNode = document.createElement('li');
-          let statusLabel = i18nText('Waiting for changes', '等待修改');
-          if (issue.pending_save) {
-            statusLabel = i18nText('Will resolve after save', '保存后将解决');
-          } else if (issue.resolved) {
-            statusLabel = i18nText('Resolved', '已解决');
-          }
-          itemNode.textContent = `${issue.label}: ${statusLabel}`;
-          issueStatusListNode.appendChild(itemNode);
-        });
-      }
-      readyToConfirmNode.textContent = readyToConfirm
-        ? i18nText('All detected issues are resolved. You can confirm this task now.', '所有检测到的问题都已解决，现在可以确认该任务。')
-        : i18nText('Waiting for changes', '等待修改');
-      readyToConfirmBanner.classList.toggle('d-none', !readyToConfirm);
     }
 
     function getArtistMappingValue(artistName) {
@@ -226,10 +213,11 @@
       const albumArtistName = normalizeReviewName(albumArtistField ? albumArtistField.value : '');
       const issueStatus = issueStatusState.map((issue) => {
         if (issue.code === 'missing_year') {
+          const valid = /^\d{4}$/.test(String(albumYearField ? albumYearField.value : '').trim());
           return {
             ...issue,
-            pending_save: false,
-            resolved: /^\d{4}$/.test(String(albumYearField ? albumYearField.value : '').trim()),
+            pending_save: valid && !issue.resolved,
+            resolved: valid && issue.resolved,
           };
         }
         if (issue.code === 'track_artist_mapping_needs_review') {
@@ -243,8 +231,8 @@
           });
           return {
             ...issue,
-            pending_save: false,
-            resolved,
+            pending_save: resolved && !issue.resolved,
+            resolved: resolved && issue.resolved,
           };
         }
         return issue;
@@ -310,7 +298,7 @@
       }
       rootNode.querySelectorAll('[data-review-artist-remove]').forEach((button) => {
         button.addEventListener('click', async function() {
-          if (!window.confirm(confirmRemoveArtistMessage)) {
+          if (!window.confirm(confirmRemoveArtistMessage())) {
             return;
           }
           const response = await webFetch(button.dataset.reviewArtistRemoveAction, {
@@ -334,6 +322,7 @@
       }
       const artistsPanelHtml = payload.artists_panel_html;
       artistsPanelNode.innerHTML = artistsPanelHtml;
+      applyLanguage(getLanguage());
       reviewEdits.scan();
       if (typeof payload.related_artist_count === 'number') {
         updateRelatedArtistCount(payload.related_artist_count);
@@ -368,15 +357,9 @@
 
     function applyTrackFormChanges(payload) {
       const trackRows = Array.from(document.querySelectorAll('[data-review-track-row]'));
-      const heroTrackChips = Array.from(document.querySelectorAll('.metadata-review-hero .console-chip'));
-      const summaryTrackCount = document.querySelectorAll('.console-info-list strong')[2];
-      const heroTrackChip = heroTrackChips.find((chip) => chip.textContent.includes('tracks'));
-      if (summaryTrackCount) {
-        summaryTrackCount.textContent = String(trackRows.length);
-      }
-      if (heroTrackChip) {
-        heroTrackChip.textContent = i18nText(`${trackRows.length} tracks`, `${trackRows.length} 首曲目`);
-      }
+      document.querySelector('[data-review-track-count]').textContent = String(trackRows.length);
+      document.querySelectorAll('[data-review-track-total]').forEach(node =>
+        setReviewText(node, `${trackRows.length} tracks`, `${trackRows.length} 首曲目`));
     }
 
     function applyArtistFormChanges(payload, artistForm) {
@@ -399,6 +382,7 @@
       }
       reviewContainer.dataset.reviewEditable = 'false';
       updateReviewSummaryStatus(taskStatus);
+      renderIssueStatus(issueStatusState, false);
       document.querySelectorAll('#review-album-form input, #review-tracks-form input, [data-review-artist-form] textarea, [data-review-artist-form] input[name="primary_name"], [data-review-artist-form] input[name="artist_photo"]').forEach((field) => {
         field.disabled = true;
       });
@@ -413,7 +397,7 @@
         if (albumPanel) {
           const alertNode = document.createElement('div');
           alertNode.className = 'alert alert-secondary';
-          alertNode.textContent = 'This review task is resolved and now read-only.';
+          setReviewText(alertNode, 'This review task is resolved and now read-only.');
           albumPanel.insertBefore(alertNode, albumPanel.querySelector('form'));
         }
       }
@@ -426,20 +410,6 @@
       }
       return payload;
     }
-
-    function activateReviewTab(tabName) {
-      tabButtons.forEach((button) => {
-        button.classList.toggle('active', button.dataset.reviewTab === tabName);
-      });
-      panels.forEach((panel) => {
-        panel.classList.toggle('active', panel.dataset.reviewPanel === tabName);
-      });
-      updateReviewUrl(tabName);
-    }
-
-    tabButtons.forEach((button) => {
-      button.addEventListener('click', () => activateReviewTab(button.dataset.reviewTab));
-    });
 
     function getTrackPanelById(trackId) {
       return document.querySelector(`[data-review-track-panel="${trackId}"]`);
@@ -609,16 +579,15 @@
     }
 
     renderIssueStatus(issueStatusState, {{ 'true' if reviewSummary.ready_to_confirm else 'false' }});
-    if (isReviewEditable()) {
-      evaluateAlbumIssueStatus();
-    }
 
+    document.querySelector('[data-review-fields]').disabled = false;
     document.querySelectorAll('[data-review-task-action]').forEach((button) => {
+      button.disabled = false;
       button.addEventListener('click', async function() {
         if (!isReviewEditable()) {
           return;
         }
-        if (button.dataset.reviewTaskLabel === 'confirm' && !window.confirm(confirmWritebackMessage)) {
+        if (button.dataset.reviewTaskLabel === 'confirm' && !window.confirm(confirmWritebackMessage())) {
           return;
         }
         const activeTab = getActiveReviewTab();

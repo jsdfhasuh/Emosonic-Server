@@ -332,6 +332,9 @@ class MetadataReviewWorkspaceTestCase(FrontendTestBase):
         self.assertIn("data-review-issue-status-list", rv.data)
         self.assertIn("data-review-ready-to-confirm", rv.data)
         self.assertIn("evaluateArtistIssueStatus", rv.data)
+        self.assertIn('data-i18n-en="pending" data-i18n-zh="待处理"', rv.data)
+        self.assertIn('data-i18n-en="missing image" data-i18n-zh="缺少艺人图片"', rv.data)
+        self.assertIn('data-i18n-en="Missing artist image" data-i18n-zh="缺少艺人图片"', rv.data)
         self.assertIn("renderIssueStatus", rv.data)
 
     def test_artist_review_workspace_shows_expiry_when_present(self):
