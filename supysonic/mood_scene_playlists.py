@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+from heapq import nsmallest
 from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from .db import Track, TrackMetadata
-from .recommendation_feedback import (
-    get_recommendation_feedback_preferences,
-    track_matches_negative_recommendation_feedback,
-)
+from .recommendation_feedback import get_recommendation_feedback_preferences
+from .recommendation_selection import eligible_track_batches, load_selected_tracks
 from .track_metadata_quality import is_high_quality_track_metadata
 
 
@@ -135,41 +134,42 @@ def get_mood_scene_playlist(
         else get_recommendation_feedback_preferences(user)
     )
 
-    candidate_tracks = list(tracks) if tracks is not None else list(Track.select())
-    tracks = [
-        track
-        for track in candidate_tracks
-        if not track_matches_negative_recommendation_feedback(track, preferences)
-    ]
-    if not tracks:
-        return []
-
-    if metadata_by_track_id is None:
-        metadata_by_track_id = _load_metadata_by_track_id([track.id for track in tracks])
-    selected_track_ids = set()
     scored_results = []
-    for track in tracks:
-        metadata = metadata_by_track_id.get(track.id)
-        if not is_high_quality_track_metadata(metadata):
-            continue
-        score, reasons = _score_scene_metadata(config, metadata)
-        if score <= 0:
-            continue
-        selected_track_ids.add(track.id)
-        scored_results.append(_result(track, score, reasons))
+    fallback_results = []
+    for max_play_count, batch in eligible_track_batches(preferences, tracks=tracks):
+        metadata_map = metadata_by_track_id
+        if metadata_map is None:
+            metadata_map = _load_metadata_by_track_id([track.id for track in batch])
+        for track in batch:
+            metadata = metadata_map.get(track.id)
+            if not is_high_quality_track_metadata(metadata):
+                continue
+            score, reasons = _score_scene_metadata(config, metadata)
+            if score > 0:
+                scored_results.append(_result(track, score, reasons))
 
-    scored_results.sort(key=_playlist_result_sort_key)
-    if len(scored_results) >= limit:
-        return scored_results[:limit]
+        # A result outside the current top N cannot re-enter it in later batches.
+        scored_results = nsmallest(limit, scored_results, key=_playlist_result_sort_key)
+        missing = limit - len(scored_results)
+        if missing:
+            fallback_results.extend(
+                _fallback_results(
+                    key, config, batch, {r["track"].id for r in scored_results},
+                    missing, max_play_count,
+                )
+            )
+            fallback_results = nsmallest(
+                missing, fallback_results, key=_playlist_result_sort_key
+            )
 
-    fallback_results = _fallback_results(
-        key,
-        config,
-        tracks,
-        selected_track_ids,
-        limit - len(scored_results),
-    )
-    return (scored_results + fallback_results)[:limit]
+    results = (scored_results + fallback_results)[:limit]
+    if tracks is not None:
+        return results
+    loaded = load_selected_tracks(r["track"].id for r in results)
+    return [
+        {**result, "track": loaded[result["track"].id]}
+        for result in results if result["track"].id in loaded
+    ]
 
 
 def _load_metadata_by_track_id(
@@ -177,10 +177,7 @@ def _load_metadata_by_track_id(
 ) -> Dict[object, TrackMetadata]:
     if not track_ids:
         return {}
-    return {
-        metadata.track_id: metadata
-        for metadata in TrackMetadata.select().where(TrackMetadata.track.in_(track_ids))
-    }
+    return TrackMetadata.for_ranking(track_ids)
 
 
 def _score_scene_metadata(
@@ -227,11 +224,11 @@ def _fallback_results(
     tracks: Sequence[Track],
     selected_track_ids: set,
     limit: int,
+    max_play_count: int,
 ) -> List[Dict[str, object]]:
     if limit <= 0:
         return []
 
-    max_play_count = max((int(track.play_count or 0) for track in tracks), default=0)
     results = []
     for track in tracks:
         if track.id in selected_track_ids:

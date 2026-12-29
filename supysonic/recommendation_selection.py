@@ -2,11 +2,56 @@
 
 import math
 from collections import Counter
-from typing import Iterable, List, Optional, TypeVar
+from typing import Collection, Iterable, Iterator, List, Mapping, Optional, TypeVar
+from uuid import UUID
+
+from peewee import chunked
+
+from .db import Track
+from .recommendation_feedback import track_matches_negative_recommendation_feedback
 
 
 DEFAULT_MAX_ARTIST_RATIO = 0.10
+RANKING_BATCH_SIZE = 450
 _Track = TypeVar("_Track")
+
+
+def eligible_track_batches(
+    preferences: Mapping[str, object],
+    excluded_ids: Collection[str] = (),
+    *,
+    tracks: Optional[Iterable[Track]] = None,
+) -> Iterator[tuple[int, List[Track]]]:
+    """Yield the global popularity maximum with each batch of eligible songs."""
+    source = tracks
+    if source is None:
+        # The first eligible song will be the most played. Don't cache ORM models.
+        source = Track.select(
+            Track.id, Track.artist, Track.album, Track.title, Track.genre,
+            Track.play_count, Track.last_play,
+        ).order_by(Track.play_count.desc()).iterator()
+    eligible = (
+        track for track in source
+        if str(track.id) not in excluded_ids
+        and not track_matches_negative_recommendation_feedback(track, preferences)
+    )
+    max_plays = None
+    if tracks is not None:
+        # Home cards pass their own unsorted, already loaded models.
+        eligible = list(eligible)
+        max_plays = max((int(t.play_count or 0) for t in eligible), default=0)
+    for batch in chunked(eligible, RANKING_BATCH_SIZE):
+        if max_plays is None:
+            max_plays = int(batch[0].play_count or 0)
+        yield max_plays, batch
+
+
+def load_selected_tracks(ids: Iterable[UUID]) -> dict[UUID, Track]:
+    """Fetch full models only after ranking, in bounded SQL queries."""
+    return {
+        track.id: track for batch in chunked(ids, RANKING_BATCH_SIZE)
+        for track in Track.select().where(Track.id.in_(batch)).iterator()
+    }
 
 
 def select_diverse_recommendations(

@@ -1,6 +1,7 @@
 import json
 import os
 import unittest
+from unittest.mock import patch
 
 from supysonic.db import Album, Artist, Folder, Track, TrackMetadata, User
 from supysonic.mood_scene_playlists import (
@@ -261,6 +262,38 @@ class MoodScenePlaylistsTestCase(TestBase):
         self.assertEqual(get_mood_scene_playlist("night", limit=10), [])
         self.assertEqual(get_mood_scene_playlist("unknown", limit=10), [])
         self.assertEqual(get_mood_scene_playlist("night", limit=0), [])
+
+    def test_batches_keep_global_fallback_scores_and_late_semantic_matches(self):
+        hidden = self._create_track("Hidden", 1, play_count=1000)
+        hot = self._create_track("Popular", 2, play_count=100)
+        mild = self._create_track("Quiet", 3, play_count=30)
+        late = self._create_track("Semantic", 4, play_count=0)
+        self._metadata(late, mood=["calm"], scene=["night"])
+        preferences = {"disliked_song_ids": {str(hidden.id)}}
+        with patch("supysonic.recommendation_selection.RANKING_BATCH_SIZE", 1), patch(
+            "supysonic.mood_scene_playlists._load_metadata_by_track_id",
+            wraps=TrackMetadata.for_ranking,
+        ) as load:
+            ranked = get_mood_scene_playlist("night", 3, preferences=preferences)
+        self.assertEqual([len(c.args[0]) for c in load.call_args_list], [1, 1, 1])
+        self.assertEqual([r["track"].id for r in ranked], [late.id, hot.id, mild.id])
+        self.assertEqual([r["track"].path for r in ranked], [late.path, hot.path, mild.path])
+        self.assertAlmostEqual(ranked[-1]["score"], 0.08 + 0.035 * 0.3, delta=0.00011)
+        with patch("supysonic.recommendation_selection.RANKING_BATCH_SIZE", 1):
+            supplied = get_mood_scene_playlist(
+                "night", 3, tracks=[mild, hidden, late, hot], preferences=preferences,
+            )
+        self.assertEqual(supplied, ranked)
+        self.assertIs(supplied[0]["track"], late)
+
+    def test_stronger_late_result_replaces_full_top_list(self):
+        early = self._create_track("Early", 1, play_count=10)
+        best = self._create_track("Best", 2)
+        self._metadata(early, energy=30)
+        self._metadata(best, mood=["calm"], scene=["night"], energy=30)
+        with patch("supysonic.recommendation_selection.RANKING_BATCH_SIZE", 1):
+            result = get_mood_scene_playlist("night", 1)
+        self.assertEqual([r["track"].id for r in result], [best.id])
 
     def test_lists_all_first_batch_scene_keys(self):
         self.assertEqual(
