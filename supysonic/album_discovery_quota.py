@@ -165,6 +165,7 @@ def reserve_album_download(
     storefront: str = STOREFRONT,
     now: Optional[datetime] = None,
     persist_selection: Optional[Callable[[], None]] = None,
+    check_storage: Optional[Callable[[AlbumDownloadQuota], Optional[str]]] = None,
 ) -> AlbumReservationResult:
     """Reserve a slot before dispatch. Only a new reservation permits dispatch."""
     _validate_release(library_key, album_id)
@@ -186,6 +187,12 @@ def reserve_album_download(
             return AlbumReservationResult("submission_disabled", None, quota)
         if quota.remaining == 0:
             return AlbumReservationResult("limit_reached", None, quota)
+
+        # Serialize byte accounting with slot reservations across processes.
+        if check_storage is not None:
+            blocked = check_storage(quota)
+            if blocked:
+                return AlbumReservationResult(blocked, None, quota)
 
         order = AlbumDiscoveryOrder.create(
             library_key=library_key,

@@ -101,6 +101,16 @@ class AlbumDiscoverySettingsTestCase(unittest.TestCase):
         self.assertEqual(settings.daily_discovery_limit, 0)
         self.assertEqual(settings.max_albums_per_day, 13)
 
+    def test_storage_policy_strict_types_and_defaults(self):
+        self.write_settings({"aiDiscovery": {"storagePolicy": {"enabled": True}}})
+        policy = load_album_discovery_settings(self.config).storage_policy
+        self.assertEqual(tuple(policy), (True, 750, 50, 4, 2, True))
+        for value in [None, [], {"enabled": 1}, {"minFreeSpaceGB": False}, {"maxAlbumSizeGB": -1},
+                      {"maxDownloadGBPerDay": 0}, {"maxLibrarySizeGB": "750"}, {"foo": 1}]:
+            self.write_settings({"aiDiscovery": {"storagePolicy": value}})
+            with self.assertRaises(AlbumDiscoverySettingsError):
+                load_album_discovery_settings(self.config)
+
     def test_invalid_limits_raise(self) -> None:
         for limit in (-1, 1.0, 1.5, "3", True, False, None, [], {}):
             with self.subTest(limit=limit):

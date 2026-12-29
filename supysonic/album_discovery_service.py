@@ -3,12 +3,14 @@
 import json
 import logging
 from dataclasses import dataclass, replace
+from functools import lru_cache
 from datetime import date, datetime, timezone
 from typing import Callable, Dict, Optional, Tuple, Union
 from uuid import UUID
 
 from peewee import DatabaseError, JOIN, SqliteDatabase
 
+from .album_discovery_storage import LibrarySnapshot, snapshot, storage_block
 from .album_discovery import (
     AlbumDiscoveryAvailability,
     get_album_discovery_availability,
@@ -31,6 +33,7 @@ from .album_discovery_quota import (
     AlbumReservationResult,
     associate_album_download,
     get_album_download_order,
+    get_album_download_quota,
     mark_album_download_submitted,
     record_album_discovery_reuse,
     release_album_download_reservation,
@@ -506,6 +509,7 @@ class AlbumDiscoveryService:
     def _confirm_one(
         self, user: User, candidate: AlbumDiscoveryCandidate,
         priority: int, *, automatic: bool, preview_day: date, now: Optional[datetime],
+        measure: Optional[Callable[[], Optional[LibrarySnapshot]]] = None,
     ) -> AlbumDiscoveryConfirmation:
         verified = self._recheck(user, candidate)
         storefront = verified.album.storefront
@@ -518,9 +522,13 @@ class AlbumDiscoveryService:
             self._save_selection(user, verified, priority, inventory)
 
         def reserve(persist_release: Callable[[], None]) -> AlbumReservationResult:
+            check = None
+            if load_album_discovery_settings(self.config).storage_policy.enabled:
+                check = measure() if measure else snapshot(self.runtime.library_root)
             return reserve_discovered_album(
                 self.config, self.library_key, verified.album.album_id, automatic=automatic,
                 storefront=storefront, now=now, persist_selection=persist_release,
+                album=verified.album, measured=check,
             )
 
         return self._confirm_release(
@@ -656,6 +664,12 @@ class AlbumDiscoveryService:
         _, discovery = self._load_preview(user, current, generate=True, storefront=storefront, nightly=True)
         if not discovery or not discovery.candidates:
             return {"status": discovery.reason if discovery else "no_candidates"}
+
+        @lru_cache(maxsize=1)
+        def measure():
+            quota = get_album_download_quota(self.library_key, settings.max_albums_per_day, now=now)
+            return snapshot(self.runtime.library_root) if quota.remaining else None
+
         counts: Dict[str, int] = {}
         for priority, candidate in enumerate(discovery.candidates):
             policy = load_album_discovery_settings(self.config)
@@ -681,7 +695,7 @@ class AlbumDiscoveryService:
                     continue
             try:
                 outcome = self._confirm_one(
-                    user, candidate, priority, automatic=True, preview_day=current.date(), now=now,
+                    user, candidate, priority, automatic=True, preview_day=current.date(), now=now, measure=measure,
                 )
             except AlbumDiscoveryError as exc:
                 logger.info("Album discovery skipped album %s: %s", candidate.album.album_id, exc)
@@ -796,6 +810,18 @@ class AlbumDiscoveryService:
                 )
             else:
                 recovery_allowed = bilibili_recovery_allowed(self, album, linked, now=now)
+            if recovery_allowed is True:
+                settings = load_album_discovery_settings(self.config)
+                if settings.storage_policy.enabled:
+                    measured = snapshot(self.runtime.library_root)
+                    quota = get_album_download_quota(self.library_key, settings.max_albums_per_day, now=now)
+                    # Re-evaluate this interrupted reservation once, not as an additional order.
+                    if order.quota_date == quota.quota_date:
+                        quota = replace(quota, reserved=max(0, quota.reserved - 1))
+                    reason = storage_block(settings.storage_policy, measured, album, quota, replay_id=order.id)
+                    if reason or not quota.remaining:
+                        logger.info("Discovery replay deferred: %s", reason or "limit_reached")
+                        return None
             if recovery_allowed is True and self._dispatch_enabled(storefront, automatic=bool(selection)):
                 remote = self.oracle.submit(album_id, album.url, str(order.id))
             elif recovery_allowed is not None and storefront == self._reconciliation_storefront():

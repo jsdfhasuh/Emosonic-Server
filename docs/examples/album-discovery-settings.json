@@ -5,6 +5,14 @@
     "dailyDiscoveryPercent": 20,
     "dailyDiscoveryLimit": 6,
     "autoSubmit": false,
+    "storagePolicy": {
+      "enabled": true,
+      "maxLibrarySizeGB": 750,
+      "minFreeSpaceGB": 50,
+      "maxDownloadGBPerDay": 4,
+      "maxAlbumSizeGB": 2,
+      "adaptiveQuota": true
+    },
     "interestWeights": {
       "today": 50,
       "last7Days": 25,

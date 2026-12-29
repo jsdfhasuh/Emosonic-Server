@@ -2,6 +2,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Callable, Optional, Tuple
 
+from .album_discovery_catalog import CatalogAlbum
+from .album_discovery_storage import LibrarySnapshot, storage_block
 from .album_discovery_quota import (
     AlbumDownloadQuota,
     AlbumReservationResult,
@@ -48,6 +50,8 @@ def reserve_discovered_album(
     storefront: str = DEFAULT_STOREFRONT,
     now: Optional[datetime] = None,
     persist_selection: Optional[Callable[[], None]] = None,
+    album: Optional[CatalogAlbum] = None,
+    measured: Optional[LibrarySnapshot] = None,
 ) -> AlbumReservationResult:
     """Reload settings and reserve a slot before submitting a verified album.
 
@@ -56,8 +60,12 @@ def reserve_discovered_album(
     """
     validate_storefront(storefront)
 
+    storage = None
+
     def load_policy() -> Tuple[int, bool]:
+        nonlocal storage
         settings = load_album_discovery_settings(config)
+        storage = settings.storage_policy
         if settings.storefront != storefront:
             raise AlbumDiscoverySettingsError("Album discovery storefront changed.")
         return settings.max_albums_per_day, not automatic or settings.auto_submit
@@ -65,4 +73,5 @@ def reserve_discovered_album(
     return reserve_album_download(
         library_key, album_id, load_policy, storefront=storefront, now=now,
         persist_selection=persist_selection,
+        check_storage=lambda quota: storage_block(storage, measured, album, quota),
     )

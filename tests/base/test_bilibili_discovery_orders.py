@@ -117,6 +117,13 @@ class BilibiliDiscoveryOrderTestCase(unittest.TestCase):
             self.user, selection, 0, automatic=True, preview_day=self.now.date(), now=self.now,
         )
 
+    def test_bilibili_respects_storage_policy(self):
+        self.settings_file.write_text(json.dumps({"aiDiscovery": {
+            "autoSubmit": True, "storagePolicy": {"enabled": True, "maxAlbumSizeGB": 0.001}}}))
+        target = self.discovery(self.first.album, self.first.album.tracks[0])
+        self.assertEqual(self.confirm_bilibili(target).status, "album_size_limit")
+        self.assertFalse(self.oracle.attempts)
+
     def test_new_order_requires_both_switches_and_shared_quota(self) -> None:
         target = self.discovery(self.first.album, self.first.album.tracks[0])
         for enabled, auto_download in ((False, False), (False, True), (True, False)):

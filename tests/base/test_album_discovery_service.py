@@ -177,6 +177,79 @@ class AlbumDiscoveryServiceTestCase(unittest.TestCase):
         self.assertNotIn("?", self.oracle.attempts[0][1])
         self.assertEqual(db.AlbumDiscoverySelection.select().count(), 1)
 
+    def storage(self, **changes):
+        policy = dict(enabled=True, **changes)
+        self.settings_file.write_text(json.dumps({"aiDiscovery": {
+            "autoSubmit": True, "maxAlbumsPerDay": 13, "storagePolicy": policy}}))
+
+    @patch("supysonic.album_discovery_storage.shutil.disk_usage")
+    def test_storage_recovery_reuse_and_partial_budget(self, disk):
+        self.storage(maxDownloadGBPerDay=0.05)
+        preview = self.preview()
+        disk.return_value.free = 50 * 1024**3
+        self.oracle.external["105"] = "subscription-105"
+        result = self.service.run_nightly(now=self.now)
+        self.assertEqual(result["free_space_limit"], 4)
+        self.assertEqual(result["associated"], 1)
+        self.assertFalse(self.oracle.attempts)
+        disk.return_value.free = 250 * 1024**3
+        self.assertEqual(self.confirm(preview, "101").status, "submitted")
+        result = self.make_service().run_nightly(now=self.now)
+        self.assertEqual(result["daily_size_limit"], 3)
+        self.assertEqual(len(self.oracle.attempts), 1)
+        self.assertEqual(get_album_download_quota("main", 13, now=self.now).remaining, 12)
+
+    @patch("supysonic.album_discovery_storage.shutil.disk_usage")
+    def test_storage_blocks_oversized_album_and_library_and_unreadable_root(self, disk):
+        disk.return_value.free = 250 * 1024**3
+        preview = self.preview()
+        self.storage(maxAlbumSizeGB=0.01)
+        self.assertEqual(self.confirm(preview, "101").status, "album_size_limit")
+        self.storage(maxLibrarySizeGB=0.01)
+        self.assertEqual(self.confirm(preview, "101").status, "library_size_limit")
+        with patch("supysonic.album_discovery_storage._directory_bytes", side_effect=OSError):
+            self.assertEqual(self.confirm(preview, "101").status, "storage_unavailable")
+        self.assertEqual(db.AlbumDiscoveryOrder.select().count(), 0)
+        self.assertFalse(self.oracle.attempts)
+
+    @patch("supysonic.album_discovery_storage.shutil.disk_usage")
+    def test_pending_from_previous_day_counts_against_free_space_not_daily(self, disk):
+        self.storage(maxDownloadGBPerDay=0.05)
+        preview = self.preview()
+        disk.return_value.free = 250 * 1024**3
+        self.assertEqual(self.confirm(preview, "101").status, "submitted")
+        self.now += timedelta(days=1)
+        preview = self.preview()
+        disk.return_value.free = int(50.05 * 1024**3)
+        self.assertEqual(self.confirm(preview, "102").status, "free_space_limit")
+        disk.return_value.free = 250 * 1024**3
+        self.assertEqual(self.confirm(preview, "102").status, "submitted")
+
+    @patch("supysonic.album_discovery_storage.shutil.disk_usage")
+    def test_byte_budget_concurrent_manual_requests(self, disk):
+        self.storage(maxDownloadGBPerDay=0.05)
+        disk.return_value.free = 250 * 1024**3
+        preview = self.preview()
+        barrier = Barrier(2, timeout=5)
+
+        def confirm(album):
+            barrier.wait()
+            return self.confirm(preview, album).status
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertCountEqual(pool.map(confirm, ["101", "102"]), ["submitted", "daily_size_limit"])
+        self.assertEqual(len(self.oracle.attempts), 1)
+
+    @patch("supysonic.album_discovery_storage.shutil.disk_usage")
+    def test_adaptive_count_and_hot_reload(self, disk):
+        self.storage()
+        self.preview()
+        disk.return_value.free = 80 * 1024**3
+        result = self.service.run_nightly(now=self.now)
+        self.assertEqual((result["submitted"], result["adaptive_limit"]), (3, 2))
+        self.storage(adaptiveQuota=False)
+        self.assertEqual(self.service.run_nightly(now=self.now)["submitted"], 2)
+
     def test_nightly_and_manual_share_three_slots_across_wakeups(self) -> None:
         preview = self.preview()
         self.assertEqual(self.service.run_nightly(now=self.now), {"status": "paused"})
@@ -417,6 +490,23 @@ class AlbumDiscoveryServiceTestCase(unittest.TestCase):
             finally:
                 resume.set()
             self.assertEqual(confirmation.result().status, "submitted")
+
+    @patch("supysonic.album_discovery_storage.shutil.disk_usage")
+    def test_recovery_rechecks_space_without_double_charging_its_reservation(self, disk):
+        self.storage(maxDownloadGBPerDay=0.05)
+        disk.return_value.free = 250 * 1024**3
+        preview = self.preview()
+        with patch.object(self.oracle, "submit", side_effect=RuntimeError("interrupted")):
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                self.confirm(preview, "101")
+        original = get_album_download_order("main", "101")
+        disk.return_value.free = 40 * 1024**3
+        self.service.reconcile_orders(now=self.now)
+        self.assertFalse(self.oracle.attempts)
+        self.assertEqual(get_album_download_order("main", "101"), original)
+        disk.return_value.free = 250 * 1024**3
+        self.service.reconcile_orders(now=self.now)
+        self.assertEqual([call[-1] for call in self.oracle.attempts], [str(original.id)])
 
     def test_pause_fences_an_interrupted_unaccepted_order(self) -> None:
         preview = self.preview()

@@ -52,6 +52,29 @@ def _weights(discovery, key, defaults):
     return weights
 
 
+class StoragePolicy(NamedTuple):
+    enabled: bool = False
+    maxLibrarySizeGB: float = 750
+    minFreeSpaceGB: float = 50
+    maxDownloadGBPerDay: float = 4
+    maxAlbumSizeGB: float = 2
+    adaptiveQuota: bool = True
+
+
+def _storage_policy(discovery):
+    values = discovery.get("storagePolicy", {})
+    if not isinstance(values, dict) or values.keys() - StoragePolicy._fields:
+        raise AlbumDiscoverySettingsError("aiDiscovery.storagePolicy must contain only known fields.")
+    for key, value in values.items():
+        if key in ("enabled", "adaptiveQuota"):
+            valid = type(value) is bool
+        else:
+            valid = type(value) in (int, float) and 0 < value <= 1000000
+        if not valid:
+            raise AlbumDiscoverySettingsError(f"Invalid aiDiscovery.storagePolicy.{key}.")
+    return StoragePolicy(**values)
+
+
 @dataclass(frozen=True)
 class AlbumDiscoverySettings:
     max_albums_per_day: int = 1
@@ -62,6 +85,7 @@ class AlbumDiscoverySettings:
     behavior_weights: BehaviorWeights = BehaviorWeights()
     daily_discovery_percent: int = 20
     daily_discovery_limit: int = 6
+    storage_policy: StoragePolicy = StoragePolicy()
 
 
 @dataclass(frozen=True)
@@ -214,5 +238,5 @@ def load_album_discovery_settings(
         _weights(discovery, "interestWeights", defaults.interest_weights),
         _weights(discovery, "albumAllocation", defaults.album_allocation),
         _weights(discovery, "behaviorWeights", defaults.behavior_weights),
-        percent, limit,
+        percent, limit, _storage_policy(discovery),
     )

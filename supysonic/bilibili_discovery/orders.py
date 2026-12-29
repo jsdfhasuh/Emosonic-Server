@@ -27,6 +27,7 @@ from ..album_discovery_settings import (
     AlbumDiscoverySettingsError,
     load_album_discovery_settings,
 )
+from ..album_discovery_storage import snapshot, storage_block
 from ..album_discovery_storefront import album_url_identity
 from ..db import (
     AlbumDiscoveryRelease,
@@ -160,8 +161,13 @@ def confirm_bilibili_album(
         _link_candidate(candidate, linked_release, song_id, now)
 
     def reserve(persist_release: Callable[[], None]) -> AlbumReservationResult:
+        settings = load_album_discovery_settings(service.config)
+        measured = snapshot(service.runtime.library_root) if settings.storage_policy.enabled else None
+
         def load_policy() -> Tuple[int, bool]:
-            limit = load_album_discovery_settings(service.config).max_albums_per_day
+            nonlocal settings
+            settings = load_album_discovery_settings(service.config)
+            limit = settings.max_albums_per_day
             return (
                 limit, _switches_allow_submission(service)
                 and _fresh_source_day(run.source_day, _current_time(now).date()),
@@ -170,6 +176,7 @@ def confirm_bilibili_album(
         return reserve_album_download(
             service.library_key, album.album_id, load_policy,
             storefront="cn", now=now, persist_selection=persist_release,
+            check_storage=lambda quota: storage_block(settings.storage_policy, measured, album, quota),
         )
 
     if release and _song_evidence(release, song_id):
