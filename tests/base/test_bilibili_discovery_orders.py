@@ -296,6 +296,34 @@ class BilibiliDiscoveryOrderTestCase(unittest.TestCase):
         self.assertEqual((settled.id, settled.status), (original.order_id, "submitted"))
         self.assertEqual(len(self.oracle.attempts), 1)
 
+    def test_failed_inspection_preserves_both_interruption_and_lost_post(self) -> None:
+        first = self.discovery(self.first.album, self.first.album.tracks[0])
+        second = self.discovery(self.second.album, self.second.album.tracks[0])
+        with patch.object(self.oracle, "submit", side_effect=RuntimeError("interrupted")):
+            with self.assertRaises(RuntimeError):
+                self.confirm_bilibili(first)
+        original = get_album_download_order("main", self.first.album.album_id)
+        with patch.object(self.oracle, "submit", return_value=OracleAlbumState("unknown")):
+            lost = self.confirm_bilibili(second, self.second.album, self.second.representative_song_id)
+
+        tomorrow = self.now + timedelta(days=1)
+        with patch.object(self.oracle, "inspect", return_value=OracleAlbumState("unknown")):
+            self.service.reconcile_orders(now=tomorrow)
+        self.assertFalse(self.oracle.closed)
+        self.assertFalse(self.oracle.attempts)
+        self.assertEqual(get_album_download_order("main", original.album_id), original)
+        self.settings_file.write_text('{"aiDiscovery":{"storagePolicy":{"maxAlbumSizeGB":0}}}')
+        self.service.reconcile_orders(now=tomorrow)
+        self.assertEqual(get_album_download_order("main", original.album_id), original)
+        self.assertFalse(self.oracle.attempts)
+        self.write_policy(13, False)
+        self.service.reconcile_orders(now=tomorrow)
+        self.service.reconcile_orders(now=tomorrow)
+        self.assertEqual(self.oracle.closed, [str(lost.order_id)])
+        self.assertEqual([x[-1] for x in self.oracle.attempts], [str(original.id)])
+        resumed = get_album_download_order("main", original.album_id)
+        self.assertEqual((resumed.id, resumed.quota_date), (original.id, original.quota_date))
+
     def test_interrupted_reservation_rechecks_cn_and_feedback_before_replaying_same_id(self) -> None:
         target = self.discovery(self.first.album, self.first.album.tracks[0])
         with patch.object(self.oracle, "submit", side_effect=RuntimeError("fixture interruption")):

@@ -462,10 +462,12 @@ class AlbumDiscoveryService:
 
     def _save_remote_state(
         self, release: AlbumDiscoveryRelease, remote: OracleAlbumState,
-        order: Optional[AlbumDownloadOrder],
+        order: Optional[AlbumDownloadOrder], *, posted: bool,
     ) -> None:
-        if order and remote.status == "absent":
-            # An absent inspect result says nothing about an uncertain POST.
+        if order and (remote.status == "absent" or (
+            order.status == RESERVED and remote.status == "unknown" and not posted
+        )):
+            # An inconclusive GET must neither create nor clear an uncertain POST.
             return
         if order and remote.task_id:
             if order.status == RESERVED and remote.status == "submitted":
@@ -561,6 +563,7 @@ class AlbumDiscoveryService:
 
             order = get_album_download_order(self.library_key, album_id, storefront=storefront)
             remote = assessment.remote
+            posted = False
             if order and not self._get_release(album_id, storefront):
                 # A normal selection cannot authorize replaying a legacy order.
                 return AlbumDiscoveryConfirmation(album_id, "missing_release", order.id)
@@ -578,6 +581,7 @@ class AlbumDiscoveryService:
                 if order is None:
                     return AlbumDiscoveryConfirmation(album_id, reservation.status)
                 if reservation.status == RESERVED and self.oracle is not None:
+                    posted = True
                     if (
                         (dispatch_allowed is None or dispatch_allowed())
                         and self._dispatch_enabled(storefront, automatic=automatic)
@@ -591,7 +595,7 @@ class AlbumDiscoveryService:
                 )
             release = self._get_release(album_id, storefront)
             if remote is not None:
-                self._save_remote_state(release, remote, order)
+                self._save_remote_state(release, remote, order, posted=posted)
             inventory = self._inventory(
                 album, song_id, release, remote, require_receipts=order is not None,
             )
@@ -906,6 +910,7 @@ class AlbumDiscoveryService:
             return None
 
         remote = self._read_oracle(album, order) if order else None
+        posted = False
         if storefront != self._reconciliation_storefront():
             return None
         if order and order.status == RESERVED and remote and remote.status == "absent":
@@ -922,6 +927,7 @@ class AlbumDiscoveryService:
                     AlbumDiscoveryRelease.checked_at == release.checked_at,
                 ).execute()
                 return None
+            posted = True
             if recovery_allowed:
                 remote = self.oracle.submit(album_id, album.url, str(order.id))
             else:
@@ -929,7 +935,7 @@ class AlbumDiscoveryService:
         if storefront != self._reconciliation_storefront():
             return None
         if remote:
-            self._save_remote_state(release, remote, order)
+            self._save_remote_state(release, remote, order, posted=posted)
         representative = (
             selection.representative_song_id if selection else
             linked[0].apple_song_id if linked else album.tracks[0].song_id
