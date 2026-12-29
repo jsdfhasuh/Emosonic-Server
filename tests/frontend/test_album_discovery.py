@@ -1,9 +1,13 @@
+import json
 import tempfile
 from dataclasses import replace
+from datetime import date
 from pathlib import Path
+from typing import Dict, Tuple
 from unittest.mock import patch
 
 from flask import current_app
+from lxml import html
 
 from supysonic import db
 from supysonic.album_discovery_candidates import AlbumDiscoveryCandidates
@@ -87,9 +91,7 @@ class AlbumDiscoveryFrontendTestCase(FrontendTestBase):
             self.assertEqual(self.client.get(url).status_code, 404)
             self.assertEqual(self.client.post(confirm, data={"csrf": token, "album_id": "101"}).status_code, 404)
 
-    def test_missing_release_can_only_be_verified_by_its_configured_account(self) -> None:
-        from datetime import date
-
+    def _restore_form(self) -> Tuple[str, Dict[str, str]]:
         row = db.AlbumDiscoveryOrder.create(
             library_key="main", storefront="cn", album_id="101", quota_date=date(2026, 11, 26),
             status="submitted", oracle_task_id="old-task",
@@ -100,20 +102,58 @@ class AlbumDiscoveryFrontendTestCase(FrontendTestBase):
         self._login("alice", "Alic3")
         with patch.object(AlbumDiscoveryService, "from_config", return_value=self.service):
             page = self.client.get(url)
-            self.assertIn(action, page.data)
-            self.assertIn("old-task", page.data)
-            self.assertEqual(self.client.post(action).status_code, 403)
-            self.assertFalse(db.AlbumDiscoveryRelease.select().exists())
-            with self.client.session_transaction() as session:
-                token = session["album_discovery_csrf"]
-            self.assertEqual(self.client.post(action, data={"csrf": token}).status_code, 303)
-            self.assertNotIn(action, self.client.get(url).data)
+        self.assertIn("old-task", page.data)
+        form, = html.fromstring(page.data).xpath("//form[@action=$url]", url=action)
+        self.assertEqual(form.method, "POST")
+        return action, dict(form.form_values())
+
+    def test_missing_release_can_only_be_verified_by_its_configured_account(self) -> None:
+        action, fields = self._restore_form()
+        original = db.AlbumDiscoveryOrder.select().dicts().get()
+        with patch.object(AlbumDiscoveryService, "from_config", return_value=self.service):
+            for name in ("csrf", "_csrf"):
+                for value in (None, "invalid"):
+                    with self.subTest(field=name, value=value):
+                        data = fields.copy()
+                        if value is None:
+                            del data[name]
+                        else:
+                            data[name] = value
+                        response = self.client.post(action, data=data, with_csrf=False)
+                        self.assertEqual(response.status_code, 403)
+                        self.assertFalse(db.AlbumDiscoveryRelease.select().exists())
+
+            self.assertEqual(self.client.post(action, data=fields, with_csrf=False).status_code, 303)
+            self.assertNotIn(action, self.client.get("/recommendations/discovery").data)
             self.assertEqual(db.AlbumDiscoveryRelease.get().album_id, "101")
-            self.assertEqual(db.AlbumDiscoveryOrder.get().id, row.id)
+            self.assertEqual(db.AlbumDiscoveryOrder.select().dicts().get(), original)
             self.assertFalse(self.oracle.attempts)
-            self._logout()
-            self._login("bob", "B0b")
-            self.assertEqual(self.client.post(action, data={"csrf": token}).status_code, 404)
+
+    def test_other_account_cannot_restore_order_with_its_own_session(self) -> None:
+        action, fields = self._restore_form()
+        self._logout()
+        home = self._login("bob", "B0b")
+        fields["_csrf"], = html.fromstring(home.data).xpath('//meta[@name="web-csrf"]/@content')
+        self.assertEqual(self.client.post(action, data=fields, with_csrf=False).status_code, 404)
+        self.assertFalse(db.AlbumDiscoveryRelease.select().exists())
+
+    def test_restore_rejects_changed_storefront_or_task_without_writing(self) -> None:
+        action, fields = self._restore_form()
+        config = self.service.config["ALBUM_DISCOVERY"]
+        path = Path(config["library_root"]) / "settings.json"
+        with patch.object(AlbumDiscoveryService, "from_config", return_value=self.service):
+            original = db.AlbumDiscoveryOrder.select().dicts().get()
+            for storefront, task in (("tr", "old-task"), ("cn", "wrong-task")):
+                with self.subTest(storefront=storefront, task=task):
+                    path.write_text(json.dumps({"aiDiscovery": {"storefront": storefront}}))
+                    self.oracle.accepted[str(original["id"])] = task
+                    with patch.dict(config, settings_file=str(path)):
+                        response = self.client.post(action, data=fields, with_csrf=False)
+                    self.assertEqual(response.status_code, 303)
+                    self.assertFalse(db.AlbumDiscoveryRelease.select().exists())
+                    self.assertEqual(db.AlbumDiscoveryOrder.select().dicts().get(), original)
+                    self.assertFalse(self.oracle.attempts)
+                    self.assertFalse(self.oracle.closed)
 
     def test_regional_console_queues_preview_and_confirms_through_service(self) -> None:
         from supysonic.album_discovery_service import AlbumDiscoveryConfirmation
