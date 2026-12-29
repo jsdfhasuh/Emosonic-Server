@@ -157,6 +157,15 @@ def get_album_download_order(
         return _order_from_row(row) if row is not None else None
 
 
+@contextmanager
+def locked_album_order(order: AlbumDownloadOrder) -> Iterator[bool]:
+    """Lock quota accounting and check that the inspected order is still current."""
+    with _write_transaction(order.library_key):
+        yield order == get_album_download_order(
+            order.library_key, order.album_id, storefront=order.storefront,
+        )
+
+
 def reserve_album_download(
     library_key: str,
     album_id: str,

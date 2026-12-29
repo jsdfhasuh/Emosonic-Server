@@ -286,7 +286,7 @@ class Daemon:
         from ..bilibili_discovery.service import run_bilibili_discovery
 
         try:
-            if load_album_discovery_settings(self.__config).storefront != "cn":
+            if load_album_discovery_settings(self.__config, existing_only=True).storefront != "cn":
                 return {"status": "paused"}
             return run_bilibili_discovery(self.__config)
         except (BilibiliDiscoverySettingsError, AlbumDiscoverySettingsError):

@@ -17,6 +17,10 @@ class AlbumDiscoverySettingsError(ValueError):
     """The settings for new album submissions could not be loaded."""
 
 
+class StoragePolicyError(AlbumDiscoverySettingsError):
+    """Only the storage admission rules are invalid."""
+
+
 class InterestWeights(NamedTuple):
     today: int = 40
     last7Days: int = 25
@@ -61,17 +65,19 @@ class StoragePolicy(NamedTuple):
     adaptiveQuota: bool = True
 
 
-def _storage_policy(discovery):
+def _storage_policy(discovery: dict) -> StoragePolicy:
     values = discovery.get("storagePolicy", {})
-    if not isinstance(values, dict) or values.keys() - StoragePolicy._fields:
-        raise AlbumDiscoverySettingsError("aiDiscovery.storagePolicy must contain only known fields.")
+    if not isinstance(values, dict):
+        raise StoragePolicyError("aiDiscovery.storagePolicy must be an object.")
     for key, value in values.items():
+        if key not in StoragePolicy._fields:
+            raise StoragePolicyError(f"Unknown aiDiscovery.storagePolicy field: {key!r}.")
         if key in ("enabled", "adaptiveQuota"):
             valid = type(value) is bool
         else:
             valid = type(value) in (int, float) and 0 < value <= 1000000
         if not valid:
-            raise AlbumDiscoverySettingsError(f"Invalid aiDiscovery.storagePolicy.{key}.")
+            raise StoragePolicyError(f"Invalid aiDiscovery.storagePolicy.{key}.")
     return StoragePolicy(**values)
 
 
@@ -182,11 +188,11 @@ def load_album_discovery_runtime(config: AlbumDiscoveryConfig) -> AlbumDiscovery
 
 
 def load_album_discovery_settings(
-    config: AlbumDiscoveryConfig,
+    config: AlbumDiscoveryConfig, *, existing_only: bool = False,
 ) -> AlbumDiscoverySettings:
-    """Read the current JSON configuration, propagating errors to the caller."""
+    """Read current settings. Existing work never needs storage admission."""
     settings_file = _section(config).get("settings_file")
-    defaults = AlbumDiscoverySettings()
+    defaults = AlbumDiscoverySettings(max_albums_per_day=0) if existing_only else AlbumDiscoverySettings()
     if settings_file is None:
         return defaults
     if not isinstance(settings_file, str) or not settings_file.strip():
@@ -233,10 +239,13 @@ def load_album_discovery_settings(
         storefront = validate_storefront(discovery.get("storefront", defaults.storefront))
     except ValueError as exc:
         raise AlbumDiscoverySettingsError(f"aiDiscovery.{exc}") from None
+    # A read-only policy cannot accidentally be used to admit a download.
+    if existing_only:
+        max_albums, auto_submit = 0, False
     return AlbumDiscoverySettings(
         max_albums, auto_submit, storefront,
         _weights(discovery, "interestWeights", defaults.interest_weights),
         _weights(discovery, "albumAllocation", defaults.album_allocation),
         _weights(discovery, "behaviorWeights", defaults.behavior_weights),
-        percent, limit, _storage_policy(discovery),
+        percent, limit, defaults.storage_policy if existing_only else _storage_policy(discovery),
     )

@@ -14,6 +14,7 @@ from ..album_discovery_quota import SHANGHAI
 from ..album_discovery_service import AlbumDiscoveryError, AlbumDiscoveryService
 from ..album_discovery_settings import (
     AlbumDiscoverySettingsError,
+    StoragePolicyError,
     album_discovery_target_user,
     load_album_discovery_runtime,
     load_album_discovery_settings,
@@ -395,7 +396,14 @@ def run_bilibili_discovery(config: object, *, now: Optional[datetime] = None) ->
     settings = load_bilibili_discovery_settings(config)
     if not settings.enabled:
         return {"status": "disabled"}
-    if load_album_discovery_settings(config).storefront != "cn":
+    try:
+        policy = load_album_discovery_settings(config)
+        existing_only = False
+    except StoragePolicyError as exc:
+        logger.warning("Bilibili discovery will only check existing recordings: %s", exc)
+        policy = load_album_discovery_settings(config, existing_only=True)
+        existing_only = True
+    if policy.storefront != "cn":
         return {"status": "paused"}
     if now is not None and now.utcoffset() is None:
         raise ValueError("now must be timezone-aware")
@@ -409,7 +417,7 @@ def run_bilibili_discovery(config: object, *, now: Optional[datetime] = None) ->
         user = User.get_or_none(User.name == target) if target else None
         if user is None:
             return {"status": "target_user_missing"}
-        if current.time() >= settings.start_time:
+        if not existing_only and current.time() >= settings.start_time:
             _, created = Run.get_or_create(
                 user=user, source_day=yesterday, defaults={"created_at": utc_now, "updated_at": utc_now},
             )
@@ -428,7 +436,7 @@ def run_bilibili_discovery(config: object, *, now: Optional[datetime] = None) ->
             Run.status.in_(("fetch_pending", "extracting")),
             Run.next_attempt_at.is_null() | (Run.next_attempt_at <= utc_now),
         ).order_by(Run.source_day.desc()).first()
-        if run is not None:
+        if not existing_only and run is not None:
             with recommendation_lease(f"bilibili-discovery:{user.id}:{run.source_day}") as acquired:
                 if not acquired:
                     return {"status": "busy"}
@@ -440,19 +448,23 @@ def run_bilibili_discovery(config: object, *, now: Optional[datetime] = None) ->
                 except _StaleStep:
                     return {"status": "advanced_elsewhere"}
                 return {"source_day": run.source_day.isoformat(), **result}
-        Candidate.update(
-            status="skipped", reason="source_window_expired", updated_at=utc_now, next_attempt_at=None,
-        ).where(
-            Candidate.run.in_(Run.select(Run.id).where(Run.user == user, Run.source_day < earliest)),
-            Candidate.status == "pending", Candidate.release.is_null(),
-        ).execute()
-        row = Candidate.select(Candidate, Run).join(Run).where(
+        if not existing_only:
+            Candidate.update(
+                status="skipped", reason="source_window_expired", updated_at=utc_now, next_attempt_at=None,
+            ).where(
+                Candidate.run.in_(Run.select(Run.id).where(Run.user == user, Run.source_day < earliest)),
+                Candidate.status == "pending", Candidate.release.is_null(),
+            ).execute()
+        statuses = ("waiting_album", "ready") if existing_only else ("pending", "waiting_album", "ready")
+        candidates = Candidate.select(Candidate, Run).join(Run).where(
             Run.user == user,
+            Candidate.status.in_(statuses),
             ((Candidate.status == "pending") & (Run.source_day >= earliest))
             | (Candidate.status == "waiting_album")
             | ((Candidate.status == "ready") & (Candidate.ready_at > ready_after)),
             Candidate.next_attempt_at.is_null() | (Candidate.next_attempt_at <= utc_now),
-        ).order_by(
+        )
+        row = candidates.order_by(
             Case(None, ((Candidate.status == "ready", 1),), 0),
             fn.COALESCE(Candidate.next_attempt_at, Candidate.created_at), Candidate.created_at, Candidate.id,
         ).first()
@@ -461,7 +473,7 @@ def run_bilibili_discovery(config: object, *, now: Optional[datetime] = None) ->
                 if not acquired:
                     return {"status": "busy"}
                 row = Candidate.get_or_none(Candidate.id == row.id)
-                if row is None or row.status not in ("pending", "waiting_album", "ready") or (
+                if row is None or row.status not in statuses or (
                     row.next_attempt_at and row.next_attempt_at > utc_now
                 ):
                     return {"status": "advanced_elsewhere"}

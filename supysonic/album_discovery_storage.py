@@ -7,7 +7,7 @@ import stat
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Tuple
 
 from peewee import JOIN
 
@@ -82,21 +82,37 @@ def _estimate(tracks, rate):
     return (_duration(tracks) * rate * 11 + 9) // 10 + 5 * MIB + len(tracks) * MIB
 
 
+def _library_orders(library_key: str):
+    # Pre-20261127 databases can have orders but no release manifests.
+    return (Order.select().join(Release, JOIN.LEFT_OUTER, on=(
+        (Order.library_key == Release.library_key) & (Order.storefront == Release.storefront)
+        & (Order.album_id == Release.album_id)))
+        .where(Order.library_key == library_key, Order.status.in_((RESERVED, SUBMITTED, ASSOCIATED))))
+
+
+def orders_missing_release(library_key: str) -> Tuple[Order, ...]:
+    """Report all storefronts sharing this library, even before protection is enabled."""
+    return tuple(_library_orders(library_key).where(Release.id.is_null(True))
+                 .order_by(Order.storefront, Order.quota_date, Order.id))
+
+
 def _commitments(quota, measured, rate, replay_id):
-    # Match the full release identity. A missing release must not hide a reservation.
-    rows = (Order.select(Order.status, Order.quota_date, Release.ready_at,
-                         Release.expected_tracks, Release.reconciliation)
-            .join(Release, JOIN.LEFT_OUTER, on=(
-                (Order.library_key == Release.library_key) & (Order.storefront == Release.storefront)
-                & (Order.album_id == Release.album_id)))
-            .where(Order.library_key == quota.library_key,
-                   Order.status.in_((RESERVED, SUBMITTED, ASSOCIATED)),
-                   (Order.quota_date == quota.quota_date) | Release.ready_at.is_null(True)
+    rows = (_library_orders(quota.library_key)
+            .select(Order.status, Order.quota_date, Release.ready_at, Release.expected_tracks,
+                    Release.reconciliation, Order.storefront, Order.album_id, Order.id)
+            .where((Order.quota_date == quota.quota_date) | Release.ready_at.is_null(True)
                    | (Release.ready_at >= measured.started)))
     if replay_id is not None:
         rows = rows.where(Order.id != replay_id)
     daily = pending = 0
-    for status, day, ready, expected, inventory in rows.tuples():
+    for status, day, ready, expected, inventory, storefront, album_id, order_id in rows.tuples():
+        if expected is None:
+            logger.warning(
+                "Missing discovery release: library=%r storefront=%s album=%s order=%s status=%s. "
+                "Verify the original order at /recommendations/discovery.",
+                quota.library_key, storefront, album_id, order_id, status,
+            )
+            raise ValueError("Missing discovery release")
         estimate = _estimate(json.loads(expected)["tracks"], rate)
         amount = max(estimate, _actual(inventory))
         if day == quota.quota_date and status != ASSOCIATED:

@@ -81,7 +81,7 @@ def load_bilibili_ready_recordings(
     try:
         if album_discovery_target_user(config) != user.name:
             return ()
-        if load_album_discovery_settings(config).storefront != "cn":
+        if load_album_discovery_settings(config, existing_only=True).storefront != "cn":
             return ()
         runtime = load_album_discovery_runtime(config)
     except AlbumDiscoverySettingsError:

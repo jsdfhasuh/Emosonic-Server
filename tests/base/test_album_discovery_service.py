@@ -23,7 +23,8 @@ from supysonic.album_discovery_catalog import CatalogAlbum, CatalogTrack
 from supysonic.album_discovery_oracle import DeliveryFile, DeliveryManifest, OracleAlbumState
 from supysonic.album_discovery_quota import get_album_download_order, get_album_download_quota
 from supysonic.album_discovery_service import AlbumDiscoveryError, AlbumDiscoveryService
-from supysonic.album_discovery_settings import load_album_discovery_runtime
+from supysonic.album_discovery_settings import StoragePolicyError, load_album_discovery_runtime
+from supysonic.album_discovery_storage import orders_missing_release, snapshot
 from supysonic.config import DefaultConfig
 
 
@@ -508,6 +509,100 @@ class AlbumDiscoveryServiceTestCase(unittest.TestCase):
         self.service.reconcile_orders(now=self.now)
         self.assertEqual([call[-1] for call in self.oracle.attempts], [str(original.id)])
 
+    @patch("supysonic.album_discovery_storage.shutil.disk_usage")
+    def test_replay_uses_post_walk_limits_and_original_reservation(self, disk) -> None:
+        disk.return_value.free = 90 * 1024**3
+        self.storage()
+        preview = self.preview()
+        self.assertEqual(self.confirm(preview, "101").status, "submitted")
+        with patch.object(self.oracle, "submit", side_effect=RuntimeError("interrupted")):
+            with self.assertRaises(RuntimeError):
+                self.confirm(preview, "102")
+        original = get_album_download_order("main", "102")
+        for change in (
+            {"minFreeSpaceGB": 100}, {"maxAlbumSizeGB": 0.01}, {"maxDownloadGBPerDay": 0.01},
+            {"maxLibrarySizeGB": 0.01}, {"maxAlbumSizeGB": 0}, {"maxAlbumsPerDay": 1},
+        ):
+            def tighten(root: Path):
+                self.assertFalse(db.db.in_transaction())
+                if "maxAlbumsPerDay" in change:
+                    self.write_policy(1, True)
+                else:
+                    self.storage(**change)
+                return snapshot(root)
+
+            self.storage()
+            with self.subTest(change=change), patch(
+                "supysonic.album_discovery_service.snapshot", side_effect=tighten,
+            ) as walk:
+                self.service.reconcile_orders(now=self.now)
+                walk.assert_called_once()
+                self.assertEqual(get_album_download_order("main", "102"), original)
+                self.assertEqual(len(self.oracle.attempts), 1)
+                self.assertFalse(self.oracle.closed)
+        with self.assertRaisesRegex(StoragePolicyError, "maxAlbumSizeGB"):
+            self.storage(maxAlbumSizeGB=0)
+            self.confirm(preview, "103")
+        self.assertIsNone(get_album_download_order("main", "103"))
+        self.storage()
+        self.service.reconcile_orders(now=self.now)
+        self.service.reconcile_orders(now=self.now)
+        self.assertEqual([x[-1] for x in self.oracle.attempts[1:]], [str(original.id)])
+
+    @patch("supysonic.album_discovery_storage.shutil.disk_usage")
+    def test_replay_crossing_shanghai_midnight_fences_old_reservation(self, disk) -> None:
+        disk.return_value.free = 250 * 1024**3
+        self.storage()
+        before = self.now.replace(hour=15, minute=59, second=59)
+        with patch.object(self.oracle, "submit", side_effect=RuntimeError("interrupted")):
+            with self.assertRaises(RuntimeError):
+                self.confirm(self.preview(), "101")
+        original = get_album_download_order("main", "101")
+        clock = before.astimezone(timezone(timedelta(hours=8)))
+
+        def cross_midnight(root: Path):
+            nonlocal clock
+            clock += timedelta(seconds=2)
+            return snapshot(root)
+
+        with patch("supysonic.album_discovery_service._current_time", side_effect=lambda _: clock), patch(
+            "supysonic.album_discovery_service.snapshot", side_effect=cross_midnight,
+        ):
+            self.service.reconcile_orders()
+        self.assertFalse(self.oracle.attempts)
+        self.assertEqual([x[-1] for x in self.oracle.closed], [str(original.id)])
+
+    @patch("supysonic.album_discovery_storage.shutil.disk_usage")
+    def test_deferred_reservations_rotate_and_share_only_the_walk(self, disk) -> None:
+        self.write_policy(64, True)
+        self.candidates = tuple(candidate(str(i)) for i in range(101, 133))
+        self.catalog.releases.update({item.album.album_id: item.album for item in self.candidates})
+        preview = self.preview()
+        first = self.confirm(preview, "101")
+        with patch.object(self.oracle, "submit", side_effect=RuntimeError("interrupted")):
+            for i in range(102, 133):
+                with self.assertRaises(RuntimeError):
+                    self.confirm(preview, str(i))
+        self.settings_file.write_text(json.dumps({"aiDiscovery": {
+            "autoSubmit": True, "maxAlbumsPerDay": 64, "storagePolicy": {"enabled": True},
+        }}))
+        disk.return_value.free = 30 * 1024**3
+        with patch("supysonic.album_discovery_service.snapshot", wraps=snapshot) as walk, patch.object(
+            self.oracle, "inspect", wraps=self.oracle.inspect,
+        ) as inspect:
+            for _ in range(2):
+                self.service.reconcile_orders(now=self.now)
+            self.assertEqual(walk.call_count, 2)
+            calls = [call.kwargs["order_id"] for call in inspect.call_args_list]
+            self.assertIn(str(first.order_id), calls)
+            self.assertEqual(len(set(calls)), 32)
+            self.assertEqual(disk.call_count, len(calls) - calls.count(str(first.order_id)))
+        self.assertEqual(len(self.oracle.attempts), 1)
+        self.assertFalse(db.AlbumDiscoveryRelease.select().where(
+            db.AlbumDiscoveryRelease.checked_at.is_null(),
+        ).exists())
+        self.assertEqual(get_album_download_quota("main", 64, now=self.now).reserved, 31)
+
     def test_pause_fences_an_interrupted_unaccepted_order(self) -> None:
         preview = self.preview()
         with patch.object(self.oracle, "submit", side_effect=RuntimeError("interrupted")):
@@ -635,3 +730,49 @@ class AlbumDiscoveryServiceTestCase(unittest.TestCase):
         self.assertEqual(db.Meta["schema_version"].value, db.SCHEMA_VERSION)
         self.assertEqual(get_album_download_order("main", "101"), original)
         self.assertTrue(db.AlbumDiscoveryPlacement.table_exists())
+        self.assertEqual([row.id for row in orders_missing_release("main")], [original.id])
+        self.assertEqual(self.confirm(self.preview(), "101").status, "missing_release")
+        self.assertFalse(db.AlbumDiscoveryRelease.select().exists())
+        self.service.restore_order_release(self.user, original.id)
+        self.assertFalse(orders_missing_release("main"))
+        self.assertEqual(get_album_download_order("main", "101"), original)
+        self.assertEqual(len(self.oracle.attempts), 1)
+        self.assertFalse(db.AlbumDiscoverySelection.select().exists())
+
+    def test_legacy_order_repairs_only_verified_release_and_preserves_identity(self) -> None:
+        for status, album_id in (("associated", "101"), ("reserved", "102"), ("submitted", "103")):
+            row = db.AlbumDiscoveryOrder.create(
+                library_key="main", storefront="cn", album_id=album_id, quota_date=self.now.date(),
+                status=status, oracle_task_id=None if status == "reserved" else "original-task",
+            )
+            with self.subTest(status=status):
+                original = get_album_download_order("main", album_id)
+                self.write_policy(3, True, "tr")
+                with self.assertRaises(AlbumDiscoveryError):
+                    self.service.restore_order_release(self.user, row.id)
+                self.write_policy(3, True)
+                with self.assertRaises(AlbumDiscoveryError):
+                    self.service.restore_order_release(self.other, row.id)
+                with patch.object(self.oracle, "inspect", return_value=OracleAlbumState("unknown")):
+                    with self.assertRaises(AlbumDiscoveryError):
+                        self.service.restore_order_release(self.user, row.id)
+                if status != "reserved":
+                    with patch.object(self.oracle, "inspect", return_value=OracleAlbumState(status, "other")):
+                        with self.assertRaises(AlbumDiscoveryError):
+                            self.service.restore_order_release(self.user, row.id)
+                self.assertEqual([item.id for item in orders_missing_release("main")], [row.id])
+                if status == "associated":
+                    self.oracle.external[album_id] = row.oracle_task_id
+                elif status == "submitted":
+                    self.oracle.accepted[str(row.id)] = row.oracle_task_id
+                self.service.restore_order_release(self.user, row.id)
+                self.assertFalse(orders_missing_release("main"))
+                self.assertEqual(get_album_download_order("main", album_id), original)
+                with self.assertRaises(AlbumDiscoveryError):
+                    self.service.restore_order_release(self.user, row.id)
+        self.assertFalse(self.oracle.closed)
+        self.assertFalse(self.oracle.attempts)
+        self.service.reconcile_orders(now=self.now)
+        self.assertEqual([x[0] for x in self.oracle.closed], ["102"])
+        self.assertFalse(self.oracle.attempts)
+        self.assertEqual(db.AlbumDiscoveryOrder.select().count(), 2)

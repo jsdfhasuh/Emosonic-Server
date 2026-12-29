@@ -87,6 +87,34 @@ class AlbumDiscoveryFrontendTestCase(FrontendTestBase):
             self.assertEqual(self.client.get(url).status_code, 404)
             self.assertEqual(self.client.post(confirm, data={"csrf": token, "album_id": "101"}).status_code, 404)
 
+    def test_missing_release_can_only_be_verified_by_its_configured_account(self) -> None:
+        from datetime import date
+
+        row = db.AlbumDiscoveryOrder.create(
+            library_key="main", storefront="cn", album_id="101", quota_date=date(2026, 11, 26),
+            status="submitted", oracle_task_id="old-task",
+        )
+        self.oracle.accepted[str(row.id)] = row.oracle_task_id
+        url = "/recommendations/discovery"
+        action = f"{url}/orders/{row.id}/restore"
+        self._login("alice", "Alic3")
+        with patch.object(AlbumDiscoveryService, "from_config", return_value=self.service):
+            page = self.client.get(url)
+            self.assertIn(action, page.data)
+            self.assertIn("old-task", page.data)
+            self.assertEqual(self.client.post(action).status_code, 403)
+            self.assertFalse(db.AlbumDiscoveryRelease.select().exists())
+            with self.client.session_transaction() as session:
+                token = session["album_discovery_csrf"]
+            self.assertEqual(self.client.post(action, data={"csrf": token}).status_code, 303)
+            self.assertNotIn(action, self.client.get(url).data)
+            self.assertEqual(db.AlbumDiscoveryRelease.get().album_id, "101")
+            self.assertEqual(db.AlbumDiscoveryOrder.get().id, row.id)
+            self.assertFalse(self.oracle.attempts)
+            self._logout()
+            self._login("bob", "B0b")
+            self.assertEqual(self.client.post(action, data={"csrf": token}).status_code, 404)
+
     def test_regional_console_queues_preview_and_confirms_through_service(self) -> None:
         from supysonic.album_discovery_service import AlbumDiscoveryConfirmation
         from supysonic.daemon.server import Daemon

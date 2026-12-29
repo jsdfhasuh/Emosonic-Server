@@ -394,6 +394,23 @@ class AlbumDiscoveryDailyTestCase(TestBase):
                 )
                 self.assertEqual((metrics["readyAlbums"], metrics["submittedAlbums"]), (1, 1))
 
+    def test_bad_storage_does_not_hide_a_verified_selection_or_bypass_account(self) -> None:
+        settings_file = Path(self.root.path) / "settings.json"
+        settings_file.write_text('{"aiDiscovery":{"storagePolicy":{"enabled":false,"maxAlbumSizeGB":0}}}')
+        self.config.ALBUM_DISCOVERY = {
+            "settings_file": str(settings_file), "target_user": self.other.name, "library_key": self.LIBRARY,
+        }
+        ordinary = self._ordinary(5)
+        representative = self._track("Verified release")
+        self._store_ready_selection("408", representative)
+        User_Play_Activity.create(user=self.user, track=self._track("Played seed"))
+        self.assertEqual(self._create_daily(self.FIRST_DAY, ordinary), 1)
+        self.assertEqual(getRecommendedPlaylistForDay(self.user, self.FIRST_DAY).get_tracks(), ordinary)
+        self.config.ALBUM_DISCOVERY["target_user"] = self.user.name
+        self.assertEqual(self._create_daily("2026-11-28", ordinary), 1)
+        self.assertEqual(getRecommendedPlaylistForDay(self.user, "2026-11-28").get_tracks()[3], representative)
+        self.assertEqual(getRecommendedPlaylistForDay(self.user, self.FIRST_DAY).get_tracks(), ordinary)
+
     def test_unreadable_settings_skip_discovery_and_keep_ordinary_playlists(self) -> None:
         ordinary = self._ordinary(4)
         self._store_ready_selection("408", self._track("China release"))

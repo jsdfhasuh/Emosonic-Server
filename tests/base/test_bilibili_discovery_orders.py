@@ -246,6 +246,44 @@ class BilibiliDiscoveryOrderTestCase(unittest.TestCase):
         self.assertEqual(self.oracle.closed, [str(original.id)])
         self.assertIsNone(get_album_download_order("main", self.first.album.album_id))
 
+    def test_replay_rechecks_bilibili_download_switch_after_measurement(self) -> None:
+        target = self.discovery(self.first.album, self.first.album.tracks[0])
+        with patch.object(self.oracle, "submit", side_effect=RuntimeError("fixture interruption")):
+            with self.assertRaises(RuntimeError):
+                self.confirm_bilibili(target)
+        original = get_album_download_order("main", self.first.album.album_id)
+        self.settings_file.write_text('{"aiDiscovery":{"storagePolicy":{"enabled":true}}}')
+
+        def disable(root: Path):
+            from supysonic.album_discovery_storage import snapshot
+            self.config.BILIBILI_DISCOVERY["auto_download"] = False
+            return snapshot(root)
+
+        with patch("supysonic.album_discovery_service.snapshot", side_effect=disable), patch(
+            "supysonic.album_discovery_storage.shutil.disk_usage",
+        ) as disk:
+            disk.return_value.free = 300 * 1024**3
+            self.service.reconcile_orders(now=self.now)
+        self.assertFalse(self.oracle.attempts)
+        self.assertEqual(self.oracle.closed, [str(original.id)])
+
+    def test_bad_storage_allows_only_already_linked_candidate_checks(self) -> None:
+        from supysonic.bilibili_discovery.service import run_bilibili_discovery
+
+        target = self.discovery(self.first.album, self.first.album.tracks[0])
+        self.confirm_bilibili(target)
+        pending = self.discovery(self.second.album, self.second.album.tracks[0])
+        self.settings_file.write_text('{"aiDiscovery":{"storagePolicy":{"maxAlbumSizeGb":1}}}')
+        with patch("supysonic.bilibili_discovery.orders.refresh_bilibili_candidate") as refresh, patch(
+            "supysonic.bilibili_discovery.orders.confirm_bilibili_album",
+        ) as confirm:
+            run_bilibili_discovery(self.config, now=self.now)
+            refresh.assert_called_once()
+            self.assertEqual(refresh.call_args.args[1].id, target.id)
+            confirm.assert_not_called()
+        self.assertEqual(db.BilibiliDiscoveryCandidate.get_by_id(pending.id).status, "pending")
+        self.assertEqual(len(self.oracle.attempts), 1)
+
     def test_unlinked_unknown_order_still_settles_without_new_dispatch(self) -> None:
         target = self.discovery(self.first.album, self.first.album.tracks[0])
         self.oracle.timeout.add(self.first.album.album_id)

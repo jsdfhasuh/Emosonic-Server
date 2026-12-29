@@ -50,6 +50,29 @@
   "split_or_ambiguous_edition": "曲目分散在不同本地发行"
 } %}
 {% if error %}<p class="alert alert-warning" role="alert">{{ error }}</p>{% endif %}
+{% if missing_orders %}
+{% from "ui.html" import tr %}
+<section class="alert alert-warning text-break">
+  <h2 class="h5">{{ tr("Orders missing track lists", "旧订单缺少发行明细") }} · {{ missing_orders[0].library_key }}</h2>
+  <p>{{ tr("All storefronts share this library. Verify each order in its original storefront before enabling storage limits. Unknown sizes block new downloads.",
+           "各地区共享曲库容量。启用容量保护前，请在原地区核对下列订单。大小不明时将暂停新派单。") }}</p>
+  <p>{{ tr("Verification restores track lists without resubmitting. A reservation is released only when the downloader confirms it was closed without acceptance.",
+           "核对只补齐曲目，不重新派单。未受理的预留会在后续对账时请求关闭，下载器确认未受理后才释放名额。") }}</p>
+  {% for order in missing_orders %}
+  <div class="mb-2">
+    <div>{{ order.storefront|upper }} · {{ tr("Album", "专辑") }} {{ order.album_id }} · {{ order.quota_date }} ·
+      {{ tr(order.status|capitalize, {"reserved": "预留", "submitted": "已派单", "associated": "已关联"}[order.status]) }}</div>
+    <div>{{ tr("Order", "订单") }} {{ order.id }}{% if order.oracle_task_id %} · {{ tr("Task", "任务") }} {{ order.oracle_task_id }}{% endif %}</div>
+    {% if order.storefront == storefront %}
+    <form method="post" action="{{ url_for('frontend.album_discovery_restore', order_id=order.id) }}">
+      <input type="hidden" name="csrf" value="{{ csrf_token }}">
+      <button class="btn btn-outline-primary" type="submit">{{ tr("Verify order and restore track list", "核对原单并补齐明细") }}</button>
+    </form>
+    {% endif %}
+  </div>
+  {% endfor %}
+</section>
+{% endif %}
 {% if preview or report is not none %}
 <div class="card console-section-spacer">
   <div class="card-body">

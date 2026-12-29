@@ -247,7 +247,8 @@ def bilibili_recovery_allowed(
         CatalogAlbum.from_payload(live.to_payload())
         for candidate, user in eligible:
             if bilibili_target_allowed(service, user, candidate, live, candidate.apple_song_id):
-                return _switches_allow_submission(service)
+                return (_fresh_source_day(candidate.run.source_day, _current_time(now).date())
+                        and _switches_allow_submission(service))
     except (AlbumDiscoverySettingsError, CatalogError) as exc:
         logger.info("Bilibili reserved album %s recheck: %s", frozen.album_id, type(exc).__name__)
         return None

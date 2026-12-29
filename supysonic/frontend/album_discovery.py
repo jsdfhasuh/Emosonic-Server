@@ -9,6 +9,8 @@ from ..album_discovery_service import AlbumDiscoveryError, AlbumDiscoveryService
 from ..album_discovery_settings import (
     AlbumDiscoverySettingsError, album_discovery_target_user, load_album_discovery_settings,
 )
+from ..album_discovery_storage import orders_missing_release
+from ..db import connection_scope
 from . import frontend
 
 
@@ -25,6 +27,7 @@ _OUTCOMES = {
     "free_space_limit": ("派单后预计低于磁盘安全余量。", "warning"),
     "adaptive_limit": ("已达到当前剩余空间对应的每日派单上限。", "warning"),
     "storage_unavailable": ("暂时无法核实曲库空间或专辑大小，未派单。", "warning"),
+    "missing_release": ("Verify the original order and restore its track list first.", "warning"),
     "limit_reached": ("今日新派单名额已用完或暂停。", "warning"),
     "wait_oracle": ("等待核实 Oracle 在途任务和交付。", "warning"),
     "submission_disabled": ("自动派单已关闭。", "warning"),
@@ -59,7 +62,7 @@ def album_discovery_index():
         _check_csrf()
     preview = metrics = error = report = None
     storefront = None
-    tracked = ()
+    tracked = missing = ()
     try:
         storefront = load_album_discovery_settings(current_app.config).storefront
         if storefront != "cn":
@@ -75,6 +78,8 @@ def album_discovery_index():
                 raise AlbumDiscoveryError("预演地区已变更，请刷新页面。") from exc
         generate_inline = generate and storefront == "cn"
         service = AlbumDiscoveryService.from_config(current_app.config, with_catalog=generate_inline)
+        with connection_scope():
+            missing = orders_missing_release(service.library_key)
         preview = service.preview(request.user, generate=generate_inline)
         metrics = album_discovery_metrics(request.user, service.library_key, storefront=storefront)
         tracked = service.tracked_releases(request.user)
@@ -82,10 +87,23 @@ def album_discovery_index():
         error = str(exc)
     response = current_app.make_response(render_template(
         "album_discovery.html", preview=preview, tracked=tracked, metrics=metrics, error=error,
-        report=report, storefront=storefront, csrf_token=_csrf_token(),
+        report=report, storefront=storefront, missing_orders=missing, csrf_token=_csrf_token(),
     ))
     response.headers["Cache-Control"] = "no-store"
     return response
+
+
+@frontend.route("/recommendations/discovery/orders/<uuid:order_id>/restore", methods=["POST"])
+def album_discovery_restore(order_id: UUID):
+    _check_account()
+    _check_csrf()
+    try:
+        service = AlbumDiscoveryService.from_config(current_app.config, with_catalog=False)
+        service.restore_order_release(request.user, order_id)
+        flash("Track list restored. The original order will be checked without resubmission.", "success")
+    except (AlbumDiscoveryError, AlbumDiscoverySettingsError) as exc:
+        flash(str(exc), "warning")
+    return redirect(url_for("frontend.album_discovery_index"), code=303)
 
 
 @frontend.route("/recommendations/discovery/<uuid:preview_id>/confirm", methods=["POST"])

@@ -5,7 +5,7 @@ import logging
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from datetime import date, datetime, timezone
-from typing import Callable, Dict, Optional, Tuple, Union
+from typing import Callable, Dict, Optional, Sequence, Tuple, Union
 from uuid import UUID
 
 from peewee import DatabaseError, JOIN, SqliteDatabase
@@ -34,6 +34,7 @@ from .album_discovery_quota import (
     associate_album_download,
     get_album_download_order,
     get_album_download_quota,
+    locked_album_order,
     mark_album_download_submitted,
     record_album_discovery_reuse,
     release_album_download_reservation,
@@ -439,12 +440,12 @@ class AlbumDiscoveryService:
             for track in payload["tracks"]
             if inventory.ready and track.get("track_id")
         }
-        checked = database_now()
+        checked = datetime.now()
         with connection_scope(), db.atomic():
             updated = AlbumDiscoveryRelease.update(
                 reconciliation=_json(payload),
                 checked_at=checked,
-                ready_at=(release.ready_at or checked) if inventory.ready else None,
+                ready_at=(release.ready_at or database_now()) if inventory.ready else None,
             ).where(
                 AlbumDiscoveryRelease.id == release.id,
                 AlbumDiscoveryRelease.reconciliation == release.reconciliation,
@@ -482,17 +483,19 @@ class AlbumDiscoveryService:
                 oracle_detail=remote.detail or remote.task_status or "",
             ).where(AlbumDiscoveryRelease.id == release.id).execute()
 
-    def _recheck(self, user: User, candidate: AlbumDiscoveryCandidate) -> AlbumDiscoveryCandidate:
-        album_id, storefront = candidate.album.album_id, candidate.album.storefront
+    def _live_album(self, album_id: str, storefront: str) -> Optional[CatalogAlbum]:
         try:
             if storefront == DEFAULT_STOREFRONT:
                 if self.catalog is None:
                     self.catalog = _catalog_for_config(self.config)
-                live = self.catalog.get_release(album_id, refresh=True)
-            else:
-                live = lookup_release(album_id, storefront)
+                return self.catalog.get_release(album_id, refresh=True)
+            return lookup_release(album_id, storefront)
         except CatalogError as exc:
             raise AlbumDiscoveryError("The Apple Music storefront is temporarily unavailable.") from exc
+
+    def _recheck(self, user: User, candidate: AlbumDiscoveryCandidate) -> AlbumDiscoveryCandidate:
+        album_id, storefront = candidate.album.album_id, candidate.album.storefront
+        live = self._live_album(album_id, storefront)
         song_ids = {track.song_id for track in live.tracks} if live else set()
         if (live is None or live.album_id != album_id or album_url_identity(live.url) != (storefront, album_id)
                 or candidate.representative_song_id not in song_ids):
@@ -558,6 +561,9 @@ class AlbumDiscoveryService:
 
             order = get_album_download_order(self.library_key, album_id, storefront=storefront)
             remote = assessment.remote
+            if order and not self._get_release(album_id, storefront):
+                # A normal selection cannot authorize replaying a legacy order.
+                return AlbumDiscoveryConfirmation(album_id, "missing_release", order.id)
             if order or assessment.action in ("reuse_local", "reuse_oracle"):
                 task_id = remote.task_id if remote and remote.status in _REUSABLE_REMOTE else None
                 order = record_album_discovery_reuse(
@@ -625,6 +631,52 @@ class AlbumDiscoveryService:
                     user, candidate, priority, automatic=False, preview_day=current.date(), now=now,
                 )
         raise AlbumDiscoveryError("The selected release is not in this preview.")
+
+    def restore_order_release(self, user: User, order_id: UUID) -> None:
+        """Rebuild only the missing manifest. Never submit or replace an order."""
+        self._check_user(user)
+        storefront = self._reconciliation_storefront()
+        with connection_scope():
+            row = AlbumDiscoveryOrder.get_or_none(
+                AlbumDiscoveryOrder.id == order_id, AlbumDiscoveryOrder.library_key == self.library_key,
+                AlbumDiscoveryOrder.storefront == storefront,
+            )
+            if not row or self._get_release(row.album_id, storefront):
+                raise AlbumDiscoveryError("No matching incomplete order in this library and storefront.")
+        album_id = row.album_id
+        with connection_scope(), recommendation_lease(self._dispatch_key(storefront, album_id)) as acquired:
+            order = get_album_download_order(self.library_key, album_id, storefront=storefront)
+            if not acquired or not order or order.id != order_id:
+                raise AlbumDiscoveryError("The order is busy or changed. Refresh and try again.")
+            live = self._live_album(album_id, storefront)
+            if not live or album_url_identity(live.url) != (storefront, album_id) or live.album_id != album_id:
+                raise AlbumDiscoveryError("Could not verify the original release. The order is unchanged.")
+            try:
+                album = CatalogAlbum.from_payload(live.to_payload())
+            except ValueError as exc:
+                raise AlbumDiscoveryError("Could not verify the original release. The order is unchanged.") from exc
+            remote = self._read_oracle(album, order)
+            if order.status == RESERVED:
+                verified = remote and not order.oracle_task_id and (
+                    remote.status in ("absent", "rejected")
+                    or (remote.status in _REUSABLE_REMOTE and remote.task_id)
+                )
+            else:
+                verified = (remote and order.status in _REUSABLE_REMOTE and remote.status == order.status
+                            and order.oracle_task_id and remote.task_id == order.oracle_task_id)
+            if not verified:
+                raise AlbumDiscoveryError("Could not verify the original download. Check the downloader and retry.")
+            inventory = self._inventory(album, album.tracks[0].song_id, None, remote, require_receipts=True)
+            with locked_album_order(order) as unchanged:
+                if (not unchanged or self._reconciliation_storefront() != storefront
+                        or self._get_release(album_id, storefront)):
+                    raise AlbumDiscoveryError("The order is busy or changed. Refresh and try again.")
+                release = self._save_release(album, inventory)
+                # A historical reservation has no evidence authorizing a replay.
+                # Let the normal receipt path settle the original ID on its next pass.
+                if order.status == RESERVED:
+                    release.oracle_status = "unknown"
+                    release.save(only=[AlbumDiscoveryRelease.oracle_status])
 
     def tracked_releases(self, user: User) -> Tuple[AlbumDiscoveryTrackedRelease, ...]:
         self._check_user(user)
@@ -708,7 +760,11 @@ class AlbumDiscoveryService:
 
     def _reconciliation_storefront(self) -> Optional[str]:
         try:
-            return load_album_discovery_settings(self.config).storefront
+            current = load_album_discovery_runtime(self.config)
+            if (current.library_key != self.library_key or current.target_user != self.runtime.target_user
+                    or current.library_root != self.runtime.library_root):
+                return None
+            return load_album_discovery_settings(self.config, existing_only=True).storefront
         except AlbumDiscoverySettingsError:
             return None
 
@@ -717,6 +773,8 @@ class AlbumDiscoveryService:
         if storefront is None:
             return {"checked": 0, "ready": 0}
         with connection_scope():
+            if not User.select().where(User.name == self.runtime.target_user).exists():
+                return {"checked": 0, "ready": 0}
             release_model = AlbumDiscoveryRelease
             order_model = AlbumDiscoveryOrder
             same_release = (
@@ -743,9 +801,15 @@ class AlbumDiscoveryService:
                 .order_by(
                     AlbumDiscoveryRelease.checked_at.is_null(True).desc(),
                     AlbumDiscoveryRelease.checked_at.asc(), AlbumDiscoveryRelease.created_at.asc(),
+                    AlbumDiscoveryRelease.id.asc(),
                 )
                 .limit(30)
             )
+
+        @lru_cache(maxsize=1)
+        def measure() -> Optional[LibrarySnapshot]:
+            return snapshot(self.runtime.library_root)
+
         checked = ready = 0
         newly_ready = []
         for release in releases:
@@ -754,7 +818,7 @@ class AlbumDiscoveryService:
                 if not acquired:
                     continue
                 current = AlbumDiscoveryRelease.get_or_none(AlbumDiscoveryRelease.id == release.id)
-                result = self._reconcile_release(current, now) if current else None
+                result = self._reconcile_release(current, now, measure) if current else None
             if result is not None:
                 checked += 1
                 ready += int(result)
@@ -769,11 +833,55 @@ class AlbumDiscoveryService:
                 logger.warning("Artist localization skipped: %s", type(exc).__name__)
         return {"checked": checked, "ready": ready}
 
-    def _reconcile_release(
-        self, release: AlbumDiscoveryRelease, now: Optional[datetime],
+    def _replay_allowed(
+        self, order: AlbumDownloadOrder, album: CatalogAlbum, *,
+        automatic: bool, linked: Sequence[BilibiliDiscoveryCandidate],
+        now: Optional[datetime], measure: Callable[[], Optional[LibrarySnapshot]],
     ) -> Optional[bool]:
+        """True permits the original ID, False fences it, None keeps it pending."""
         from .bilibili_discovery.orders import bilibili_recovery_allowed
 
+        try:
+            settings = load_album_discovery_settings(self.config)
+            if settings.storefront != order.storefront:
+                return None
+            if not settings.max_albums_per_day or (automatic and not settings.auto_submit):
+                return False
+            if automatic and order.quota_date != _current_time(now).date():
+                return False
+
+            # Only the directory walk is shared. Never hold the quota lock over
+            # a walk or a catalog lookup, and do not authorize from their inputs.
+            measured = measure() if settings.storage_policy.enabled else None
+            eligible = automatic or bilibili_recovery_allowed(self, album, linked, now=now)
+            with locked_album_order(order) as unchanged:
+                settings = load_album_discovery_settings(self.config)
+                if not unchanged or settings.storefront != order.storefront:
+                    return None
+                current = _current_time(now)
+                if not settings.max_albums_per_day or (automatic and not settings.auto_submit):
+                    return False
+                if automatic and order.quota_date != current.date():
+                    return False
+                if eligible is not True:
+                    return eligible
+                quota = get_album_download_quota(self.library_key, settings.max_albums_per_day, now=current)
+                if order.quota_date == quota.quota_date:
+                    # Count this slot once, retaining every other outstanding commitment.
+                    quota = replace(quota, reserved=quota.reserved - 1)
+                reason = storage_block(settings.storage_policy, measured, album, quota, replay_id=order.id)
+                if reason or not quota.remaining:
+                    logger.info("Discovery replay deferred: %s", reason or "limit_reached")
+                    return None
+                return True
+        except AlbumDiscoverySettingsError as exc:
+            logger.warning("Discovery replay deferred: %s", exc)
+            return None
+
+    def _reconcile_release(
+        self, release: AlbumDiscoveryRelease, now: Optional[datetime],
+        measure: Callable[[], Optional[LibrarySnapshot]],
+    ) -> Optional[bool]:
         if release.storefront != self._reconciliation_storefront():
             return None
         try:
@@ -801,30 +909,22 @@ class AlbumDiscoveryService:
         if storefront != self._reconciliation_storefront():
             return None
         if order and order.status == RESERVED and remote and remote.status == "absent":
-            if release.oracle_status == "unknown" or not self._dispatch_enabled(storefront):
-                recovery_allowed = False
-            elif selection:
-                recovery_allowed = (
-                    order.quota_date == _current_time(now).date()
-                    and self._dispatch_enabled(storefront, automatic=True)
-                )
-            else:
-                recovery_allowed = bilibili_recovery_allowed(self, album, linked, now=now)
-            if recovery_allowed is True:
-                settings = load_album_discovery_settings(self.config)
-                if settings.storage_policy.enabled:
-                    measured = snapshot(self.runtime.library_root)
-                    quota = get_album_download_quota(self.library_key, settings.max_albums_per_day, now=now)
-                    # Re-evaluate this interrupted reservation once, not as an additional order.
-                    if order.quota_date == quota.quota_date:
-                        quota = replace(quota, reserved=max(0, quota.reserved - 1))
-                    reason = storage_block(settings.storage_policy, measured, album, quota, replay_id=order.id)
-                    if reason or not quota.remaining:
-                        logger.info("Discovery replay deferred: %s", reason or "limit_reached")
-                        return None
-            if recovery_allowed is True and self._dispatch_enabled(storefront, automatic=bool(selection)):
+            recovery_allowed = release.oracle_status != "unknown" and self._replay_allowed(
+                order, album, automatic=bool(selection), linked=linked, now=now, measure=measure,
+            )
+            if storefront != self._reconciliation_storefront():
+                return None
+            if recovery_allowed is None:
+                # We inspected this ID. Rotate deferred work behind older checks
+                # without claiming an inventory result or releasing its slot.
+                AlbumDiscoveryRelease.update(checked_at=datetime.now()).where(
+                    AlbumDiscoveryRelease.id == release.id,
+                    AlbumDiscoveryRelease.checked_at == release.checked_at,
+                ).execute()
+                return None
+            if recovery_allowed:
                 remote = self.oracle.submit(album_id, album.url, str(order.id))
-            elif recovery_allowed is not None and storefront == self._reconciliation_storefront():
+            else:
                 remote = self.oracle.close_if_unaccepted(album_id, album.url, str(order.id))
         if storefront != self._reconciliation_storefront():
             return None
