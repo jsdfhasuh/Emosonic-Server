@@ -26,6 +26,7 @@ from .apple_metadata import (
     Match, download_artwork, match_album, match_artist, match_artist_again, representative_tracks,
 )
 from .artist_charts import normalized
+from .artist_recordings import match_artist_recordings
 from .artist_recommendations import artist_tracks
 from .config import DefaultConfig
 from .covers import readable_cover, write_artist_images
@@ -317,7 +318,8 @@ def _install_portrait(root: Path, artist: Artist, profile: dict, match: Match,
     artist.save(only=[Artist.artist_info_json])
 
 
-def _artist(config: DefaultConfig, task: ReviewTask, root: Path, *, retry_only: bool = False) -> str:
+def _artist(config: DefaultConfig, task: ReviewTask, root: Path, *,
+            retry_only: bool = False, recordings_only: bool = False) -> str:
     artist = task.get_artist()
     if not artist:
         return "review"
@@ -331,13 +333,15 @@ def _artist(config: DefaultConfig, task: ReviewTask, root: Path, *, retry_only: 
     checker = (lambda data: _check_names(config, data)) if config.DAEMON.get("apple_metadata_llm") is True else None
     with requests.Session() as session:
         catalog = PublicAppleMusicCatalog(session=session)
-        match = None if retry_only else match_artist(catalog, artist, tracks, checker)
+        match = None if retry_only or recordings_only else match_artist(catalog, artist, tracks, checker)
         if (not match and checker and tracks and normalized(artist.name) not in
                 {"", "unknown", "unknown artist", "群星", "various artists", "未知艺术家"}):
             samples = representative_tracks(artist, tracks)
             hints = _search_hints(config, artist, samples) if samples else {}
-            if hints.get("works") or hints.get("aliases"):
+            if not recordings_only and (hints.get("works") or hints.get("aliases")):
                 match = match_artist_again(catalog, artist, samples, hints, checker)
+            if not match and samples:
+                match = match_artist_recordings(catalog, artist, samples, hints, checker)
     if not match:
         return "review"
     picture = download_artwork(match.artwork)
@@ -393,8 +397,11 @@ def _repair_one(config: DefaultConfig, root: Path, candidate: Album | ReviewTask
             if isinstance(candidate, Album):
                 status = _album(config, candidate, root)
             else:
-                retry_only = portrait_kind == "s" and _key("p", identifier) in cooling
-                status = _artist(config, candidate, root, retry_only=retry_only)
+                status = _artist(
+                    config, candidate, root,
+                    retry_only=portrait_kind == "t" and _key("p", identifier) in cooling,
+                    recordings_only=portrait_kind == "t" and _key("s", identifier) in cooling,
+                )
         except OpenAIRecommendationError as error:
             status = "llm_" + error.reason
         except (CatalogError, requests.RequestException, OSError, ValueError,
@@ -426,10 +433,16 @@ def repair_apple_metadata(config: DefaultConfig) -> dict:
     with connection_scope(), recommendation_lease("apple-metadata-repair", 1800) as acquired:
         if not acquired:
             return {"status": "busy"}
-        cooling = {m.key for m in Meta.select().where(Meta.key.startswith("am:r:"))
-                   if int(m.value) > time.time()}
-        # Give previously unmatched artists one immediate pass with the new search.
-        portrait_kind = "s" if config.DAEMON.get("apple_metadata_llm") is True else "p"
+        current = time.time()
+        cooling = set()
+        for marker in Meta.select().where(Meta.key.startswith("am:r:")):
+            remaining = int(marker.value) - current
+            if remaining > 0:
+                cooling.add(marker.key)
+                # Revisit old seven-day misses once. Respect short provider/error backoffs.
+                if marker.key.startswith("am:r:s:") and remaining <= _DAY:
+                    cooling.add(marker.key.replace("am:r:s:", "am:r:t:", 1))
+        portrait_kind = "t" if config.DAEMON.get("apple_metadata_llm") is True else "p"
         candidates = _candidates(cooling, portrait_kind, limit)
         deadline = time.monotonic() + 90
 

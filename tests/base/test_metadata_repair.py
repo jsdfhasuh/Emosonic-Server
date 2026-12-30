@@ -48,6 +48,7 @@ class RepairTest(TestBase):
         self.artist_match = stack.enter_context(patch.object(
             repair, "match_artist", return_value=Match("https://music.apple.com/cn/artist/456", "photo"),
         ))
+        self.recordings = stack.enter_context(patch.object(repair, "match_artist_recordings", return_value=None))
         self.download = stack.enter_context(patch.object(repair, "download_artwork"))
         self.download.side_effect = self._image
 
@@ -188,11 +189,39 @@ class RepairTest(TestBase):
         self.assertEqual(request.call_args.kwargs["workload"], "metadata_match")
         self.run_job()
         again.assert_called_once()
-        repair._delay(repair._key("s", str(self.artist.id)), -1)
+        repair._delay(repair._key("t", str(self.artist.id)), -1)
         again.return_value = Match("https://music.apple.com/cn/artist/456", "portrait", assisted=True)
         self.assertEqual(self.run_job()["portrait"], "repaired_llm")
         self.assertEqual(ReviewTask.get_by_id(self.artist_task.id).status, "confirmed")
         request.assert_called_once()
+
+    @patch.object(repair, "request_recommendation_json")
+    @patch.object(repair, "match_artist_again")
+    def test_recording_recheck_runs_once_after_real_miss_but_not_during_backoff(self, again, request):
+        self.config.DAEMON["apple_metadata_llm"] = True
+        request.return_value = {"aliases": [], "works": []}
+        old = repair._key("s", str(self.artist.id))
+        repair._delay(old, 3600)
+        self.assertNotIn("portrait", self.run_job())
+        self.recordings.assert_not_called()
+        repair._delay(old, 7 * 86400)
+        self.assertEqual(self.run_job(), {"portrait": "review"})
+        self.recordings.assert_called_once()
+        self.assertEqual(self.recordings.call_args.args[3], {"aliases": [], "works": []})
+        self.assertEqual(self.run_job(), {"status": "idle"})
+        self.artist_match.assert_not_called()
+        again.assert_not_called()
+        request.assert_called_once()
+
+    @patch.object(repair, "request_recommendation_json")
+    def test_verified_profile_installs_portrait_with_empty_model_works(self, request):
+        self.config.DAEMON["apple_metadata_llm"] = True
+        self.artist_match.return_value = None
+        request.return_value = {"aliases": [], "works": []}
+        self.recordings.return_value = Match("https://music.apple.com/cn/artist/456", "portrait", assisted=True)
+        self.assertEqual(self.run_job()["portrait"], "repaired_llm")
+        self.assertEqual(ReviewTask.get_by_id(self.artist_task.id).status, "confirmed")
+        self.assertTrue(Path(Artist.get_by_id(self.artist.id).get_info()["largeImageUrl"]).is_file())
 
     @patch.object(repair, "request_recommendation_json")
     def test_hints_budget_and_indeterminate_requests(self, request):

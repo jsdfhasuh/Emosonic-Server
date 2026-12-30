@@ -158,7 +158,7 @@ class _Lookup:
         self.storefront = validate_storefront(storefront)
         self.last_request = None
 
-    def request(self, album_ids: Tuple[str, ...], entity: str = "song") -> Dict[str, list]:
+    def _results(self, endpoint: str, params: dict) -> list:
         if self.last_request is not None:
             delay = _ITUNES_INTERVAL - (time.monotonic() - self.last_request)
             if delay > 0:
@@ -166,9 +166,7 @@ class _Lookup:
         self.last_request = time.monotonic()
         try:
             with requests.get(
-                "https://itunes.apple.com/lookup",
-                params={"id": ",".join(album_ids), "country": self.storefront,
-                        "entity": entity, "media": "music", "limit": _LOOKUP_LIMIT},
+                endpoint, params={**params, "country": self.storefront, "media": "music"},
                 timeout=(5, 12), allow_redirects=False, auth=lambda request: request,
             ) as response:
                 if response.status_code != 200:
@@ -180,6 +178,15 @@ class _Lookup:
                     raise CatalogError("Invalid regional iTunes lookup response")
         except (requests.RequestException, ValueError):
             raise CatalogError("Regional iTunes lookup unavailable") from None
+        return rows
+
+    def search_albums(self, title: str) -> list:
+        return self._results("https://itunes.apple.com/search",
+                             {"term": title, "entity": "album", "limit": 10})
+
+    def request(self, album_ids: Tuple[str, ...], entity: str = "song") -> Dict[str, list]:
+        rows = self._results("https://itunes.apple.com/lookup",
+                             {"id": ",".join(album_ids), "entity": entity, "limit": _LOOKUP_LIMIT})
         groups = defaultdict(list)
         for row in rows:
             key = str(row.get("collectionId"))

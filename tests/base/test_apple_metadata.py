@@ -12,6 +12,9 @@ from supysonic.apple_metadata import (
     _metadata_release, download_artwork, match_album, match_artist, match_artist_again,
     representative_tracks,
 )
+from supysonic.artist_recordings import (
+    _itunes_credit, _itunes_release, _release_credit, _release_ids, _same_title, match_artist_recordings,
+)
 from supysonic.db import Album, Artist, Track
 
 
@@ -192,6 +195,147 @@ class CatalogMatchTest(TestCase):
         self.album.name += " (Live)"
         self.assertIsNone(match_album(self.catalog, self.album, self.tracks, check))
         check.assert_not_called()
+
+    def test_verified_feature_on_guest_profile_without_an_apple_guest_link(self) -> None:
+        guest = Artist(id=uuid4(), name="Guest")
+        self.header["title"] = "Guest"
+        title = "First (feat. Guest)"
+        item = {**self.song, "title": title, "duration": 181450,
+                "playAction": {"$kind": "playAction", "items": [self.song]}}
+        search = page("search", "Guest", "https://music.apple.com/cn/search?term=Guest",
+                      "bubble-section - artist", [self.header])
+        profile = page("artist", "456", ARTIST, "a.ArtistDetailHeader-x", [self.header])
+        key = "a.TopSongs-TrackLockupSection"
+        profile.sections[key] = {"items": [item]}
+        self.catalog._page.side_effect = lambda kind, _: search if kind == "search" else profile
+        host = {"title": "Singer", "segue": {"destination": {
+            "contentDescriptor": descriptor("artist", "789", ARTIST.replace("456", "789"))}}}
+        audio = {"url": "https://music.apple.com/cn/song/1001", "inAlbum": {"url": ALBUM}}
+        detail = {"title": title, "artistLinks": [host]}
+        self.catalog._song_detail.return_value = Mock(schema={"audio": audio}), detail
+
+        def match():
+            return match_artist_recordings(self.catalog, guest, self.tracks, {}, Mock())
+
+        self.assertEqual(match().url, ARTIST)
+        profile.sections[key] = {"items": [{"tracks": [item]}]}
+        self.assertEqual(match().url, ARTIST)
+        with patch("supysonic.artist_recordings._release_ids", return_value=()), \
+                patch.object(Album, "tracks", MagicMock()):
+            host["title"] = "Unrelated"
+            self.assertIsNone(match())
+            host["title"] = "Singer"
+            item["title"] = detail["title"] = "First (feat. Someone Else)"
+            self.assertIsNone(match())
+            item["title"] = detail["title"] = title
+            item["duration"] = 190000
+            self.assertIsNone(match())
+            item["duration"] = 181450
+            with patch("supysonic.artist_recordings._song_id", return_value="9999"):
+                self.assertIsNone(match())
+            audio["inAlbum"]["url"] = ALBUM.replace("123", "999")
+            self.assertIsNone(match())
+
+    def test_compilation_without_album_artist_requires_individual_track_evidence(self) -> None:
+        self.song.update(title="First", artistName="Singer", discNumber=1, trackNumber=1,
+                         duration=181450, playAction={"$kind": "playAction", "items": [
+                             {"contentDescriptor": self.song["contentDescriptor"]}]})
+        album = page("album", "123", ALBUM, "track-list - 123", [self.song])
+        album.schema = {"@type": "MusicAlbum", "url": ALBUM, "name": "Collection"}
+        self.catalog._page.side_effect = None
+        self.catalog._page.return_value = album
+
+        def match():
+            return _release_credit(self.catalog, "123", self.artist, self.tracks[0], self.tracks, [])
+
+        self.assertEqual(match().artist_id, "456")
+        row = album.rows("track-list - 123")[0]
+        row["isDisabled"] = True
+        self.assertIsNone(match())
+        row["isDisabled"] = False
+        row["trackNumber"] = 2
+        self.assertIsNone(match())
+        row["trackNumber"] = 1
+        row["title"] = "First (Remix)"
+        self.assertIsNone(match())
+        row["title"] = "First"
+        album.schema["name"] = "Translation"
+        self.assertIsNone(match())
+        self.tracks.append(Track(title="Third", disc=1, number=3, duration=183))
+        album.rows("track-list - 123").extend([
+            {"discNumber": 1, "trackNumber": n, "duration": (180 + n) * 1000}
+            for n in (2, 3)])
+        self.assertEqual(match().artist_id, "456")
+        row["playAction"]["items"] = []
+        self.assertIsNone(match())
+
+    def test_feature_and_soundtrack_suffixes_do_not_collapse_editions(self) -> None:
+        self.assertTrue(_same_title("Song", "Song (feat. Singer)"))
+        self.assertTrue(_same_title("Song [feat. Guest]", "Song"))
+        self.assertTrue(_same_title("Song", "Song (from the series Example)"))
+        for other in ("Song (feat. Guest) [Live]", "Song (Acoustic Version)", "Song (Remix)"):
+            self.assertFalse(_same_title("Song", other))
+        self.assertFalse(_same_title("Song (feat. Guest)", "Song (feat. Other)"))
+
+    def test_album_search_uses_title_links_and_limits_translated_candidates(self) -> None:
+        direct = {**self.row, "titleLinks": [{"title": "Collection"}]}
+        localized = {"contentDescriptor": descriptor("album", "999", ALBUM.replace("123", "999")),
+                     "titleLinks": [{"title": "Translated title"}], "trackCount": 10}
+        search = page("search", "Collection", "https://music.apple.com/cn/search?term=Collection",
+                      "square-section - album", [localized, direct])
+        self.catalog._page.side_effect = None
+        self.catalog._page.return_value = search
+        self.assertEqual(list(_release_ids(self.catalog, self.tracks[0], 10)), ["123", "999"])
+        self.assertEqual(list(_release_ids(self.catalog, self.tracks[0], 2)), ["123"])
+
+    @patch("supysonic.artist_recordings._profiles")
+    def test_conflicting_artist_ids_or_negative_name_check_block_portrait(self, profiles):
+        profiles.return_value = {"456": (Mock(), self.tracks[0]), "789": (Mock(), self.tracks[1])}
+        check = Mock(return_value=False)
+        self.assertIsNone(match_artist_recordings(self.catalog, self.artist, self.tracks, {}, check))
+        check.assert_not_called()
+        self.artist.name = "歌手"
+        credit = Mock(artist_id="456")
+        credit.name = "Singer"
+        profiles.return_value = {"456": (credit, self.tracks[0])}
+        self.assertIsNone(match_artist_recordings(self.catalog, self.artist, self.tracks, {}, check))
+        check.assert_called_once()
+        self.assertEqual(check.call_args.args[0]["names"], ["歌手", "Singer"])
+
+    @patch("supysonic.artist_recordings._LOOKUP")
+    def test_regional_credits_require_the_whole_release_and_matching_artist(self, lookup):
+        self.addCleanup(_itunes_release.cache_clear)
+        _itunes_release.cache_clear()
+        self.tracks.append(Track(title="Third", artist=self.artist, album=self.album,
+                                 disc=2, number=1, duration=183, path=""))
+        url = ALBUM.replace("/cn/", "/us/")
+        header = {"wrapperType": "collection", "collectionId": 123, "collectionName": "Collection",
+                  "trackCount": 3, "artistName": "Various Artists", "collectionViewUrl": url}
+        songs = [dict(wrapperType="track", kind="song", trackId=1000+i, artistName="Singer",
+                      artistId=456, trackName=t.title, trackTimeMillis=t.duration*1000,
+                      collectionId=123, collectionViewUrl=url, discNumber=t.disc, trackNumber=t.number)
+                 for i, t in enumerate(self.tracks, 1)]
+        lookup.storefront = "us"
+        lookup.search_albums.return_value = [header]
+        lookup.request.return_value = {"123": [header, *songs]}
+
+        def match():
+            return _itunes_credit(self.catalog, self.artist, self.tracks[0], self.tracks, [])
+
+        self.assertEqual(match().artist_id, "456")
+        self.tracks[2].duration += 5
+        self.assertIsNone(match())
+        self.tracks[2].duration -= 5
+        with patch("supysonic.artist_recordings._song_id", return_value="9999"):
+            self.assertIsNone(match())
+        self.tracks[0].artist = Artist(id=uuid4(), name="Host")
+        self.assertIsNone(match())
+        lookup.search_albums.assert_called_once()
+        lookup.request.assert_called_once()
+        _itunes_release.cache_clear()
+        lookup.search_albums.return_value = [header, {**header, "collectionId": 777}]
+        self.assertIsNone(_itunes_release("Collection", 3, 1))
+        lookup.request.assert_called_once()
 
     def test_tagged_artist_uses_song_credits_without_search(self) -> None:
         detail = Mock(schema={"audio": {"url": "https://music.apple.com/cn/song/1001",
