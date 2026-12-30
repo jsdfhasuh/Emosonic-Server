@@ -1,6 +1,7 @@
 import json
 from contextlib import ExitStack
 from pathlib import Path
+from threading import Barrier, get_ident
 from unittest.mock import Mock, patch
 
 from PIL import Image as Picture
@@ -211,6 +212,51 @@ class RepairTest(TestBase):
             self.assertEqual(self.run_job(), {"status": "busy"})
         self.album_match.assert_not_called()
         self.artist_match.assert_not_called()
+
+    def test_backlog_is_bounded_and_only_empty_album_slice_is_scanned_once(self) -> None:
+        self.config.DAEMON["apple_metadata_batch_size"] = 3
+        self.artist_match.return_value = None
+        for i in range(4):
+            ReviewTask.create(artist=Artist.create(name=f"Singer {i}"), task_type="metadata_review",
+                              reason="missing_image", status="pending")
+        with patch.object(repair, "_choose_album", return_value=None) as choose:
+            self.assertEqual(self.run_job(), {"portrait": {"review": 3}})
+            choose.assert_called_once()
+            self.assertEqual(self.run_job(), {"portrait": {"review": 2}})
+            self.assertEqual(self.run_job(), {"status": "idle"})
+        self.assertEqual(len({c.args[1].id for c in self.artist_match.call_args_list}), 5)
+
+    def test_album_batch_advances_without_repeating_unmatched_releases(self) -> None:
+        self.config.DAEMON["apple_metadata_batch_size"] = 2
+        self.album_match.return_value = None
+        for i in range(2):
+            Album.create(name=f"Album {i}", artist=self.artist)
+        self.assertEqual(self.run_job()["album"], {"review": 2})
+        self.assertEqual(self.run_job(), {"album": "review"})
+        self.assertEqual(self.run_job(), {"status": "idle"})
+        self.assertEqual(len({c.args[1].id for c in self.album_match.call_args_list}), 3)
+
+    def test_batch_stops_after_provider_rejection(self) -> None:
+        self.artist_match.side_effect = OpenAIRecommendationError("full", reason="budget")
+        for i in range(3):
+            ReviewTask.create(artist=Artist.create(name=f"Singer {i}"), task_type="metadata_review",
+                              reason="missing_image", status="pending")
+        self.assertEqual(self.run_job(), {"album": "repaired", "portrait": "llm_budget"})
+        self.artist_match.assert_called_once()
+
+    def test_parallel_pair_runs_distinct_jobs_under_one_lease(self) -> None:
+        rendezvous = Barrier(2, timeout=5)
+        threads = set()
+
+        def process(config, root, candidate, kind, cooling):
+            threads.add(get_ident())
+            rendezvous.wait()
+            return ("album" if isinstance(candidate, Album) else "portrait", "review")
+
+        with patch.object(repair, "SqliteDatabase", type(None)), \
+                patch.object(repair, "_repair_one", side_effect=process):
+            self.assertEqual(self.run_job(), {"album": "review", "portrait": "review"})
+        self.assertEqual(len(threads), 2)
 
     @patch.object(repair, "request_recommendation_json")
     def test_llm_uncertain_or_interrupted_never_repeats_a_paid_attempt(self, request: Mock) -> None:

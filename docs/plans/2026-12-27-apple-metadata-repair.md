@@ -15,10 +15,13 @@
 apple_metadata_repair = yes
 apple_metadata_llm = yes
 apple_metadata_interval = 60
+apple_metadata_batch_size = 8
 apple_metadata_dir = /runtime/apple-metadata
 ```
 
-重启服务后在「任务」查看 `apple-metadata-repair`。启动延迟 90 秒，每轮最多查一张专辑和一名艺人，轮次间隔至少 30 秒。每轮检查最多 96 张专辑的图片索引，并从现有缺图任务中选一名艺人。网络或解码失败时该条目等待一小时，身份不明或找不到专用图片时等待七天，其他条目继续。
+重启服务后在「任务」查看 `apple-metadata-repair`。启动延迟 90 秒，轮次间隔至少 30 秒。每轮分别最多处理 8 张专辑和 8 位艺人，`apple_metadata_batch_size` 可设为 1 至 8，设为 1 恢复原来的单条处理。每次从索引检查最多 96 张专辑，遇到一段没有缺图或缺年份的专辑就停止本轮专辑扫描。新专辑的观察期和曲目署名复核独立于补图。
+
+同一轮共用任务锁，Apple 查询最多两路并发，SQLite 顺序执行。每个条目复用自己的 HTTP 连接，模型调用串行并沿用原预算。每批两项处理完后再判断是否继续，经过 90 秒、出现网络或解码错误、模型拒绝请求时不再取下一批。模型忙时等 30 秒再试，其他请求错误等待一小时，身份不明或找不到专用图片时等待七天。同类结果有多条时按状态显示数量，`review` 不计入补图成功数。
 
 Apple 搜索使用艺人名、专辑名和歌曲名。开通模型复核还需已有的 `[recommendation_agent]` OpenAI 配置与 `[track_metadata_llm]` 共享预算。模型只收到候选名称和必要的曲目信息，不发送音频、文件路径、用户身份或播放历史。检查 `openai_recommendation_accounted workload=metadata_match` 可查看费用。已返回的判断会复用，请求结果未知时不重发同一组资料。关闭 `apple_metadata_llm` 保留无需模型的精确匹配。
 

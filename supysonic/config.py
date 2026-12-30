@@ -113,6 +113,7 @@ class DefaultConfig:
         "review_task_maintenance_interval": 300,
         "apple_metadata_repair": False,
         "apple_metadata_interval": 60,
+        "apple_metadata_batch_size": 8,
         "apple_metadata_llm": False,
         "apple_metadata_dir": "",
         "track_metadata_enrichment": False,
