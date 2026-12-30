@@ -1011,9 +1011,14 @@ def cover_art():
         try:
             return send_file(cache.get(cache_key), mimetype=mimetype)
         except CacheMiss:
-            im.thumbnail([size, size], Image.Resampling.LANCZOS)
+            # Pillow cannot reduce 16-bit grayscale PNGs with Lanczos directly.
+            # Scale the full range before conversion to avoid clipping to white.
+            thumbnail = im
+            if im.format == "PNG" and (im.mode == "I" or im.mode.startswith("I;16")):
+                thumbnail = im.convert("I").point(lambda value: value / 257).convert("L")
+            thumbnail.thumbnail([size, size], Image.Resampling.LANCZOS)
             with cache.set_fileobj(cache_key) as fp:
-                im.save(fp, im.format)
+                thumbnail.save(fp, im.format)
             return send_file(cache.get(cache_key), mimetype=mimetype)
 
 

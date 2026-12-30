@@ -7,8 +7,11 @@ from uuid import uuid4
 from PIL import Image
 
 from supysonic.album_discovery_catalog import CatalogAlbum, CatalogError, CatalogTrack
-from supysonic.album_discovery_public_catalog import _parse_page
-from supysonic.apple_metadata import download_artwork, match_album, match_artist
+from supysonic.album_discovery_public_catalog import PublicAppleMusicCatalog, _parse_page
+from supysonic.apple_metadata import (
+    _metadata_release, download_artwork, match_album, match_artist, match_artist_again,
+    representative_tracks,
+)
 from supysonic.db import Album, Artist, Track
 
 
@@ -38,6 +41,7 @@ class CatalogMatchTest(TestCase):
             for i, title in enumerate(("First", "Second"), start=1)
         ]
         self.catalog = Mock()
+        self.catalog._song_detail.return_value = (None, {})
         self.release = CatalogAlbum("123", "Collection", "Singer", ALBUM, (
             CatalogTrack("1001", "First", "Singer", 1, 1, 181200),
             CatalogTrack("1002", "Second", "Singer", 1, 2, 182000),
@@ -82,6 +86,74 @@ class CatalogMatchTest(TestCase):
         self.tracks[0].duration = 181
         self.album.name = "Another album"
         self.assertIsNone(match_artist(self.catalog, self.artist, self.tracks))
+
+    def test_representative_recordings_prefer_originals(self) -> None:
+        self.tracks[0].title = "First (DJ版)"
+        self.assertEqual(representative_tracks(self.artist, self.tracks)[0].title, "Second")
+
+    def test_alias_requires_an_actual_recording_and_positive_recheck(self) -> None:
+        self.artist.name = "歌手"
+        hints = {"aliases": ["Singer"], "works": [[0, ""]]}
+        def run(check):
+            return match_artist_again(self.catalog, self.artist, self.tracks, hints, check)
+        self.assertIsNone(run(lambda _: False))
+        self.assertEqual(run(lambda _: True).url, ARTIST)
+        self.tracks[0].duration += 4
+        self.assertIsNone(run(lambda _: True))
+        self.tracks[0].duration -= 4
+        self.album.name = "Unrelated"
+        self.assertIsNone(run(lambda _: True))
+        self.album.name = "Collection"
+        with patch("supysonic.apple_metadata._song_id", return_value="9999"):
+            self.assertIsNone(run(lambda _: True))
+        hints["works"] = [[99, "First"]]
+        self.assertIsNone(run(lambda _: True))
+
+    def test_alias_cannot_select_a_duet_partner_or_namesake(self) -> None:
+        self.artist.name = "Guest"
+        hints = {"aliases": ["Singer"], "works": [[0, ""]]}
+        self.tracks[0].artist = Artist(id=uuid4(), name="Singer")
+        def run():
+            return match_artist_again(self.catalog, self.artist, self.tracks, hints, lambda _: True)
+        self.assertIsNone(run())
+        second = {"contentDescriptor": descriptor("artist", "789", ARTIST.replace("456", "789"))}
+        self.song["subtitleLinks"].append({"title": "Singer", "segue": {"destination": second}})
+        self.assertIsNone(run())
+
+    def test_multi_disc_reuses_validation_and_preserves_order_catalog(self) -> None:
+        p = page("album", "123", ALBUM, "track-list-section - 123", [{"description": "2 首歌曲"}])
+        p.schema = {"@type": "MusicAlbum", "url": ALBUM, "name": "Collection",
+                    "byArtist": [{"name": "Singer", "url": ARTIST}]}
+        for i in (1, 2):
+            song = {"contentDescriptor": descriptor("song", str(1000+i), ALBUM + "?i=" + str(1000+i))}
+            row = {**song, "title": "Title", "artistName": "Singer", "duration": 180000,
+                   "discNumber": i, "trackNumber": 1, "playAction": {"$kind": "playAction", "items": [song]}}
+            p.sections[f"track-list - 123 - {i}"] = {"items": [row]}
+        catalog = PublicAppleMusicCatalog()
+        catalog._pages[("album", "123")] = p
+        self.assertIsNone(catalog.get_release("123"))
+        self.assertEqual([t.disc_number for t in _metadata_release(catalog, "123").tracks], [1, 2])
+        self.assertNotIn("track-list - 123", p.sections)
+        row["discNumber"] = 1
+        self.assertIsNone(_metadata_release(catalog, "123"))
+
+    def test_missing_song_search_can_use_guest_credit_on_verified_host_album(self) -> None:
+        guest = Artist(id=uuid4(), name="Guest")
+        self.song["subtitleLinks"] = [self.credit]
+        guest_link = {"title": "Guest", "segue": {"destination": {
+            "contentDescriptor": descriptor("artist", "456", ARTIST)}}}
+        host_link = {"title": "Singer", "segue": {"destination": {
+            "contentDescriptor": descriptor("artist", "987", ARTIST.replace("456", "987"))}}}
+        self.header["title"] = "Guest"
+        self.row["subtitleLinks"] = [host_link]
+        audio = {"url": "https://music.apple.com/cn/song/1001", "inAlbum": {"url": ALBUM}}
+        self.catalog._song_detail.return_value = (
+            Mock(schema={"audio": audio}), {"artistLinks": [host_link, guest_link]},
+        )
+        hints = {"aliases": [], "works": [[0, ""]]}
+        self.assertEqual(match_artist_again(self.catalog, guest, self.tracks, hints, Mock()).url, ARTIST)
+        audio["inAlbum"] = {"url": ALBUM.replace("123", "999")}
+        self.assertIsNone(match_artist_again(self.catalog, guest, self.tracks, hints, Mock()))
 
     def test_multiple_same_name_credits_block_lookup(self) -> None:
         second = {"contentDescriptor": descriptor("artist", "789", ARTIST.replace("456", "789"))}

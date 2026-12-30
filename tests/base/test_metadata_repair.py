@@ -101,7 +101,8 @@ class RepairTest(TestBase):
         guest = Artist.create(name="Guest")
         Track.update(artist=guest, year=2003).execute()
         path = self.root / "original.jpg"
-        path.write_bytes(b"existing")
+        Picture.new("RGB", (400, 400), "blue").save(path)
+        original = path.read_bytes()
         Image.create(image_type="album", related_id=str(self.album.id), path=str(path))
         self.run_job()
         self.assertEqual(Track.get().year, 2003)
@@ -110,7 +111,7 @@ class RepairTest(TestBase):
         self.assertEqual(json.loads(task.snapshot_json)["issues"], ["track_artist_mapping_needs_review"])
         self.download.assert_called_once_with("photo")
         self.assertEqual(Image.get().path, str(path))
-        self.assertEqual(path.read_bytes(), b"existing")
+        self.assertEqual(path.read_bytes(), original)
 
     def test_catalog_failure_is_bounded_and_other_work_progresses(self) -> None:
         self.album_match.side_effect = CatalogError("temporary")
@@ -157,6 +158,50 @@ class RepairTest(TestBase):
         self.assertEqual(self.run_job()["album"], "repaired")
         self.assertEqual(Album.get().year, "2021")
         self.assertEqual(Image.select().count(), 1)
+
+    def test_truncated_cover_is_repaired_without_modifying_the_sidecar(self) -> None:
+        path = self.root / "cover.jpg"
+        Picture.new("RGB", (600, 600)).save(path)
+        truncated = path.read_bytes()[:-120]
+        path.write_bytes(truncated)
+        Image.create(image_type="album", related_id=str(self.album.id), path=str(path))
+        Album.update(year="2020").execute()
+        self.assertEqual(self.run_job()["album"], "repaired")
+        self.assertNotEqual(Image.get().path, str(path))
+        self.assertEqual(path.read_bytes(), truncated)
+        with Picture.open(Image.get().path) as picture:
+            picture.load()
+
+    @patch.object(repair, "request_recommendation_json")
+    @patch.object(repair, "match_artist_again")
+    def test_second_pass_prioritizes_unsolved_artists_and_caches_hints(self, again, request):
+        self.config.DAEMON["apple_metadata_llm"] = True
+        repair._delay(repair._key("p", str(self.artist.id)), 7 * 86400)
+        request.return_value = {"aliases": ["歌手", "https://invalid.test", "歌手"],
+                                "works": [{"index": 0, "title": ""}, {"index": 6, "title": "Guess"}]}
+        again.return_value = None
+        self.assertEqual(self.run_job()["portrait"], "review")
+        self.artist_match.assert_not_called()
+        self.assertEqual(again.call_args.args[3], {"aliases": ["歌手"], "works": [(0, "")]})
+        self.assertNotIn("song.flac", str(request.call_args))
+        self.assertEqual(request.call_args.kwargs["workload"], "metadata_match")
+        self.run_job()
+        again.assert_called_once()
+        repair._delay(repair._key("s", str(self.artist.id)), -1)
+        again.return_value = Match("https://music.apple.com/cn/artist/456", "portrait", assisted=True)
+        self.assertEqual(self.run_job()["portrait"], "repaired_llm")
+        self.assertEqual(ReviewTask.get_by_id(self.artist_task.id).status, "confirmed")
+        request.assert_called_once()
+
+    @patch.object(repair, "request_recommendation_json")
+    def test_hints_budget_and_indeterminate_requests(self, request):
+        request.side_effect = [OpenAIRecommendationError("full", reason="budget"),
+                               OpenAIRecommendationError("interrupted", reason="network")]
+        for _ in range(2):
+            with self.assertRaises(OpenAIRecommendationError):
+                repair._search_hints(self.config, self.artist, [self.track])
+        self.assertEqual(repair._search_hints(self.config, self.artist, [self.track]), {})
+        self.assertEqual(request.call_count, 2)
 
     def test_disabled_and_concurrent_jobs_do_not_query_apple(self) -> None:
         self.config.DAEMON["apple_metadata_repair"] = False

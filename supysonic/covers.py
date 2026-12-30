@@ -8,6 +8,7 @@
 import os.path
 import re
 import warnings
+from functools import lru_cache
 from pathlib import Path
 
 from PIL import Image
@@ -65,19 +66,38 @@ class CoverFile:
 
 
 def is_valid_cover(path):
-    if not os.path.isfile(path):
-        return False
-
     _, ext = os.path.splitext(path)
     if ext.lower() not in EXTENSIONS:
         return False
+    return readable_cover(path)
 
-    try:  # Ensure the image can be read
+
+def readable_cover(path: str) -> bool:
+    """Allow indexed formats such as WebP, even outside the folder scanner."""
+    try:
+        stat = os.stat(path)
+        return _check_cover(path, stat.st_size, stat.st_mtime_ns)
+    except FileNotFoundError:
+        return False
+
+
+@lru_cache(maxsize=4096)
+def _check_cover(path: str, size: int, mtime_ns: int) -> bool:
+    try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            with Image.open(path):
+            with Image.open(path) as picture:
+                # JPEG headers survive a truncated download. Decode suspect files
+                # at reduced resolution so even large scans stay bounded.
+                if picture.format == "JPEG":
+                    with open(path, "rb") as source:
+                        source.seek(max(0, size - 2))
+                        complete = source.read(2) == b"\xff\xd9"
+                    if not complete:
+                        picture.draft("RGB", (96, 96))
+                        picture.load()
                 return True
-    except OSError:
+    except (OSError, ValueError, Image.DecompressionBombError):
         return False
 
 

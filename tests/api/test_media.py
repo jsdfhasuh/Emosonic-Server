@@ -506,6 +506,19 @@ class MediaTestCase(ApiTestBase):
         self._make_request("getAvatar", error=70)
         self._make_request("getAvatar", {"u": "bob", "p": "B0b", "username": "alice"}, error=50)
 
+    def test_get_cover_art_16bit_png(self):
+        args = {"u": "alice", "p": "Alic3", "c": "tests", "id": str(self.folderid), "size": 64}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "cover.png"
+            Image.new("I;16", (512, 512), 32768).save(path)
+            with patch("supysonic.api.media.__new_get_cover_path", return_value=str(path)), closing(
+                self.client.get("/rest/getCoverArt.view", query_string=args)
+            ) as rv:
+                self.assertEqual(rv.status_code, 200)
+                with Image.open(BytesIO(rv.data)) as im:
+                    self.assertEqual(im.size, (64, 64))
+                    self.assertIn(im.getpixel((0, 0)), (127, 128))
+
     def test_get_cover_art_does_not_print_debug_output(self):
         args = {"u": "alice", "p": "Alic3", "c": "tests", "id": str(self.folderid)}
 
