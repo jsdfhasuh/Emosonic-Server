@@ -225,6 +225,48 @@ class MetadataBudgetTestCase(unittest.TestCase):
         self.assertEqual(larger.snapshot()["day_limit_micro_usd"], 2 * MICRO_USD)
         self.assertEqual(larger.snapshot()["month_limit_micro_usd"], 57 * MICRO_USD)
 
+    def test_operator_grant_only_affects_today_and_preserves_spend_and_holds(self):
+        self.current = datetime(2026, 11, 12, 15, 59, 59, tzinfo=timezone.utc)
+        settled = self.budget.reserve("text", MICRO_USD)
+        self.budget.settle(settled, 750_000)
+        pending = self.budget.reserve("text", MICRO_USD)
+        Meta.create(key="mb:o:20261112", value=json.dumps(
+            {"v": 1, "day": "20261112", "base": 2 * MICRO_USD, "limit": 15 * MICRO_USD}
+        ))
+        today = self.make_budget().snapshot()
+        self.assertEqual(today["day_limit_micro_usd"], 15 * MICRO_USD)
+        self.assertEqual(today["day_remaining_micro_usd"], 13_250_000)
+        self.assertEqual(today["month_remaining_micro_usd"], 55_250_000)
+        self.budget.reserve("web", 13_250_000)
+        with self.assertRaises(BudgetExceeded) as denied:
+            self.budget.reserve("text", 1)
+        self.assertEqual(denied.exception.reason, "day_limit")
+        self.assertEqual(json.loads(Meta["mb:d:20261112"].value)["l"], 2 * MICRO_USD)
+        self.current += timedelta(seconds=1)
+        self.budget.settle(pending, 500_000)
+        tomorrow = self.budget.snapshot()
+        self.assertEqual(tomorrow["day_remaining_micro_usd"], 2 * MICRO_USD)
+        self.assertEqual(tomorrow["month_remaining_micro_usd"], 42_500_000)
+        with self.assertRaises(BudgetExceeded):
+            self.budget.reserve("text", 2 * MICRO_USD + 1)
+
+    def test_grant_respects_tighter_limits_month_and_invalid_records(self):
+        row = Meta.create(key="mb:o:20261112", value=json.dumps(
+            {"v": 1, "day": "20261112", "base": 2 * MICRO_USD, "limit": 100 * MICRO_USD}
+        ))
+        with self.assertRaises(BudgetExceeded) as denied:
+            self.budget.reserve("web", 57 * MICRO_USD + 1)
+        self.assertEqual(denied.exception.reason, "month_limit")
+        with self.assertRaises(BudgetExceeded):
+            self.make_budget(daily_budget_usd=1).reserve("web", MICRO_USD + 1)
+        self.assertEqual(self.budget.snapshot()["day_limit_micro_usd"], MICRO_USD)
+        row.value = json.dumps({"v": 1, "day": "20261111", "base": MICRO_USD, "limit": 15 * MICRO_USD})
+        row.save()
+        with self.assertRaises(BudgetUnavailable):
+            self.budget.reserve("web", 1)
+        with self.assertRaises(BudgetUnavailable):
+            self.budget.snapshot()
+
     def test_rejected_reservation_still_persists_lower_limits(self):
         self.budget.reserve("text", MICRO_USD)
         smaller = self.make_budget(daily_budget_usd="0.5", monthly_budget_usd="4")

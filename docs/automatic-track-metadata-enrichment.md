@@ -102,6 +102,13 @@ modification date. Existing tracks retain the ordinary metadata quality checks.
 - Lower limits can tighten an existing period. Raising configuration limits does
   not enlarge a cap already persisted for that period; the higher limit takes
   effect in a new period. Restarting does not reset spending or reservations.
+- For an explicitly authorized one-day increase, an operator may insert a
+  separate `mb:o:YYYYMMDD` Meta record. Its JSON fields are `v` (1), `day`
+  (the same Shanghai date as a string), `base` (the current effective daily
+  cap in micro-USD), and `limit` (the approved total daily cap in micro-USD).
+  The service uses the grant only while the date and base cap match. It keeps
+  the original daily bucket, all charges, open reservations, accounting blocks,
+  the monthly limit and the safety buffer. The next day uses its own cap.
 
 These are application-side accounting and admission controls, not a guaranteed
 OpenAI invoice ceiling. Reservations are conservative estimates, not proven

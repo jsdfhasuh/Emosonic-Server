@@ -151,6 +151,19 @@ class MetadataBudget:
         row = Meta.get_or_none(Meta.key == key)
         return None if row is None else row.value
 
+    def _day_limit(self, day: str, base: int) -> int:
+        """Apply an explicit operator grant only to the matching Shanghai day and base cap."""
+        raw = self._read("mb:o:" + day)
+        if raw is None:
+            return base
+        grant = _decode(raw, {"v", "day", "base", "limit"})
+        _check_amount(grant["base"], positive=True)
+        _check_amount(grant["limit"], positive=True)
+        if grant["day"] != day or grant["limit"] <= grant["base"]:
+            raise BudgetUnavailable("Invalid one-day metadata budget grant.")
+        # Persisted caps stay untouched. A subsequently tightened cap wins.
+        return grant["limit"] if base == grant["base"] else base
+
     @staticmethod
     def _cas(key: str, old: str, new: dict) -> None:
         encoded = _encode(new)
@@ -213,7 +226,8 @@ class MetadataBudget:
                 state["l"] = min(state["l"], limit)
                 self._cas(key, raw, state)
                 raw = _encode(state)
-                if state["b"] or state["s"] + state["r"] + amount_micro_usd > state["l"]:
+                effective = self._day_limit(day, state["l"]) if label == "day" else state["l"]
+                if state["b"] or state["s"] + state["r"] + amount_micro_usd > effective:
                     denied = denied or BudgetExceeded(
                         label + ("_blocked" if state["b"] else "_limit"), reset_at,
                     )
@@ -295,6 +309,8 @@ class MetadataBudget:
                     else {"s": 0, "r": 0, "l": limit, "b": False}
                 )
                 effective = min(state["l"], limit)
+                if label == "day":
+                    effective = self._day_limit(day, effective)
                 result[label + "_limit_micro_usd"] = effective
                 result[label + "_spent_micro_usd"] = state["s"]
                 result[label + "_reserved_micro_usd"] = state["r"]
