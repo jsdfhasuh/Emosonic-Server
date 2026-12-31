@@ -10,6 +10,14 @@ from peewee import (
 from .core import PrimaryKeyField, _Model, now
 
 
+class EmoSyncState(_Model):
+    """V3 persists current memberships and unacknowledged decisions in one row."""
+
+    user_name = CharField(64, primary_key=True)
+    revision = BigIntegerField()
+    relations = TextField()
+
+
 class EmoPlaybackContext(_Model):
     id = PrimaryKeyField()
     playback_context_id = CharField(128, unique=True)

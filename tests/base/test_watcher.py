@@ -400,7 +400,15 @@ class AudioWatcherTestCase(WatcherTestCase):
 
         self.assertTrue(self._wait_until(lambda: Track.select().count() == 2))
 
-        shutil.rmtree(dirpath)
+        try:
+            shutil.rmtree(dirpath)
+        except PermissionError as exc:
+            # The track row can be visible while the watcher still has the
+            # fixture open. Windows blocks removal until that read finishes.
+            if getattr(exc, "winerror", None) != 32:
+                raise
+            self._sleep()
+            shutil.rmtree(dirpath)
         self._queue().put(dirpath, OP_REMOVE | FLAG_DIRECTORY)
 
         self.assertTrue(

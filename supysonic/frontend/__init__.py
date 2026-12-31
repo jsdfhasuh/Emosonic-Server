@@ -42,7 +42,6 @@ from ..daemon.exceptions import DaemonUnavailableError
 from ..db import (
     Artist,
     Album,
-    EmoPlaybackContext,
     MusicRequest,
     Playlist,
     Track,
@@ -51,18 +50,11 @@ from ..db import (
     random,
 )
 from ..api.media import _get_cover_path
-from ..emo.ws_state import DEFAULT_CLIENT_STALE_SECONDS, get_state
 from ..emo.browser_auth import (
     BrowserOneTimePasswordCapacityExceeded,
     BrowserOneTimePasswordRateLimited,
     browser_one_time_passwords,
 )
-from ..emo.follow_store import getFollowSafetyLeaseForFollower
-from ..emo.strict_v2_readiness import (
-    get_effective_profile_readiness,
-    is_local_test_evidence_allowed,
-)
-from ..emo.ws_store import getPlaybackContextWithDeviceStates, listUserPlaybackContexts
 from ..home_smart_cards import build_home_smart_cards
 from ..album_discovery_settings import album_discovery_target_user
 from ..managers.user import UserManager
@@ -99,8 +91,6 @@ from ..user_listening_profile import build_user_listening_profile
 logger = logging.getLogger(__name__)
 
 frontend = Blueprint("frontend", __name__)
-state = get_state()
-DEFAULT_DEVICE_TIMEOUT_SECONDS = DEFAULT_CLIENT_STALE_SECONDS
 DEFAULT_RECOMMENDATION_COUNT = 30
 MAX_RECOMMENDATION_COUNT = 100
 AGENT_STARTER_TRACK_LIMIT = 12
@@ -265,40 +255,10 @@ def _emo_browser_bootstrap() -> Dict[str, object]:
     if not csrf_token:
         csrf_token = secrets.token_urlsafe(32)
         session["emo_browser_csrf_token"] = csrf_token
-    config = current_app.config["WEBAPP"]
-    core_ready = get_effective_profile_readiness(
-        config,
-        allow_local_test_evidence=is_local_test_evidence_allowed(config, current_app.testing),
-    )["core"]
     return {
-        "coreReady": core_ready,
-        "userName": request.user.name,
-        "authPasswordUrl": url_for("frontend.emo_browser_auth_password"),
-        "contextBindingsUrl": url_for("frontend.emo_web_context_bindings"),
-        "followLeaseUrl": url_for("frontend.emo_web_follow_lease"),
-        "csrfToken": csrf_token,
-        "strictV2Profiles": {
-            "follow": bool(
-                current_app.config["WEBAPP"].get(
-                    "emo_web_strict_v2_follow_enabled", False
-                )
-            ),
-            "handoff": bool(
-                current_app.config["WEBAPP"].get(
-                    "emo_web_strict_v2_handoff_enabled", False
-                )
-            ),
-            "broadcast": bool(
-                current_app.config["WEBAPP"].get(
-                    "emo_web_strict_v2_broadcast_enabled", False
-                )
-            ),
-        },
-        "acceptanceMode": bool(
-            current_app.config["WEBAPP"].get(
-                "emo_web_strict_v2_acceptance_mode", False
-            )
-        ),
+        'userName': request.user.name,
+        'authPasswordUrl': url_for('frontend.emo_browser_auth_password'),
+        'csrfToken': csrf_token,
     }
 
 
@@ -395,187 +355,38 @@ def emo_browser_auth_password() -> Response:
     )
 
 
-@frontend.route("/emo/web-context-bindings")
-@login_only
-def emo_web_context_bindings() -> Response:
-    bindings = []
-    for context in listUserPlaybackContexts(request.user.name):
-        if context.get("lifecycle") != "active":
-            continue
-        client_id = context.get("authorityClientId")
-        device_session_id = context.get("authorityDeviceSessionId")
-        playback_context_id = context.get("playbackContextId")
-        if not all(
-            isinstance(value, str) and value
-            for value in (client_id, device_session_id, playback_context_id)
-        ):
-            continue
-        bindings.append(
-            {
-                "clientId": client_id,
-                "deviceSessionId": device_session_id,
-                "playbackContextId": playback_context_id,
-            }
-        )
-    bindings.sort(key=lambda item: item["clientId"])
-    return _no_store(jsonify({"bindings": bindings}))
+def getConnectedDevices(user_name: str | None = None) -> list[dict]:
+    from ..emo.ws import playback_devices_v3
+
+    return playback_devices_v3(user_name)['devices']
 
 
-def _emo_web_exact_identifier(field_name: str) -> str:
-    values = request.args.getlist(field_name)
-    if len(values) != 1 or not values[0] or len(values[0]) > 128:
-        abort(400, description="Invalid %s" % field_name)
-    return values[0]
-
-
-@frontend.route("/emo/web-follow-lease")
-@login_only
-def emo_web_follow_lease() -> Response:
-    if set(request.args) != {"clientId", "deviceSessionId"}:
-        abort(400, description="Follow lease query requires an exact device pair")
-    client_id = _emo_web_exact_identifier("clientId")
-    device_session_id = _emo_web_exact_identifier("deviceSessionId")
-    lease = getFollowSafetyLeaseForFollower(
-        request.user.name,
-        client_id,
-        device_session_id,
-    )
-    if lease is None:
-        return _no_store(jsonify({"lease": None}))
-
-    source_context_id = lease.get("sourcePlaybackContextId")
-    suspended_context_id = lease.get("suspendedPlaybackContextId")
-    phase = lease.get("phase")
-    if (
-        not isinstance(source_context_id, str)
-        or not source_context_id
-        or not isinstance(suspended_context_id, str)
-        or not suspended_context_id
-        or phase not in {"active", "reconnectGrace", "cleanupRequired"}
-    ):
-        abort(500, description="Follow safety lease is invalid")
-    return _no_store(
-        jsonify(
-            {
-                "lease": {
-                    "sourcePlaybackContextId": source_context_id,
-                    "suspendedPlaybackContextId": suspended_context_id,
-                    "phase": phase,
-                }
-            }
-        )
-    )
-
-
-@frontend.route("/emo/web-strict-v2-acceptance-state")
-@login_only
-def emo_web_strict_v2_acceptance_state() -> Response:
-    if not current_app.config["WEBAPP"].get(
-        "emo_web_strict_v2_acceptance_mode", False
-    ):
-        abort(404)
-
-    contexts = []
-    for context in listUserPlaybackContexts(request.user.name):
-        if context.get("lifecycle") != "active":
-            continue
-        authority_client_id = context.get("authorityClientId")
-        live_client = state.get_client(
-            authority_client_id,
-            user_name=request.user.name,
-        )
-        contexts.append(
-            {
-                "playbackContextId": context.get("playbackContextId"),
-                "authorityClientId": authority_client_id,
-                "authorityDeviceSessionId": context.get(
-                    "authorityDeviceSessionId"
-                ),
-                "authorityClientPresent": live_client is not None,
-                "authoritySidPresent": state.get_sid_for_client(
-                    authority_client_id,
-                    user_name=request.user.name,
-                )
-                is not None,
-            }
-        )
-    contexts.sort(key=lambda item: item["playbackContextId"] or "")
-    return _no_store(jsonify({"contexts": contexts}))
-
-
-def getConnectedDevices(user_name=None):
-    device_timeout = current_app.config["WEBAPP"].get(
-        "emo_client_timeout", DEFAULT_DEVICE_TIMEOUT_SECONDS
-    )
-    try:
-        device_timeout = float(device_timeout)
-    except (TypeError, ValueError):
-        device_timeout = DEFAULT_DEVICE_TIMEOUT_SECONDS
-    devices = state.list_clients(
-        user_name=user_name,
-        stale_after_seconds=device_timeout if device_timeout and device_timeout > 0 else None,
-    )
-    devices.sort(key=lambda item: (item.get("userName", ""), item.get("deviceName", "")))
-    return devices
-
-
-def getDeviceMonitorRows(user_name=None):
-    devices = getConnectedDevices(user_name=user_name)
-    rows = {}
-    for device in devices:
-        pair = (device["userName"], device["clientId"], device["deviceSessionId"])
-        volume = state.get_device_volume_state(*pair)
-        rows[pair] = {
-            key: device.get(key) for key in (
-                "userName", "clientId", "deviceSessionId", "alias", "deviceName",
-                "roles", "connectedAt", "lastSeenAt",
-            )
-        }
-        rows[pair].update({
-            "contexts": [], "state": None, "trackId": None, "positionMs": None,
-            "volume": volume["volume"] if volume else None,
-            "playbackUpdatedAt": None, "lastUpdatedAt": None,
-        })
-    if not rows:
-        return []
-
-    context_ids = list(
-        EmoPlaybackContext.select(EmoPlaybackContext.playback_context_id)
-        .where(
-            (EmoPlaybackContext.lifecycle == "active")
-            & EmoPlaybackContext.user_name.in_({key[0] for key in rows})
-        ).tuples()
-    )
+def getDeviceMonitorRows(user_name: str | None = None) -> list[dict]:
+    rows = []
     track_ids = set()
-    for (context_id,) in context_ids:
-        snapshot = getPlaybackContextWithDeviceStates(context_id)
-        if not snapshot:
-            continue
-        context = snapshot["playbackContext"]
-        if context["lifecycle"] != "active":
-            continue
-        owner = (context["userName"], context["authorityClientId"], context["authorityDeviceSessionId"])
-        participants = {owner}
-        for feedback in snapshot["deviceStates"]:
-            device_key = (feedback["userName"], feedback["sourceClientId"], feedback["deviceSessionId"])
-            row = rows.get(device_key)
-            if row is None:
-                continue
-            participants.add(device_key)
-            # A device can have reported to more than one active Context.
-            sampled_at = feedback["positionSampledAtServerMs"] / 1000
-            if row["playbackUpdatedAt"] is None or sampled_at > row["playbackUpdatedAt"]:
-                row.update({
-                    "state": feedback["state"],
-                    "trackId": feedback["trackId"],
-                    "positionMs": feedback["positionMs"],
-                    "playbackUpdatedAt": sampled_at,
-                })
-                if feedback["trackId"]:
-                    track_ids.add(feedback["trackId"])
-        for key in participants.intersection(rows):
-            rows[key]["contexts"].append(context)
-            track_ids.update(context["queueSongIds"])
+    for device in getConnectedDevices(user_name):
+        playback = device.get('state') or {}
+        row = {key: device.get(key) for key in (
+            'userName', 'clientId', 'deviceSessionId', 'alias', 'deviceName',
+            'roles', 'connectedAt', 'lastSeenAt',
+        )}
+        items = playback.get('queue', [])
+        track_id = playback.get('currentSongId') or next((
+            item['songId'] for item in items if item['itemId'] == playback.get('currentItemId')
+        ), None)
+        if track_id:
+            track_ids.add(track_id)
+        track_ids.update(item['songId'] for item in items)
+        updated = playback.get('sampledAtServerMs')
+        row.update(
+            state=playback.get('playbackStatus'), trackId=track_id,
+            positionMs=playback.get('positionMs'), volume=playback.get('volume'),
+            groupId=playback.get('syncGroupId'), syncRole=playback.get('syncRole'),
+            queueCount=playback.get('queueSize', len(items)), queue=items,
+            currentItemId=playback.get('currentItemId'),
+            lastUpdatedAt=updated / 1000 if updated else None,
+        )
+        rows.append(row)
 
     track_keys = {raw: uuid.UUID(raw) for raw in _valid_track_ids(track_ids)}
     library_ids = list(set(track_keys.values()))
@@ -589,39 +400,27 @@ def getDeviceMonitorRows(user_name=None):
                 "durationMs": (track.duration or 0) * 1000,
             }
 
-    for row in rows.values():
-        track_id = row["trackId"]
+    for row in rows:
+        track_id = row['trackId']
         if track_id:
             track = tracks.get(track_keys.get(track_id), {})
-            row["trackLabel"] = track.get("label", track_id)
-            row["durationMs"] = track.get("durationMs")
-            row["trackCoverUrl"] = url_for("frontend.device_cover", eid=track_id) if track else None
-        contexts = []
-        for context in sorted(row["contexts"], key=lambda item: item["playbackContextId"]):
-            entries = [
-                {
-                    "label": tracks.get(track_keys.get(song_id), {}).get("label", song_id),
-                    "isCurrent": index == context["currentIndex"],
-                }
-                for index, song_id in enumerate(context["queueSongIds"])
-            ]
-            contexts.append({
-                "playbackContextId": context["playbackContextId"], "queueEntries": entries,
-                "authorityClientId": context["authorityClientId"], "updatedAt": context["updatedAt"],
-            })
-        row["contexts"] = contexts
-        row["queueCount"] = sum(len(item["queueEntries"]) for item in contexts) if contexts else None
-        row["lastUpdatedAt"] = max(
-            (value for value in [row["playbackUpdatedAt"], *(c["updatedAt"] for c in contexts)] if value),
-            default=None,
-        )
-    return list(rows.values())
+            row['trackLabel'] = track.get('label', track_id)
+            row['durationMs'] = track.get('durationMs')
+            row['trackCoverUrl'] = url_for('frontend.device_cover', eid=track_id) if track else None
+        row['queueEntries'] = [
+            {
+                'label': tracks.get(track_keys.get(item['songId']), {}).get('label', item['songId']),
+                'isCurrent': item['itemId'] == row['currentItemId'],
+            }
+            for item in row.pop('queue')
+        ]
+    return rows
 
 
-def getDeviceMonitorSummary(rows):
+def getDeviceMonitorSummary(rows: list[dict]) -> dict:
     return {
-        "onlineDevices": len(rows),
-        "activeContexts": len({c["playbackContextId"] for row in rows for c in row["contexts"]}),
+        'onlineDevices': len(rows),
+        'activeGroups': len({(r['userName'], r['groupId']) for r in rows if r['groupId']}),
         "playingDevices": sum(row["state"] == "playing" for row in rows),
         "recentlyUpdated": sum(row["lastUpdatedAt"] is not None for row in rows),
     }

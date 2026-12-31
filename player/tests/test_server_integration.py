@@ -17,15 +17,15 @@ from urllib.parse import parse_qs, urlsplit
 import wave
 
 from emosonic_player.mpv import PlaybackEvent
-from emosonic_player.playback import Player
-from emosonic_player.protocol import ProtocolClient, ProtocolError
+from legacy_v2.playback import Player
+from legacy_v2.protocol import ProtocolClient, ProtocolError
 
 try:
     from supysonic.db import release_database
-    from supysonic.emo.ws import socketio
+    from supysonic.emo.legacy_ws import socketio
     from supysonic.emo.ws_state import get_state
     from supysonic.managers.user import UserManager
-    from supysonic.web import create_application
+    from tests.base.legacy_emo import create_application
     from tests.testbase import TestConfig
     SERVER_AVAILABLE = True
 except ImportError:

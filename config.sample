@@ -279,6 +279,21 @@ track_metadata_enrichment_log_payload = off
 ; aiDiscovery.autoSubmit is explicitly true in settings.json.
 ;auto_submit_hour = 20
 
+[audio_recognition]
+; If a dedicated worker serves this route, update that worker or migrate
+; the exact Nginx location first. See docs/emosonic-v3-endpoints.md.
+; Keep disabled until both reverse proxies suppress request URLs, cap the
+; body at 512 KiB, and avoid temporary files. Only HTTPS is accepted.
+enabled = off
+;oracle_recognize_url = https://oracle-downloader.example/api/recognize
+; Reuses album_discovery's access token on the same origin. For a different
+; endpoint explicitly reference its access file. Never use a delivery key.
+;oracle_access_token_file = /run/secrets/oracle-web-access-key
+timeout_seconds = 10
+max_upload_bytes = 524288
+max_concurrent = 2
+requests_per_minute = 30
+
 [bilibili_discovery]
 ; Daily discovery for album_discovery.target_user, in Asia/Shanghai.
 enabled = off

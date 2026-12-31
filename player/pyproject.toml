@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "emosonic-player"
-version = "0.1.0"
-description = "Core-only EmoSonic headless player and local CLI"
+version = "0.2.0"
+description = "EmoSonic V3 headless player and local CLI"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [

@@ -1,3 +1,4 @@
+import logging
 import os
 import shutil
 import tempfile
@@ -11,6 +12,7 @@ from supysonic.cache import CacheMiss
 from supysonic.daemon.exceptions import DaemonUnavailableError
 from supysonic.db import Album, Artist, Folder, Track
 from supysonic.db import release_database
+from supysonic.logging_manager import _close_managed_handlers
 from supysonic.managers.user import UserManager
 from supysonic.web import create_application
 
@@ -55,6 +57,7 @@ class ApiLoggingTestCase(unittest.TestCase):
 
     def tearDown(self):
         release_database()
+        _close_managed_handlers(logging.getLogger("supysonic"))
         shutil.rmtree(self._dir)
         os.close(self._db[0])
         os.remove(self._db[1])
@@ -62,6 +65,19 @@ class ApiLoggingTestCase(unittest.TestCase):
     def readApiLog(self):
         with open(os.path.join(self._dir, "api.log"), "r", encoding="utf-8") as f:
             return f.read()
+
+    def test_recognition_auth_failure_omits_query_and_untrusted_request_id(self):
+        marker = "UNTRUSTED_MARKER"
+        response = self.client.post(
+            "/rest/recognizeSong.view", query_string={"u": marker, "p": marker, "c": marker},
+            headers={"X-Request-ID": marker}, data=marker.encode(), content_type="audio/wav",
+        )
+        with open(os.path.join(self._dir, "access.log"), encoding="utf-8") as file:
+            access = file.read()
+        for log in (self.readApiLog(), access):
+            self.assertIn(response.headers["X-Request-ID"], log)
+            self.assertNotIn(marker, log)
+            self.assertNotIn("recognizeSong.view?", log)
 
     def createMediaTrack(self):
         folder = Folder.create(

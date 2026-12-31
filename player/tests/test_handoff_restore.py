@@ -6,8 +6,8 @@ import unittest
 from unittest.mock import patch
 
 from emosonic_player.mpv import PlaybackEvent
-from emosonic_player.playback import Player
-from emosonic_player.protocol import ProtocolError
+from legacy_v2.playback import Player
+from legacy_v2.protocol import ProtocolError
 
 from test_follow import context as follow_context, fact
 from test_playback import FakeEngine, FakeMedia, FakeWire, context

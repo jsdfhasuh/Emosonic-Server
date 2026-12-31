@@ -8,10 +8,10 @@ import unittest
 from unittest.mock import patch
 
 from supysonic.db import release_database
-from supysonic.emo.ws import socketio
+from supysonic.emo.legacy_ws import socketio
 from supysonic.logging_manager import _close_managed_handlers
 from supysonic.managers.user import UserManager
-from supysonic.web import create_application
+from tests.base.legacy_emo import create_application
 
 from tests.base.test_emo_ws import STRICT_V2_CAPABILITIES
 from tests.testbase import TestConfig

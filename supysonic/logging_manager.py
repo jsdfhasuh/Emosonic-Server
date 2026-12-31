@@ -280,6 +280,8 @@ def _sanitize_request_id(request_id):
 
 
 def _get_or_create_request_id():
+  if request.path == "/rest/recognizeSong.view":
+    return uuid.uuid4().hex
   request_id = _sanitize_request_id(request.headers.get("X-Request-ID"))
   if request_id:
     return request_id
@@ -329,7 +331,9 @@ def register_access_logging(app, logger_name="supysonic"):
       "remote": request.remote_addr or "-",
       "method": request.method,
       "path": request.path,
-      "query": _sanitize_query_string(request.query_string.decode("utf-8") if request.query_string else ""),
+      "query": "-" if request.path == "/rest/recognizeSong.view" else _sanitize_query_string(
+        request.query_string.decode("utf-8") if request.query_string else ""
+      ),
       "status": response.status_code,
       "bytes": content_length,
       "duration": f"{duration:.6f}s",

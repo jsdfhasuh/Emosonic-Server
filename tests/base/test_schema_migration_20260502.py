@@ -3,6 +3,9 @@ import sqlite3
 import tempfile
 import unittest
 import importlib
+from contextlib import closing
+
+from ..testbase import remove_test_database
 
 
 migration20260502 = importlib.import_module("supysonic.schema.migration.sqlite.20260502")
@@ -14,7 +17,7 @@ class SqliteMigration20260502TestCase(unittest.TestCase):
         os.close(fd)
 
         try:
-            with sqlite3.connect(db_path) as connection:
+            with closing(sqlite3.connect(db_path)) as connection:
                 cursor = connection.cursor()
                 cursor.execute("CREATE TABLE artist (id CHAR(36) PRIMARY KEY, name VARCHAR(256) NOT NULL)")
                 cursor.execute("CREATE TABLE album (id CHAR(36) PRIMARY KEY, name VARCHAR(256) NOT NULL, artist_id CHAR(36) NOT NULL REFERENCES artist)")
@@ -24,7 +27,7 @@ class SqliteMigration20260502TestCase(unittest.TestCase):
 
             migration20260502.apply({"database": db_path})
 
-            with sqlite3.connect(db_path) as connection:
+            with closing(sqlite3.connect(db_path)) as connection:
                 foreign_keys = connection.execute("PRAGMA foreign_key_list(artist)").fetchall()
 
             self.assertTrue(
@@ -34,7 +37,7 @@ class SqliteMigration20260502TestCase(unittest.TestCase):
                 )
             )
         finally:
-            os.remove(db_path)
+            remove_test_database(db_path)
 
 
 if __name__ == "__main__":

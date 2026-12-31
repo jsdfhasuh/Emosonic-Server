@@ -15,7 +15,7 @@ from supysonic.metadata_budget import BudgetExceeded, BudgetUnavailable
 from supysonic.scanner_func import scanner_track_enrich
 from supysonic.track_metadata_web import WebMetadataResultRejected
 
-from ..testbase import TestConfig
+from ..testbase import TestConfig, remove_test_database
 from .test_track_metadata_web import response as web_response
 
 
@@ -87,7 +87,7 @@ class TrackMetadataBackgroundTestCase(unittest.TestCase):
     def tearDown(self):
         db.release_database()
         os.close(self._db_file[0])
-        os.remove(self._db_file[1])
+        remove_test_database(self._db_file[1])
 
     def create_track(self):
         self.counter += 1

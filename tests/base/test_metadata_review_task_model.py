@@ -7,6 +7,7 @@ from pathlib import Path
 
 from supysonic import db
 from peewee import IntegrityError
+from ..testbase import remove_test_database
 
 
 class MetadataReviewTaskModelTestCase(unittest.TestCase):
@@ -16,6 +17,7 @@ class MetadataReviewTaskModelTestCase(unittest.TestCase):
 
     def tearDown(self):
         db.release_database()
+        remove_test_database(os.path.join(self._db_dir, "metadata-review.db"))
         shutil.rmtree(self._db_dir)
 
     def test_album_review_task_can_be_created(self):

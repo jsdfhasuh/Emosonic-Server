@@ -7,8 +7,8 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 from emosonic_player.mpv import MpvError, PlaybackEvent
-from emosonic_player.playback import Player, PlaybackError
-from emosonic_player.protocol import ProtocolError, RateLimitedError
+from legacy_v2.playback import Player, PlaybackError
+from legacy_v2.protocol import ProtocolError, RateLimitedError
 
 
 def context():
@@ -202,16 +202,16 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_idle_volume_timeout_retries_with_fresh_readback_then_stops_reporting(self):
         self.wire.canonical.update(queueSongIds=[], state='idle', currentIndex=None)
-        with patch('emosonic_player.playback.time') as clock:
+        with patch('legacy_v2.playback.time') as clock:
             clock.monotonic.return_value = 10
             with patch.object(self.wire, 'send_confirmed', side_effect=ProtocolError('canonical_timeout')), \
-                    self.assertLogs('emosonic_player.playback', 'WARNING'):
+                    self.assertLogs('legacy_v2.playback', 'WARNING'):
                 await self.player.reconcile()
             self.assertIsNone(self.player.error)
             self.assertIsNone(self.player.run_id)
             self.engine.sample['volume'] = 0
             clock.monotonic.return_value = 20
-            with patch('emosonic_player.playback.asyncio.sleep', side_effect=[None, None, asyncio.CancelledError]):
+            with patch('legacy_v2.playback.asyncio.sleep', side_effect=[None, None, asyncio.CancelledError]):
                 with self.assertRaises(asyncio.CancelledError):
                     await self.player._progress()
         self.assertEqual(self.wire.emitted, [('device.volume.update', {
@@ -220,7 +220,7 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
     async def test_invalid_initial_volume_does_not_publish_a_guessed_level(self):
         self.engine.sample['volume'] = None
         with patch.object(self.player.broadcast, 'recover', return_value=True), \
-                self.assertLogs('emosonic_player.playback', 'WARNING'):
+                self.assertLogs('legacy_v2.playback', 'WARNING'):
             await self.player.reconcile()
         self.assertFalse(self.wire.emitted)
         self.assertIsNotNone(self.player._volume_retry_at)
@@ -477,7 +477,7 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
             return 1
         self.player.context = self.player.executed = dict(context(), queueSongIds=[], state='idle')
         self.player.run_id = None
-        with patch('emosonic_player.playback.asyncio.to_thread', prepare):
+        with patch('legacy_v2.playback.asyncio.to_thread', prepare):
             request = asyncio.create_task(self.player.announce_file('/ha/audio', 'test.wav'))
             await entered.wait()
             await self.player.cli('pause', {})
@@ -559,7 +559,7 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
                 raise asyncio.CancelledError
 
         with patch.object(self.wire, 'send_confirmed', side_effect=report), \
-                patch('emosonic_player.playback.asyncio.sleep', side_effect=sleep):
+                patch('legacy_v2.playback.asyncio.sleep', side_effect=sleep):
             with self.assertRaises(asyncio.CancelledError):
                 await self.player._progress()
         self.assertEqual(delays, [1, 2.4, 1, 1, 1, 1])

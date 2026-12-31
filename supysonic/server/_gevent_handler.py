@@ -2,6 +2,7 @@
 # Distributed under terms of the GNU AGPLv3 license.
 
 from datetime import datetime
+from urllib.parse import unquote
 
 from geventwebsocket.handler import WebSocketHandler
 
@@ -23,6 +24,8 @@ class EmosonicWebSocketHandler(WebSocketHandler):
         ) or "-"
         method = self.command or "-"
         path = self.path or "-"
+        if unquote(path.partition("?")[0]) == "/rest/recognizeSong.view":
+            path = "/rest/recognizeSong.view"
         if path.startswith("/emo/ws"):
             category = "SOCKET"
         elif path.startswith("/rest/stream"):

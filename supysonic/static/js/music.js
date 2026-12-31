@@ -102,7 +102,7 @@
   }
   function announce() {
     updateCandidate();
-    if (ready()) send({type:'ready', claim:pendingLink?.requestId,orderedReplacement:local.orderedReplacement()});
+    if (ready()) send({type:'ready', claim:pendingLink?.requestId});
     else if (local) send({type:'unavailable'});
   }
   function probe() { if (!invalid) send({type:'probe'}); }
@@ -185,7 +185,7 @@
       updateCandidate();
     }
     if (m.type === 'ready') {
-      owner = {id:m.from,until:Date.now()+6500,proof:m.orderedReplacement};
+      owner = {id:m.from,until:Date.now()+6500};
       updateCandidate();
       window.dispatchEvent(new Event('emosonic:probe'));
       for (const req of requests.values()) {
@@ -251,7 +251,7 @@
     return url.href;
   }
   function stateName(state) {
-    return ({playing:t('Playing','正在播放'),paused:t('Paused','已暂停'),stopped:t('Stopped','已停止'),waiting:t('Waiting for source','等待原播放设备恢复'),member:t('Group member','群播成员')})[state] || t('Idle','待机');
+    return ({playing:t('Playing','正在播放'),paused:t('Paused','已暂停'),stopped:t('Stopped','已停止')})[state] || t('Idle','待机');
   }
   function deviceLabel(device, players, nameOf = item => item.name) {
     const name = nameOf(device);
@@ -273,7 +273,7 @@
         const copy = el('span','song-copy');
         const name = deviceLabel(d,devices);
         row.title = name;
-        copy.append(el('strong','',name),el('small','',[d.broadcastId ? t('Group','群播') : '',d.title,d.artist].filter(Boolean).join(' · ')));
+        copy.append(el('strong','',name),el('small','',[d.groupId ? t('Group','一起听') : '',d.title,d.artist].filter(Boolean).join(' · ')));
         row.append(art(d),copy);
         if (target === home) row.append(el('span','state-flag '+d.state,stateName(d.state)));
         else copy.prepend(el('small','',stateName(d.state)+' · '+t('Control','去中控')));
@@ -296,8 +296,7 @@
     renderSummary();
     window.dispatchEvent(new CustomEvent('emosonic:devices',{detail:{devices,groups,stale}}));
   }
-  window.emoMusic = {read,resolve,validateTracks,dispatch,controlUrl,notice,refresh,art,stateName,deviceLabel,
-    orderedTarget: () => !invalid && owner?.until > Date.now() ? owner.proof : null};
+  window.emoMusic = {read,resolve,validateTracks,dispatch,controlUrl,notice,refresh,art,stateName,deviceLabel};
   setInterval(refresh,byId('strict-control-root') ? 5000 : 30000);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) {refresh(); probe();} });
   window.addEventListener('pageshow', e => {if(e.persisted) {refresh();probe();}});

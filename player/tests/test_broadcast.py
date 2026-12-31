@@ -6,10 +6,10 @@ import time
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from emosonic_player.broadcast import Broadcast, BroadcastError
+from legacy_v2.broadcast import Broadcast, BroadcastError
 from emosonic_player.mpv import MpvPlayer
-from emosonic_player.playback import Player
-from emosonic_player.protocol import ProtocolError
+from legacy_v2.playback import Player
+from legacy_v2.protocol import ProtocolError
 from test_mpv import FakeMpv, MemoryWriter
 from test_playback import FakeEngine, FakeMedia, FakeWire, context
 

@@ -21,10 +21,10 @@ def _drain_emo_realtime(worker):
     app_context = getattr(application, "app_context", None)
     if app_context is None:
         return
-    from ..emo.ws import begin_strict_v2_shutdown
+    from ..emo.ws import begin_shutdown
 
     with app_context():
-        begin_strict_v2_shutdown(
+        begin_shutdown(
             webapp_config.get("emo_strict_shutdown_grace_seconds", 5)
         )
 

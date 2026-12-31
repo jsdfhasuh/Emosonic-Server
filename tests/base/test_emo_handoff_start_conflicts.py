@@ -3,7 +3,7 @@
 import time
 import unittest
 
-from supysonic.emo import ws as emo_ws
+from supysonic.emo import legacy_ws as emo_ws
 from supysonic.emo.strict_v2_contract import validate_strict_output
 from supysonic.emo.ws_store import getPlaybackContextState
 from tests.base import test_emo_strict_v2_handoff as handoff_tests

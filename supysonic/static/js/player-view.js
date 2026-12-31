@@ -2,7 +2,7 @@
   const id = name => document.getElementById(name);
   const audio = id('strict-player-audio'), stage = id('player-stage'), list = id('strict-player-queue');
   const t = window.i18nText;
-  let cover, currentId, activeSearch, similar = [], queueKey;
+  let cover, currentId, activeSearch, similar = [], queueKey, selectedPlaying;
   const colors = new Map();
   function updateCover(meta) {
     const url = meta?.coverUrl;
@@ -32,12 +32,13 @@
   function transport() {
     const play = id('strict-play'), pause = id('strict-pause');
     const active = document.activeElement;
-    play.hidden = !audio.paused; pause.hidden = audio.paused;
-    stage.classList.toggle('paused',audio.paused);
-    if (active === play || active === pause) (audio.paused ? play : pause).focus({preventScroll:true});
+    const playing = selectedPlaying ?? !audio.paused;
+    play.hidden = playing; pause.hidden = !playing;
+    stage.classList.toggle('paused',!playing);
+    if (active === play || active === pause) (playing ? pause : play).focus({preventScroll:true});
   }
   for (const event of ['play','pause','ended','emptied']) audio.addEventListener(event,transport);
-  audio.addEventListener('volumechange', () => id('volume-value').textContent = Math.round(audio.volume*100)+'%');
+  audio.addEventListener('volumechange', () => window.emoPlayer?.render());
   function vinyl(enabled) {
     stage.classList.toggle('vinyl',enabled);
     id('exit-vinyl').hidden = !enabled;
@@ -94,7 +95,8 @@
   id('tab-search').addEventListener('shown.bs.tab',() => id('strict-search').focus());
   function render(state, actions) {
     const trackId = state.queue[state.index], meta = state.trackMeta[trackId];
-    id('stage-mode').textContent = state.activeBroadcastId ? t('Group','群播') : state.followingContextId ? t('Following','跟播') : t('Solo','独立播放');
+    selectedPlaying = state.playing;
+    id('stage-mode').textContent = state.targetLabel || t('Solo','独立播放');
     id('strict-now-playing').textContent = meta?.title || trackId || t('Nothing playing','尚未选择曲目');
     id('strict-now-playing').title = id('strict-now-playing').textContent;
     id('stage-artist').textContent = [meta?.artist,meta?.album].filter(Boolean).join(' · ');
@@ -105,7 +107,7 @@
       currentId = trackId;
       if (id('tab-similar').classList.contains('active')) loadSimilar();
     }
-    const key = JSON.stringify([state.queue,state.queue.map(k => state.trackMeta[k]?.title),getLanguage(),actions.busy]);
+    const key = JSON.stringify([state.identity,state.itemIds,state.queue,state.queue.map(k => state.trackMeta[k]?.title),getLanguage(),actions.busy]);
     if (key !== queueKey) {
       queueKey = key;
       const top = list.scrollTop;

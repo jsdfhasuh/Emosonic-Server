@@ -12,6 +12,7 @@ import unittest
 import logging
 
 from click.testing import CliRunner
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -24,8 +25,18 @@ from supysonic.db import (
     release_database,
 )
 from supysonic.cli import cli
+from supysonic.logging_manager import _close_managed_handlers
 
 from ..testbase import TestConfig
+
+
+@contextmanager
+def temporary_log_directory():
+    with tempfile.TemporaryDirectory() as folder:
+        try:
+            yield folder
+        finally:
+            _close_managed_handlers(logging.getLogger("supysonic"))
 
 
 class CLITestCase(unittest.TestCase):
@@ -94,7 +105,7 @@ class CLITestCase(unittest.TestCase):
                 self.__invoke("folder scan tmpfolder nonexistent")
 
     def test_foreground_scan_initializes_managed_logging(self):
-        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as log_dir:
+        with tempfile.TemporaryDirectory() as d, temporary_log_directory() as log_dir:
             self.__conf.WEBAPP["log_dir"] = log_dir
             self.__conf.WEBAPP["log_level"] = "INFO"
             self.__add_folder("tmpfolder", d)
@@ -133,7 +144,7 @@ class CLITestCase(unittest.TestCase):
             self.assertIn("scanner event=run_start", scanner_content)
 
     def test_foreground_scan_uses_legacy_web_log_file_directory(self):
-        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as log_dir:
+        with tempfile.TemporaryDirectory() as d, temporary_log_directory() as log_dir:
             self.__conf.WEBAPP["log_dir"] = None
             self.__conf.WEBAPP["log_file"] = os.path.join(log_dir, "legacy.log")
             self.__conf.WEBAPP["log_level"] = "INFO"
@@ -205,7 +216,7 @@ class CLITestCase(unittest.TestCase):
 
     def test_emo_broadcast_abandon_is_a_management_entry_point(self):
         with patch(
-            "supysonic.emo.ws.abandonBroadcastRecoveryAndDecommission",
+            "supysonic.emo.legacy_ws.abandonBroadcastRecoveryAndDecommission",
             return_value={"abandoned": True, "onlineRevoked": False},
         ) as abandon:
             result = self.__invoke(

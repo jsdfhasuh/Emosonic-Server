@@ -165,6 +165,15 @@ class DefaultConfig:
         "cache_ttl_seconds": 900,
     }
     TRACK_METADATA_LLM = {}
+    AUDIO_RECOGNITION = {
+        "enabled": False,
+        "oracle_recognize_url": "",
+        "oracle_access_token_file": None,
+        "timeout_seconds": 10,
+        "max_upload_bytes": 524288,
+        "max_concurrent": 2,
+        "requests_per_minute": 30,
+    }
     ALBUM_DISCOVERY = {
         "settings_file": None,
         "target_user": None,

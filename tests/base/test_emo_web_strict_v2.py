@@ -15,7 +15,7 @@ from supysonic.emo.browser_auth import (
     BrowserOneTimePasswordStore,
     browser_one_time_passwords,
 )
-from supysonic.emo.ws import socketio
+from supysonic.emo.legacy_ws import socketio
 from supysonic.emo.ws_state import get_state
 from supysonic.emo.ws_store import (
     closeStrictPlaybackContextState,
@@ -24,7 +24,7 @@ from supysonic.emo.ws_store import (
     getPlaybackContextState,
 )
 from supysonic.managers.user import UserManager
-from supysonic.web import create_application
+from tests.base.legacy_emo import create_application
 
 from tests.testbase import TestConfig
 from tests.base.test_emo_web_handoff_wire import capture_page_messages
@@ -547,183 +547,16 @@ class EmoWebStrictV2TestCase(unittest.TestCase):
         self.login()
         password = self.issue_credential().json["oneTimePassword"]
         client = self.connect()
-        with self.assertLogs("supysonic.emo.ws", level=logging.WARNING) as captured:
+        with self.assertLogs("supysonic.emo.legacy_ws", level=logging.WARNING) as captured:
             self.authenticate_with(client, "bob", password, "auth-wrong-user")
         combined = "\n".join(captured.output)
         self.assertNotIn(password, combined)
         self.assertNotIn("Alic3", combined)
 
-    def test_context_bindings_are_minimal_user_scoped_active_and_no_store(self):
-        createStrictPlaybackContextState(
-            "ctx-alice",
-            "alice",
-            "web-player-alice",
-            "web-player-device:alice",
-            ["track-1"],
-            0,
-            0,
-            "paused",
-        )
-        createStrictPlaybackContextState(
-            "ctx-bob",
-            "bob",
-            "web-player-bob",
-            "web-player-device:bob",
-            ["track-2"],
-            0,
-            0,
-            "paused",
-        )
+    def test_legacy_read_endpoints_are_retired(self):
         self.login()
-        response = self.http.get("/emo/web-context-bindings")
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.headers["Cache-Control"], "no-store")
-        self.assertEqual(
-            response.json,
-            {
-                "bindings": [
-                    {
-                        "clientId": "web-player-alice",
-                        "deviceSessionId": "web-player-device:alice",
-                        "playbackContextId": "ctx-alice",
-                    }
-                ]
-            },
-        )
-        closeStrictPlaybackContextState("ctx-alice", "alice")
-        self.assertEqual(self.http.get("/emo/web-context-bindings").json, {"bindings": []})
-
-    def test_follow_lease_status_is_exact_user_scoped_minimal_and_no_store(self):
-        lease = {
-            "sourcePlaybackContextId": "ctx-source",
-            "suspendedPlaybackContextId": "ctx-suspended",
-            "phase": "cleanupRequired",
-            "followerConnectionNonce": "secret-follower-nonce",
-            "sourceConnectionNonce": "secret-source-nonce",
-            "leaseFingerprint": "secret-fingerprint",
-        }
-        unauthenticated = self.http.get(
-            "/emo/web-follow-lease",
-            query_string={
-                "clientId": "web-player-follower",
-                "deviceSessionId": "web-player-device:follower",
-            },
-        )
-        self.assertEqual(unauthenticated.status_code, 302)
-
-        self.login()
-        with mock.patch(
-            "supysonic.frontend.getFollowSafetyLeaseForFollower",
-            return_value=lease,
-        ) as get_lease:
-            response = self.http.get(
-                "/emo/web-follow-lease",
-                query_string={
-                    "clientId": "web-player-follower",
-                    "deviceSessionId": "web-player-device:follower",
-                },
-            )
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.headers["Cache-Control"], "no-store")
-        self.assertEqual(response.headers["Pragma"], "no-cache")
-        self.assertEqual(
-            response.json,
-            {
-                "lease": {
-                    "sourcePlaybackContextId": "ctx-source",
-                    "suspendedPlaybackContextId": "ctx-suspended",
-                    "phase": "cleanupRequired",
-                }
-            },
-        )
-        get_lease.assert_called_once_with(
-            "alice",
-            "web-player-follower",
-            "web-player-device:follower",
-        )
-        serialized = json.dumps(response.json)
-        self.assertNotIn("ConnectionNonce", serialized)
-        self.assertNotIn("Fingerprint", serialized)
-
-        with mock.patch(
-            "supysonic.frontend.getFollowSafetyLeaseForFollower",
-            return_value=None,
-        ):
-            missing = self.http.get(
-                "/emo/web-follow-lease",
-                query_string={
-                    "clientId": "web-player-follower",
-                    "deviceSessionId": "web-player-device:follower",
-                },
-            )
-        self.assertEqual(missing.json, {"lease": None})
-
-    def test_follow_lease_status_rejects_ambiguous_device_identity(self):
-        self.login()
-        invalid_queries = (
-            {},
-            {"clientId": "web-player-follower"},
-            {"clientId": "", "deviceSessionId": "device-1"},
-            {"clientId": "client-1", "deviceSessionId": ""},
-            {"clientId": "x" * 129, "deviceSessionId": "device-1"},
-            {
-                "clientId": "client-1",
-                "deviceSessionId": "device-1",
-                "unexpected": "value",
-            },
-            [
-                ("clientId", "client-1"),
-                ("clientId", "client-2"),
-                ("deviceSessionId", "device-1"),
-            ],
-        )
-        with mock.patch(
-            "supysonic.frontend.getFollowSafetyLeaseForFollower"
-        ) as get_lease:
-            for query in invalid_queries:
-                with self.subTest(query=query):
-                    response = self.http.get(
-                        "/emo/web-follow-lease",
-                        query_string=query,
-                    )
-                    self.assertEqual(response.status_code, 400)
-        get_lease.assert_not_called()
-
-    def test_acceptance_state_is_default_off_and_reports_non_secret_liveness(self):
-        createStrictPlaybackContextState(
-            "ctx-alice",
-            "alice",
-            "web-player-alice",
-            "web-player-device:alice",
-            ["track-1"],
-            0,
-            0,
-            "paused",
-        )
-        self.login()
-        self.assertEqual(
-            self.http.get("/emo/web-strict-v2-acceptance-state").status_code,
-            404,
-        )
-
-        self.app.config["WEBAPP"]["emo_web_strict_v2_acceptance_mode"] = True
-        response = self.http.get("/emo/web-strict-v2-acceptance-state")
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.headers["Cache-Control"], "no-store")
-        self.assertEqual(
-            response.json,
-            {
-                "contexts": [
-                    {
-                        "playbackContextId": "ctx-alice",
-                        "authorityClientId": "web-player-alice",
-                        "authorityDeviceSessionId": "web-player-device:alice",
-                        "authorityClientPresent": False,
-                        "authoritySidPresent": False,
-                    }
-                ]
-            },
-        )
+        for path in ('/emo/web-context-bindings', '/emo/web-follow-lease', '/emo/web-strict-v2-acceptance-state'):
+            self.assertEqual(self.http.get(path).status_code, 404)
 
     def test_exact_web_player_and_control_payloads_complete_core_round_trip(self):
         self.login()
@@ -795,17 +628,7 @@ class EmoWebStrictV2TestCase(unittest.TestCase):
             all("playbackContextId" not in device for device in device_list["payload"]["devices"])
         )
 
-        bindings = self.http.get("/emo/web-context-bindings").json["bindings"]
-        self.assertEqual(
-            bindings,
-            [
-                {
-                    "clientId": "web-player-1",
-                    "deviceSessionId": "web-player-device:1",
-                    "playbackContextId": "ctx-1",
-                }
-            ],
-        )
+        self.assertEqual(self.http.get("/emo/web-context-bindings").status_code, 404)
 
         subscribe_request = self.fixture_message("playback.context.subscribe")
         control.emit("message", subscribe_request, namespace="/emo")
@@ -954,11 +777,11 @@ class EmoWebStrictV2TestCase(unittest.TestCase):
 
         self.assertEqual(player_page.status_code, 200)
         self.assertEqual(control_page.status_code, 200)
-        self.assertIn(b"remoteVolumeControl: true", player_page.data)
-        self.assertIn(b"device.volume.update", player_page.data)
+        self.assertIn(b'id="strict-volume"', player_page.data)
+        self.assertIn(b"emo_v3_ui.js", player_page.data)
         self.assertIn(b'id="strict-device-volume"', control_page.data)
-        self.assertIn(b"device.setVolume", control_page.data)
-        self.assertIn(b"PlaybackContext strict-v2 2.12.0", control_page.data)
+        self.assertIn(b"emo_v3_ui.js", control_page.data)
+        self.assertIn(b"EmoSonic 3.0.0", control_page.data)
 
     def test_exact_web_broadcast_rejects_non_authority_context_feedback(self):
         self.login()
@@ -1156,16 +979,8 @@ class EmoWebStrictV2TestCase(unittest.TestCase):
                 "deviceSessionId": "web-player-device:follower",
             },
         )
-        self.assertEqual(
-            lease_status.json,
-            {
-                "lease": {
-                    "sourcePlaybackContextId": "ctx-source",
-                    "suspendedPlaybackContextId": "ctx-suspended",
-                    "phase": "active",
-                }
-            },
-        )
+        self.assertEqual(lease_status.status_code, 404)
+        self.assertIsNotNone(get_state().get_follow_relationship("web-player-follower"))
         self.assertEqual(
             {
                 "suspendedAuthorityClientId": start_ack["payload"][
@@ -1237,8 +1052,8 @@ class EmoWebStrictV2TestCase(unittest.TestCase):
                     "clientId": "web-player-follower",
                     "deviceSessionId": "web-player-device:follower",
                 },
-            ).json,
-            {"lease": None},
+            ).status_code,
+            404,
         )
         for message in start_messages + [status_response, stop_ack]:
             self.assert_no_session_fields(message)
@@ -1321,7 +1136,7 @@ class EmoWebStrictV2TestCase(unittest.TestCase):
             ) if message["action"] == "playback.handoff.complete"
         )
         with mock.patch(
-            "supysonic.emo.ws._server_time_ms",
+            "supysonic.emo.legacy_ws._server_time_ms",
             return_value=commit["payload"]["effectiveAtServerMs"],
         ):
             target.emit("message", complete, namespace="/emo")

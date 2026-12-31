@@ -8,10 +8,10 @@ import time
 import unittest
 import uuid
 
-from emosonic_player.follow import Follow
+from legacy_v2.follow import Follow
 from emosonic_player.mpv import MpvPlayer
-from emosonic_player.playback import Player
-from emosonic_player.protocol import ProtocolClient
+from legacy_v2.playback import Player
+from legacy_v2.protocol import ProtocolClient
 from emosonic_player.stream import MediaClient
 
 

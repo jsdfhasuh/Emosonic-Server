@@ -5,6 +5,8 @@ import time
 from collections import defaultdict, deque
 from typing import Callable, Deque, Dict, Mapping, Optional, Tuple
 
+from .v3_contract import COMMAND_FIELDS
+
 
 logger = logging.getLogger(__name__)
 
@@ -205,16 +207,24 @@ class StrictV2Safety:
         connection_nonce: str,
         action: str,
         payload: Optional[Mapping[str, object]] = None,
+        *,
+        rate_class: Optional[str] = None,
     ) -> Optional[int]:
+        # Only the server can classify an outstanding request. Receipts must
+        # still be bounded, even if a player keeps answering with bad data.
+        feedback = rate_class if rate_class in ("receipts", "baselines") else None
         checks = [
             (
-                "requests",
+                feedback or "requests",
                 self._limits["requests_per_connection_per_minute"],
                 60.0,
             )
         ]
+        if feedback:
+            checks.append((feedback + "_short",
+                           self._limits["controls_per_connection_per_second"], 1.0))
         playback_origin = None if payload is None else payload.get("origin")
-        if action in _CONTROL_ACTIONS or (
+        if rate_class == "local_play" or action in _CONTROL_ACTIONS or action in COMMAND_FIELDS or (
             action == "playback.update" and playback_origin == "localUser"
         ):
             checks.append(
@@ -224,7 +234,8 @@ class StrictV2Safety:
                     1.0,
                 )
             )
-        if action == "broadcast.feedback" or (
+        passive = action in ("broadcast.feedback", "device.state.report", "device.volume.report")
+        if (passive and not rate_class) or (
             action == "playback.update" and playback_origin == "passive"
         ):
             checks.append(
@@ -254,6 +265,8 @@ class StrictV2Safety:
                 "broadcast_starts_per_connection_per_minute",
             ),
         }
+        action_limits["sync.start"] = action_limits["broadcast.start"]
+        action_limits["handoff.start"] = action_limits["playback.handoff.start"]
         action_limit = action_limits.get(action)
         if action_limit is not None:
             bucket_name, limit_name = action_limit

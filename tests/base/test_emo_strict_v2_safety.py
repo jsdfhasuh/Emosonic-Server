@@ -68,7 +68,7 @@ def _exercise_oversized_transport_payload(result_queue: Queue) -> None:
         with mock.patch.object(EmoNamespace, "on_message") as on_message:
             client.emit(
                 "message",
-                {"oversized": "x" * (257 * 1024)},
+                {"oversized": "x" * (1025 * 1024)},
                 namespace="/emo",
             )
             deadline = time.monotonic() + 3
@@ -250,7 +250,7 @@ class StrictV2SafetyTestCase(unittest.TestCase):
             )
         self.assertEqual(origins, "*")
 
-    def test_actual_polling_transport_rejects_257_kib_payload(self):
+    def test_actual_polling_transport_rejects_1025_kib_payload(self):
         context = multiprocessing.get_context("spawn")
         result_queue = context.Queue()
         process = context.Process(
@@ -267,7 +267,7 @@ class StrictV2SafetyTestCase(unittest.TestCase):
         self.assertEqual(process.exitcode, 0)
         result = result_queue.get(timeout=2)
         self.assertNotIn("exception", result)
-        self.assertEqual(result["configured_limit"], 256 * 1024)
+        self.assertEqual(result["configured_limit"], 1024 * 1024)
         self.assertFalse(result["connected_after"])
         self.assertFalse(result["handler_called"])
 
@@ -354,7 +354,7 @@ class StrictV2SafetyTestCase(unittest.TestCase):
             "emo_strict_shutdown_grace_seconds": 7,
         }
         with mock.patch(
-            "supysonic.emo.ws.begin_strict_v2_shutdown"
+            "supysonic.emo.ws.begin_shutdown"
         ) as begin_shutdown:
             _drain_emo_realtime(
                 SimpleNamespace(wsgi=application),

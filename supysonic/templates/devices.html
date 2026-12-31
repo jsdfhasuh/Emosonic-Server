@@ -13,14 +13,14 @@
 <a class="nav-link active" aria-current="page" href="{{ url_for('frontend.device_index') }}"><span data-i18n-en="Devices" data-i18n-zh="设备">Devices</span></a>
 {% endblock %}
 {% block page_title %}<span data-i18n-en="Device monitor" data-i18n-zh="设备监控">Device monitor</span>{% endblock %}
-{% block page_subtitle %}<span data-i18n-en="Inspect each device’s reported playback and its active playback contexts." data-i18n-zh="查看设备上报的播放状态和关联的播放上下文。">Inspect each device’s reported playback and its active playback contexts.</span>{% endblock %}
+{% block page_subtitle %}{{ tr('Inspect player state and sync groups.', '查看设备播放状态和同步组。') }}{% endblock %}
 {% block page_actions %}
 <small>{{ tr('Last successful refresh','上次成功刷新') }} <time id="last-refresh"></time></small>
 <button type="button" class="btn" id="refresh-now">{{ tr('Refresh now','立即刷新') }}</button>
 {% endblock %}
 {% block body %}
 <div class="row row-cols-2 row-cols-xl-4 g-3 mb-3">
-  {% for id,en,zh,key in [('online','Online clients','在线客户端','onlineDevices'),('contexts','Active contexts','活跃播放上下文','activeContexts'),('playing','Devices playing','播放中的设备','playingDevices'),('recent','Devices with state records','有状态记录的设备','recentlyUpdated')] %}
+  {% for id,en,zh,key in [('online','Online clients','在线客户端','onlineDevices'),('groups','Sync groups','同步组','activeGroups'),('playing','Devices playing','播放中的设备','playingDevices'),('recent','Devices with state records','有状态记录的设备','recentlyUpdated')] %}
     <div class="col"><div class="card p-3 h-100"><small class="console-muted">{{ tr(en,zh) }}</small><strong class="fs-3 mt-2" id="summary-{{ id }}">{{ summary[key] }}</strong></div></div>
   {% endfor %}
 </div>
@@ -40,7 +40,7 @@
         <span data-i18n-en="Selected client details" data-i18n-zh="选中客户端详情">Selected client details</span>
         <div class="d-flex gap-2 flex-wrap">
           <span class="console-scope-badge scope-device" data-i18n-en="Device" data-i18n-zh="设备">Device</span>
-          <span class="console-scope-badge scope-session" data-i18n-en="Context" data-i18n-zh="播放上下文">Context</span>
+          <span class="console-scope-badge scope-session">{{ tr('Queue', '播放队列') }}</span>
         </div>
       </div>
       <div class="card-body" id="device-detail-panel">
@@ -130,7 +130,7 @@
   function updateSummary(summary) {
     devicesSummaryState = summary || {};
     document.getElementById("summary-online").textContent = summary.onlineDevices || 0;
-    document.getElementById("summary-contexts").textContent = summary.activeContexts || 0;
+    document.getElementById("summary-groups").textContent = summary.activeGroups || 0;
     document.getElementById("summary-playing").textContent = summary.playingDevices || 0;
     document.getElementById("summary-recent").textContent = summary.recentlyUpdated || 0;
     document.getElementById("last-refresh").textContent = lastSuccess.toLocaleTimeString();
@@ -154,7 +154,7 @@
       control.searchParams.set('clientId',device.clientId);
       control.searchParams.set('deviceSessionId',device.deviceSessionId);
       const canOpen = account === device.userName && device.roles.includes('player') && device.deviceSessionId;
-      const depth = device.contexts.map(c=>c.queueEntries.length).join(' / ') || '—';
+      const depth = device.queueCount ?? '—';
       const details = [device.userName,roles.join(' + '),i18nText('Queue ','队列 ')+depth].join(' · ');
       return `<tr><td><button type="button" class="btn text-start" data-device-key="${escapeHtml(key)}" aria-pressed="${key===selectedDeviceKey}">${escapeHtml(getDeviceDisplayName(device))}</button>
         <small class="d-block console-muted">${escapeHtml(device.clientId.slice(-8))}</small>
@@ -204,16 +204,16 @@
       ? `<div class="console-track-preview">${device.trackCoverUrl ? `<img class="console-cover-thumb" src="${escapeHtml(device.trackCoverUrl)}" alt="${i18nText("cover art", "封面图")}">` : ""}<div class="console-queue-preview"><div><strong>${escapeHtml(device.trackLabel)}</strong></div><small class="console-muted">${escapeHtml(device.trackId || "")}</small></div></div>`
       : `<div class="text-body-secondary">${i18nText("No current track metadata.", "暂无当前曲目元数据。")}</div>`;
 
-    const contexts = device.contexts.map((context) => `
+    const queue = `
       <section class="mb-3">
-        <code>${escapeHtml(context.playbackContextId)}</code>
+        <code>${escapeHtml(device.groupId || i18nText("Solo", "独播"))}</code>
         <ul class="console-info-list my-2">
-          <li><span>${i18nText("Authority device", "主控播放设备")}</span><code>${escapeHtml(context.authorityClientId)}</code></li>
-          <li><span>${i18nText("Queue size", "队列数量")}</span><strong>${context.queueEntries.length}</strong></li>
-          <li><span>${i18nText("Updated", "更新时间")}</span><strong>${formatTimestamp(context.updatedAt)}</strong></li>
+          <li><span>${i18nText("Role", "角色")}</span><code>${escapeHtml(device.syncRole || '—')}</code></li>
+          <li><span>${i18nText("Queue size", "队列数量")}</span><strong>${device.queueCount}</strong></li>
+          <li><span>${i18nText("Updated", "更新时间")}</span><strong>${formatTimestamp(device.lastUpdatedAt)}</strong></li>
         </ul>
-        ${renderQueueEntries(context.queueEntries, i18nText("Queue is empty.", "队列为空。"))}
-      </section>`).join("");
+        ${renderQueueEntries(device.queueEntries, i18nText("Queue is empty.", "队列为空。"))}
+      </section>`;
 
     panel.innerHTML = `
       <div class="row g-3">
@@ -269,9 +269,9 @@
         </div>
         <div class="col-lg-6">
           <div class="card h-100">
-            <div class="card-header">${i18nText("Active playback contexts", "活跃播放上下文")}</div>
+            <div class="card-header">${i18nText("Queue and sync group", "队列与同步组")}</div>
             <div class="card-body">
-              ${contexts || i18nText("No active playback context.", "暂无活跃播放上下文。")}
+              ${queue}
             </div>
           </div>
         </div>

@@ -1,3 +1,4 @@
+# Historical 2.12 test fixture. Never loaded by the daemon.
 """Strict Broadcast lifecycle, mirror execution, feedback and original-task recovery."""
 import asyncio
 import copy
@@ -7,9 +8,9 @@ import os
 from pathlib import Path
 import uuid
 
-from .config import recovery_scope
-from .errors import PlaybackError
-from .mpv import MpvError
+from emosonic_player.config import recovery_scope
+from emosonic_player.errors import PlaybackError
+from emosonic_player.mpv import MpvError
 
 
 class BroadcastError(PlaybackError):

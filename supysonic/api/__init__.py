@@ -39,6 +39,8 @@ def get_api_log_context():
 
 
 def log_api_event(level, event, **fields):
+    if request.path == "/rest/recognizeSong.view":
+        fields.pop("user", None)
     context = get_api_log_context()
     context.update(fields)
     logger.log(level, format_log_event("api", event, **context))
@@ -57,6 +59,14 @@ def api_routing(endpoint):
 @api.before_request
 def set_formatter():
     """Return a function to create the response."""
+    if request.endpoint == "api.recognize_song":
+        # request.values also parses form fields and may spool an upload to disk.
+        # Both existing auth and client preferences must use the query only.
+        request.formatter = JSONFormatter()
+        if request.method != "POST":
+            return "", 405, {"Allow": "POST"}
+        request.values = request.args
+        return
     f, callback = map(request.values.get, ("f", "callback"))
     if f == "jsonp":
         request.formatter = JSONPFormatter(callback)
@@ -252,3 +262,4 @@ from .jukebox import *
 from .radio import *
 from .unsupported import *
 from .scan import *
+from . import recognition

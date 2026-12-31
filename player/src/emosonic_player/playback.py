@@ -1,13 +1,8 @@
-"""Single authority executor shared by App controls and the local CLI.
-
-Canonical messages are observed outside the execution lock so acknowledgements
-can settle an in-flight operation. Audio executions remain strictly serialized.
-"""
+"""One mpv executor, one local queue. Socket.IO is an optional reporting/control channel."""
 import asyncio
-import copy
-from dataclasses import dataclass
+from collections import deque
+from copy import deepcopy
 import logging
-import math
 from pathlib import Path
 import tempfile
 import time
@@ -15,1040 +10,823 @@ import uuid
 import wave
 
 from .announcement import prepare_wave
-from .broadcast import Broadcast
 from .errors import PlaybackError
-from .follow import Follow
-from .handoff import Handoff
 from .mpv import MpvError
-from .protocol import ProtocolError, RateLimitedError
+from .protocol import ProtocolError
+from .queue_v3 import QueueFile, adopt, continuation, edit, empty, require
 from .volume import SpeakerVolume
-
 
 logger = logging.getLogger(__name__)
 
 
-@dataclass
-class Announcement:
-    run_id: str
-    finished: asyncio.Future
-    music_sample: dict
-    volume_override: bool = False
+def pair(d: dict) -> dict:
+    return dict(clientId=d['clientId'], deviceSessionId=d['deviceSessionId'])
+
+
+def member(g, me):
+    return next((m for m in (g or {}).get('members', []) if pair(m) == me), None)
+
+
+def group_target(g: dict) -> dict:
+    return dict(kind='group', groupId=g['groupId'], groupRev=g['groupRev'])
+
+
+def same_basis(state, basis):
+    return state and basis and all(state[k] == basis.get(k) for k in ('queueRev', 'intentRev', 'currentItemId'))
+
+
+def scope(g, me):
+    if not g:
+        return None
+    role = member(g, me)
+    return dict(groupId=g['groupId'], groupRev=g['groupRev'], leader=pair(g['leader']),
+                **({'membershipId': role['membershipId']} if role else {}))
 
 
 class Player:
+    @staticmethod
+    def session(directory, server, user, client) -> str:
+        return QueueFile(directory, server, user, client).read().get('deviceSessionId') or 'instance-'+uuid.uuid4().hex
+
     def __init__(self, wire, engine, media, state_dir=None):
         self.wire, self.engine, self.media = wire, engine, media
-        self.context = None
-        self.executed = None
-        self.applied = 0
-        self.sequence = 0
-        self.volume_sequence = 0
-        self._volume_retry_at = None
+        self.me = wire.identity
         self.volume = SpeakerVolume(state_dir)
-        self.run_id = None
+        self.storage = QueueFile(state_dir, wire.server_url, wire.username, wire.client_id)
+        saved = self.storage.read()
+        self.state = saved.get('saved', empty())
+        if self.state['currentItemId']:
+            self.state['playbackStatus'] = 'paused'
+        self.backup, self.exit = saved.get('backup'), saved.get('exit')
+        self.group = self.released = self.detached = self.run_id = self.loaded = None
+        self.revision = -1
         self.lock = asyncio.Lock()
-        self.commands = asyncio.Queue(maxsize=128)
-        self.invalidated = set()
-        # Only our retired authority contexts, for the lifetime of this socket.
-        self._closed_contexts = set()
-        self._standby_generation = None
-        self._accept_contexts = True
-        self.error = None
-        self._tasks = []
-        self.last_sample = None
-        self.last_sample_time = None
+        self.tasks = set()
+        self.cache = {}
         self.needs_engine_restart = False
-        self.announcement = None
-        self._announcement_request = None
-        self._track_id = None
-        self._track_info = None
-        self._track_retry_at = 0
-        self.follow = Follow(self, state_dir)
-        self.broadcast = Broadcast(self, state_dir)
-        self.handoff = Handoff(self, state_dir)
+        self.seq = self.selection = self.plan = 0
+        self.scheduled = self.last_sync = self.announcement = None
+        self.pending = self.applied = self.prediction = self.rate_timer = None
+        self.plan_ids = deque(maxlen=256)
+        self.actual_volume = self.muted = None
+        self._track = {}
 
-    @property
-    def _other_audio(self):
-        """A synchronized role currently owns mpv instead of our ordinary queue."""
-        return self.follow.active or self.broadcast.blocks_core or self.handoff.busy
+    def _spawn(self, coroutine):
+        task = asyncio.create_task(coroutine)
+        self.tasks.add(task)
+        task.add_done_callback(self._finished)
+        return task
 
-    async def start(self):
-        self._tasks = [asyncio.create_task(self._commands()), asyncio.create_task(self._engine_events()),
-                       asyncio.create_task(self._progress())]
+    def _finished(self, task):
+        self.tasks.discard(task)
+        if not task.cancelled() and task.exception():
+            logger.warning('speaker operation failed (%s)', type(task.exception()).__name__)
 
-    async def start_engine(self, initial_volume: float) -> None:
+    async def start_engine(self, initial_volume):
         async with self.lock:
             await self.engine.start()
-            volume = self.volume.value
-            await self.engine.set_volume(initial_volume if volume is None else volume)
+            await self.engine.set_volume(initial_volume if self.volume.value is None else self.volume.value)
+            await self.sample()
+
+    async def start(self):
+        self._spawn(self._engine_events())
+        self._spawn(self._progress())
 
     async def close(self):
-        self._accept_contexts = False
-        self._standby_generation = None
-        self._interrupt_announcement()
-        for task in self._tasks:
+        for task in self.tasks:
             task.cancel()
-        await asyncio.gather(*self._tasks, return_exceptions=True)
-        await self.handoff.reset()
-        await self.follow.close()
-        await self.broadcast.disconnected()
-        await self.engine.close()
-
-    async def _safe_stop(self, *, require_confirmation=False):
-        announcement = self._interrupt_announcement()
+        await asyncio.gather(*self.tasks, return_exceptions=True)
         try:
-            await self.engine.stop()
-            if announcement and announcement.volume_override:
-                await self.engine.set_volume(announcement.music_sample['volume'])
-        except Exception:
-            # close() terminates the owned process even after IPC loss.
+            await self.sample()
+            self.save()
+        finally:
             await self.engine.close()
-            self.needs_engine_restart = True
-            if require_confirmation:
-                raise
 
-    def _interrupt_announcement(self):
-        if self._announcement_request:
-            self._announcement_request.set()
-        announcement, self.announcement = self.announcement, None
-        if announcement and not announcement.finished.done():
-            announcement.finished.set_result('interrupted')
-        return announcement
-
-    @staticmethod
-    def _music_cursor(context):
-        return tuple((context or {}).get(k) for k in
-                     ('playbackContextId', 'epoch', 'queueRevision', 'controlVersion'))
-
-    async def _music_sample(self):
-        if self.announcement:
-            return dict(self.announcement.music_sample)
-        return await self.engine.snapshot()
-
-    async def announce_file(self, directory, name, volume=None):
-        if volume is not None and (type(volume) not in (int, float)
-                                   or not math.isfinite(volume) or not 0 <= volume <= 100):
-            raise PlaybackError('announcement volume outside 0..100')
-        if self._announcement_request or self.announcement:
-            raise PlaybackError('announcement already in progress')
-        interrupted = asyncio.Event()
-        self._announcement_request = interrupted
-        try:
-            with tempfile.TemporaryDirectory(prefix='announcement-') as folder:
-                clip = Path(folder) / 'speech.wav'
-                try:
-                    duration = await asyncio.to_thread(prepare_wave, directory, name, clip)
-                except (OSError, ValueError, EOFError, wave.Error):
-                    raise PlaybackError('invalid announcement WAV') from None
-                return await self.announce(str(clip), duration, interrupted, volume=volume)
-        finally:
-            self._announcement_request = None
-
-    async def announce(self, filename, duration, interrupted=None, *, volume=None):
-        async with self.lock:
-            if interrupted and interrupted.is_set():
-                return {'completed': False, 'reason': 'interrupted'}
-            if self.announcement:
-                raise PlaybackError('announcement already in progress')
-            if self._other_audio or self.broadcast.occupied or self.handoff.source:
-                raise PlaybackError('synchronized playback in progress')
-            if not self.wire.ready:
-                raise PlaybackError('server not connected')
-            sample = await self.engine.snapshot()
-            music_loaded = self.run_id is not None
-            if music_loaded:
-                if (sample['run_id'] != self.run_id or sample['position_ms'] is None
-                        or not self.executed or self._music_cursor(self.executed) != self._music_cursor(self.context)):
-                    raise PlaybackError('music state is changing')
-                self.executed['positionMs'] = round(sample['position_ms'])
-            cursor = self._music_cursor(self.context)
-            generation = self.wire.generation
-            speech = Announcement(uuid.uuid4().hex, asyncio.get_running_loop().create_future(),
-                                  sample, volume is not None)
-            self.announcement = speech
-            self.run_id = None
-        outcome = 'failed'
-        try:
-            async with self.lock:
-                if self.announcement is speech:
-                    await self.engine.load(filename, speech.run_id)
-                    if self.announcement is speech:
-                        if volume is not None:
-                            await self.engine.set_volume(volume)
-                        await self.engine.play()
-            async with asyncio.timeout(duration + 5):
-                outcome = await asyncio.shield(speech.finished)
-        except (TimeoutError, RuntimeError):
-            outcome = 'failed'
-        finally:
-            async with self.lock:
-                if self.announcement is speech:
-                    try:
-                        if outcome != 'eof':
-                            # mpv closes itself on a failed load/IPC timeout.
-                            # Reopen the same configured PCM before restoring music.
-                            await self.engine.close()
-                            await self.engine.start()
-                            await self.engine.set_volume(sample['volume'])
-                        elif speech.volume_override:
-                            await self.engine.set_volume(sample['volume'])
-                        if (music_loaded and self.announcement is speech and self.wire.ready
-                                and self.wire.generation == generation and self.executed
-                                and self._is_ours(self.context or {}) and self._music_cursor(self.context) == cursor):
-                            await self._load(self.executed, paused=True)
-                            if self.announcement is not speech:
-                                self.run_id = None
-                            elif not sample['paused']:
-                                await self.engine.play()
-                    except Exception:
-                        self.run_id = None
-                        self.error = 'announcement_restore_failed'
-                        await self._safe_stop()
-                        raise PlaybackError('music restore failed') from None
-                    finally:
-                        if self.announcement is speech:
-                            self.announcement = None
-                else:
-                    outcome = 'interrupted'
-        if outcome == 'interrupted':
-            return {'completed': False, 'reason': 'interrupted'}
-        if outcome != 'eof':
-            raise PlaybackError('announcement playback failed')
-        return {'completed': True}
-
-    def _is_ours(self, context):
-        return (context.get('authorityClientId') == self.wire.client_id and
-                context.get('authorityDeviceSessionId') == self.wire.device_session_id)
+    def save(self) -> str:
+        saved = self.backup['personal'] if self.backup and not self.backup.get('operationId') else self.state
+        return self.storage.write(self.wire.device_session_id, saved, self.backup, self.exit)
 
     async def reconcile(self):
-        """Restore playback and publish the speaker's volume on each new connection."""
+        self.revision = -1
+        self.report()
         generation = self.wire.generation
-        self.volume_sequence = 0
-        self._volume_retry_at = None
-        await self._reconcile_playback()
-        # A command received during recovery may already have reported the volume.
-        if not self.volume_sequence:
-            await self._refresh_volume(generation)
-
-    async def _reconcile_playback(self) -> None:
-        self._accept_contexts = True
-        self._standby_generation = None
-        await self.handoff.reset()
-        if await self.follow.reconcile():
-            async with self.lock:
-                self.last_sample = self.last_sample_time = None
-                self.sequence = 0
-                self.invalidated.clear()
-                await self._report('passive', state=self.executed['state'])
-                self.error = None
-            return
-        if await self.broadcast.recover():
-            return
+        view = await self.wire.request('device.list', {}, 'state')
         async with self.lock:
-            self.run_id = None
-            await self._safe_stop(require_confirmation=True)
-            self.last_sample = self.last_sample_time = None
-            self.applied = self.sequence = 0
-            self.invalidated.clear()
-            context, restored = await self.handoff.recovery.bind()
-            if not restored:
-                if self.handoff.recovery.borrowed(context) and self.handoff.recovery.record.get('ending'):
-                    self.context = copy.deepcopy(context)
-                    if await self._finish_borrowed_queue():
-                        return
-                await self._resume_ordinary(context)
-            self.error = None
-
-    async def _resume_ordinary(self, context):
-        self.context = copy.deepcopy(context)
-        self.executed = copy.deepcopy(context)
-        self.applied = context['controlVersion']
-        if context['state'] == 'stopped':
-            await self._report('passive', state='stopped')
-        elif context.get('queueSongIds'):
-            await self._load(context, paused=True)
-            await self._report('passive', state='paused')
-        elif getattr(self.wire, 'negotiated', {}).get('effectiveAtPlayback'):
-            await self._report('passive', state='idle')
-
-    async def _ensure_context(self, original=None):
-        generation = self.wire.generation
-        fields = {'deviceSessionId': self.wire.device_session_id, 'queueSongIds': [], 'positionMs': 0, 'state': 'idle'}
-        if original and original['queueSongIds']:
-            fields.update({k: original[k] for k in ('queueSongIds', 'currentIndex', 'positionMs', 'state')})
-        response = await self.wire.request('playback.context.ensure', fields, reply_actions={'playback.context.ensure'})
-        context = response['payload']
-        if (not self._accept_contexts or not self.wire.ready or self.wire.generation != generation
-                or not self._is_ours(context) or context['playbackContextId'] in self._closed_contexts):
-            raise PlaybackError('invalid authority context during reconciliation')
-        return context
-
-    async def _context_closed(self, context_id, generation):
-        context = self.context or {}
-        if generation != self.wire.generation or not self._accept_contexts or not self.wire.ready:
-            return
-        if context_id == context.get('playbackContextId') and self._is_ours(context):
-            self._closed_contexts.add(context_id)
-        elif context_id not in self._closed_contexts or self._standby_generation != generation:
-            return
-        # A CLI close ACK can arrive while the closed event is stopping mpv.
-        # Both callers wait for the same audio transition.
-        async with self.lock:
-            context = self.context or {}
-            if (generation != self.wire.generation or not self._accept_contexts or not self.wire.ready
-                    or context_id != context.get('playbackContextId') or not self._is_ours(context)):
-                return
-            await self._release_closed_context(generation)
-
-    async def _release_closed_context(self, generation):
-        self.context = self.executed = self.run_id = None
-        self.last_sample = self.last_sample_time = None
-        self.applied = 0
-        self._standby_generation = generation
-        self.error = 'context_closed'
-        if not self._other_audio:
-            await self._safe_stop()
-        await self._restore_standby()
-
-    async def _restore_standby(self):
-        # Called under the execution lock. A synchronized role retains its own
-        # mpv run and recovery transaction. The progress loop retries once free.
-        generation = self._standby_generation
-        if (generation != self.wire.generation or not self.wire.ready or not self._accept_contexts
-                or self._other_audio or self.broadcast.occupied or self.handoff.source
-                or self.needs_engine_restart):
-            return
-        if (not self.handoff.recovery.record and self.executed and self.executed.get('queueSongIds')
-                and self.executed['playbackContextId'] not in self._closed_contexts):
-            self._standby_generation = None
-            return
-        try:
-            context, restored = await self.handoff.recovery.bind()
-            if not restored:
-                if self.handoff.recovery.borrowed(context) and self.handoff.recovery.record.get('ending'):
-                    self.context = copy.deepcopy(context)
-                    if await self._finish_borrowed_queue():
-                        return
-                    if (self.run_id and self._music_cursor(self.executed) == self._music_cursor(context)
-                            and self.applied == context['controlVersion']):
-                        # A newer play/queue selection superseded the deferred EOF during Broadcast.
-                        self._standby_generation = None
-                        return
-                await self._resume_ordinary(context)
-        except Exception:
-            if self._standby_generation == generation and self.wire.generation == generation:
-                self.error = 'standby_recovery_failed'
-            return
-        self._standby_generation = None
-        self.error = None
+            if generation == self.wire.generation:
+                await self.membership(view)
 
     async def disconnected(self):
-        self._accept_contexts = False
-        self._standby_generation = None
-        self._volume_retry_at = None
-        self._closed_contexts.clear()
-        await self.handoff.reset()
-        await self.follow.disconnected()
-        await self.broadcast.disconnected()
-        self.run_id = None
-        self.error = 'server_disconnected'
-        await self._safe_stop()
-        while not self.commands.empty():
-            try:
-                self.commands.get_nowait()
-            except asyncio.QueueEmpty:
-                break
+        self.revision = -1
+        self.plan += 1
+        self.pending = self.prediction = None
+        async with self.lock:
+            await self._reset_rate()
 
-    async def on_event(self, message):
+    async def sample(self) -> dict:
+        if self.announcement:
+            return self.announcement['sample']
+        actual = await self.engine.snapshot()
+        if self.run_id and actual.get('run_id') == self.run_id:
+            if actual.get('position_ms') is not None:
+                self.state['positionMs'] = max(0, round(actual['position_ms']))
+            if actual.get('duration_ms') and self.state['currentIndex'] >= 0:
+                self.state['queue'][self.state['currentIndex']]['durationMs'] = round(actual['duration_ms'])
+        if actual.get('volume') is not None:
+            self.actual_volume = round(actual['volume'])
+        self.muted = actual.get('muted')
+        return actual
+
+    def snapshot(self, progress=False, command_id=None) -> dict:
+        self.seq += 1
+        s = self.state
+        data = dict(self.me, stateSeq=self.seq, sampledAtServerMs=self.wire.server_time_ms() or 0)
+        if progress:
+            data.update({k: s[k] for k in ('queueRev', 'intentRev', 'currentItemId', 'playbackStatus',
+                                            'positionMs', 'playbackRate')})
+            return data
+        data.update(deepcopy(s))
+        if self.actual_volume is not None:
+            data['volume'] = self.actual_volume
+        if self.muted is not None:
+            data['muted'] = self.muted
+        data.update(syncGroupId=None, syncRole=None)
+        if self.group:
+            m = member(self.group, self.me)
+            data.update(syncGroupId=self.group['groupId'], groupRev=self.group['groupRev'],
+                        syncRole='member' if m else 'leader')
+            if m:
+                data['membershipId'] = m['membershipId']
+        if command_id:
+            data['commandId'] = command_id
+        return data
+
+    def _send(self, action, payload, kind='event'):
+        if not self.wire.ready:
+            return
         generation = self.wire.generation
-        if await self.handoff.on_event(message):
-            return
-        if await self.follow.on_event(message):
-            return
-        if await self.broadcast.on_event(message):
-            return
-        action = message.get('action')
-        p = message.get('payload', {})
-        if action in ('queue.context.sync', 'playback.context.status', 'playback.context.ensure'):
-            context = p.get('playbackContext', p)
-            if context.get('playbackContextId') in self._closed_contexts:
-                return
-            if not self._is_ours(context):
-                if self.context and context.get('playbackContextId') == self.context['playbackContextId']:
-                    self.run_id = None
-                    self.error = 'authority_changed'
-                    self.context = copy.deepcopy(context)
-                    self.executed = None
-                    await self._safe_stop()
-                return
-            if self.context and context['playbackContextId'] == self.context['playbackContextId']:
-                if context.get('version', 0) < self.context.get('version', 0):
-                    return
-                if context.get('epoch') != self.context.get('epoch'):
-                    self.run_id = None
-                    self.executed = None
-                    self.error = 'context_epoch_changed'
-                    await self._safe_stop()
-            if self.announcement and self._music_cursor(context) != self._music_cursor(self.context):
-                await self._safe_stop()
-            self.context = copy.deepcopy(context)
-        elif action == 'playback.context.closed':
-            await self._context_closed(p['playbackContextId'], generation)
-        elif action == 'playback.control.settled':
-            version = p.get('commandControlVersion')
-            self.invalidated.add((p.get('playbackContextId'), p.get('epoch'), version))
-            if (self.context and p.get('playbackContextId') == self.context['playbackContextId']
-                    and p.get('epoch') == self.context['epoch']
-                    and version > self.applied):
-                self.run_id = None
-                self.error = 'execution_settled'
-                await self._safe_stop()
-        elif message.get('type') == 'command':
-            if action in ('player.play', 'player.pause', 'player.seek', 'player.next',
-                          'player.prev', 'queue.playItem', 'device.setVolume', 'playback.context.prepare'):
-                try:
-                    self.commands.put_nowait((self.wire.generation, copy.deepcopy(message)))
-                except asyncio.QueueFull:
-                    await self.disconnected()
-                    await self.wire.close()
 
-    async def _commands(self):
+        async def send():
+            for attempt in range(2):
+                if generation != self.wire.generation or not self.wire.ready:
+                    return
+                try:
+                    await self.wire.request(action, payload, kind)
+                    return
+                except ProtocolError as exc:
+                    if str(exc) != 'timeout' or attempt or action not in ('handoff.complete', 'sync.promoted'):
+                        logger.info('speaker %s feedback not confirmed (%s)', action, exc)
+                        return
+        self._spawn(send())
+
+    def report(self, progress=False, command_id=None, retention=None):
+        if not self.wire.ready:
+            return
+        data = self.snapshot(progress, command_id)
+        if retention:
+            data['retentionAck'] = retention
+        if self.detached and self.detached['leader'] == self.me and not progress:
+            data['detachedFrom'] = scope(self.detached, self.me)
+        self._send('device.state.report', data, 'state')
+
+    async def _progress(self):
+        count = 0
         while True:
-            generation, message = await self.commands.get()
+            await asyncio.sleep(1)
             try:
                 async with self.lock:
-                    if generation != self.wire.generation or not self.wire.ready:
+                    if self.state['playbackStatus'] != 'playing' or self.announcement:
                         continue
-                    await self._execute(message, generation)
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                self.error = 'execution_failed'
-                self.run_id = None
-                await self._safe_stop()
-
-    async def _refresh_volume(self, generation: int) -> None:
-        async with self.lock:
-            if not self.wire.ready or generation != self.wire.generation:
-                return
-            try:
-                actual = (await self._music_sample()).get('volume')
-                if type(actual) not in (int, float) or not 0 <= actual <= 100:
-                    raise PlaybackError('invalid volume sample')
+                    await self.sample()
+                    self.report(True)
+                    count += 1
+                    if count % 15 == 0 and not self.backup:
+                        self.save()
             except (MpvError, PlaybackError) as exc:
-                logger.warning('Speaker volume readback deferred: %s', exc)
-                self._volume_retry_at = time.monotonic() + 5
-                return
-        # Do not hold the audio lock while waiting for the initial confirmation.
-        await self._send_volume(round(actual), generation)
-
-    async def _send_volume(self, volume: int, generation: int) -> None:
-        if not self.wire.ready or generation != self.wire.generation:
-            return
-        self._volume_retry_at = None
-        self.volume_sequence += 1
-        seq = self.volume_sequence
-        try:
-            await self.wire.send_confirmed('device.volume.update', {
-                'deviceSessionId': self.wire.device_session_id,
-                'volume': volume, 'clientSeq': seq},
-                'device.volume.update', lambda m: (
-                    m.get('payload', {}).get('deviceSessionId') == self.wire.device_session_id and
-                    m['payload'].get('sourceClientId') == self.wire.client_id and
-                    m['payload'].get('clientSeq') == seq and
-                    m['payload'].get('volume') == volume))
-        except ProtocolError as exc:
-            if generation == self.wire.generation and seq == self.volume_sequence:
-                delay = exc.retry_after_seconds if isinstance(exc, RateLimitedError) else 5
-                self._volume_retry_at = time.monotonic() + delay
-                logger.warning('Speaker volume report deferred: %s', exc)
-
-    async def _execute(self, message, generation):
-        action, p = message['action'], message['payload']
-        if p.get('playbackContextId') in self._closed_contexts:
-            return
-        if self._other_audio and action != 'device.setVolume':
-            return
-        if action == 'playback.context.prepare':
-            await self._prepare_context(p)
-            return
-        if action == 'device.setVolume':
-            await self.engine.set_volume(p['volume'])
-            actual = (await self.engine.snapshot())['volume']
-            if actual is None or not math.isfinite(actual) or abs(actual - p['volume']) > .1:
-                raise PlaybackError('volume confirmation mismatch')
-            self.volume.remember(round(actual))
-            if self.announcement:
-                self.announcement.music_sample['volume'] = actual
-            await self._send_volume(round(actual), generation)
-            return
-        if not self.executed or not self.context or not self._is_ours(self.context):
-            raise PlaybackError('no confirmed authority')
-        if p['playbackContextId'] != self.executed['playbackContextId']:
-            raise PlaybackError('different context')
-        version = p['controlVersion']
-        key = (p['playbackContextId'], self.executed['epoch'], version)
-        if version <= self.applied or key in self.invalidated:
-            return
-        if p.get('dependsOnControlVersion', self.applied) != self.applied or version != self.applied + 1:
-            raise PlaybackError('control dependency is not committed')
-        if self._announcement_request:
-            self._announcement_request.set()
-        if self.announcement:
-            await self._safe_stop()
-        target = copy.deepcopy(self.executed)
-        if action == 'queue.playItem':
-            target.update(queueSongIds=p['queueSongIds'], currentIndex=p['queueIndex'],
-                          queueRevision=p['queueRevision'], positionMs=0, state='playing')
-        elif action in ('player.next', 'player.prev'):
-            old = target['currentIndex']
-            new = old + (1 if action == 'player.next' else -1)
-            target['currentIndex'] = max(0, min(new, len(target['queueSongIds']) - 1))
-            target['positionMs'] = 0
-            target['state'] = 'stopped' if new >= len(target['queueSongIds']) else 'playing'
-        else:
-            target['positionMs'] = p.get('positionMs', target.get('positionMs', 0))
-            if action == 'player.play':
-                target['state'] = 'playing'
-            elif action == 'player.pause':
-                target['state'] = 'paused'
-        target['controlVersion'] = version
-        previous = self.executed
-        deadline = p.get('effectiveAtServerMs')
-        error_code = 'playback_failed'
-        try:
-            if deadline is not None:
-                if (type(deadline) is not int or type(p.get('serverTimeMs')) is not int
-                        or deadline - p['serverTimeMs'] < 250):
-                    raise PlaybackError('invalid effective-at schedule')
-                delay = (deadline - self.wire.server_time_ms()) / 1000
-                if delay > 0:
-                    await asyncio.sleep(delay)
-                if p['playbackContextId'] in self._closed_contexts:
-                    return
-                if (generation != self.wire.generation or key in self.invalidated
-                        or not self.wire.ready or self._other_audio
-                        or self._music_cursor(self.executed) != self._music_cursor(previous)):
-                    raise PlaybackError('scheduled command superseded')
-                if self.wire.server_time_ms() - deadline > 1000:
-                    error_code = 'effective_at_missed'
-                    raise PlaybackError('missed effective-at deadline')
-            async with asyncio.timeout(min(30, max(.1, p['executionTimeoutMs'] / 1000))):
-                if target['state'] == 'stopped':
-                    self.run_id = None
-                    await self._safe_stop()
-                elif (not self.run_id or action in ('player.next', 'player.prev', 'queue.playItem')):
-                    await self._load(target, paused=True)
-                    if target['state'] == 'playing':
-                        if deadline is not None:
-                            late = max(0, self.wire.server_time_ms() - deadline)
-                            if late > 1000:
-                                error_code = 'effective_at_missed'
-                                raise PlaybackError('missed effective-at deadline')
-                            if late:
-                                await self.engine.seek(target['positionMs'] + late)
-                        await self.engine.play()
-                else:
-                    if action == 'player.pause':
-                        await self.engine.pause()
-                    if (action == 'player.seek' or
-                            (action in ('player.play', 'player.pause') and 'positionMs' in p)):
-                        late = (max(0, self.wire.server_time_ms() - deadline)
-                                if deadline is not None and target['state'] == 'playing' else 0)
-                        await self.engine.seek(target['positionMs'] + late)
-                    if action == 'player.play':
-                        await self.engine.play()
-                if p['playbackContextId'] in self._closed_contexts:
-                    return
-                if generation != self.wire.generation or key in self.invalidated:
-                    raise PlaybackError('execution invalidated')
-                self.executed = target
-                await self._report('remoteCommand', command_version=version,
-                                   state=target['state'])
-                if generation != self.wire.generation or key in self.invalidated:
-                    raise PlaybackError('confirmation invalidated')
-                self.applied = version
-                self.error = None
-        except Exception:
-            self.run_id = None
-            await self._safe_stop()
-            self.executed = previous
-            if (generation == self.wire.generation and self.wire.ready and key not in self.invalidated
-                    and p['playbackContextId'] not in self._closed_contexts):
-                try:
-                    await self._report('remoteCommand', command_version=version,
-                                       state='paused' if previous.get('queueSongIds') else 'idle',
-                                       failed=True, error_code=error_code)
-                except Exception:
-                    pass
-            raise
-
-    async def _prepare_context(self, payload):
-        # Core idle-context initialization is NOT Handoff playback.prepare.
-        context = self.context
-        if (not context or not self._is_ours(context) or
-                payload['playbackContextId'] != context['playbackContextId'] or
-                payload['controlVersion'] != context['controlVersion']):
-            raise PlaybackError('prepare context/version mismatch')
-        try:
-            if not context.get('queueSongIds'):
-                queue = payload.get('initialQueueSongIds', [])
-                if not queue or len(queue) != len(set(queue)):
-                    raise PlaybackError('valid initial queue required')
-                await self._sync_queue(queue, payload['currentIndex'], payload.get('positionMs', 0))
-                # Canonical queue initialization automatically settles Core prepare.
-                # Do not start audio until a subsequent routed player command.
-            else:
-                await self.wire.send_confirmed('playback.context.prepared', {
-                    'playbackContextId': context['playbackContextId'],
-                    'deviceSessionId': self.wire.device_session_id,
-                    'intentId': payload['intentId'], 'ready': True},
-                    'playback.context.prepared', lambda m: (
-                        m.get('payload', {}).get('intentId') == payload['intentId']))
-        except Exception:
-            await self._safe_stop()
-            await self.wire.send_confirmed('playback.context.prepared', {
-                'playbackContextId': context['playbackContextId'],
-                'deviceSessionId': self.wire.device_session_id,
-                'intentId': payload['intentId'], 'ready': False,
-                'errorCode': 'queue_required' if not payload.get('initialQueueSongIds') else 'restore_failed'}, 'playback.context.prepared',
-                lambda m: m.get('payload', {}).get('intentId') == payload['intentId'])
-            raise
-
-    async def _load(self, context, paused):
-        if context['playbackContextId'] in self._closed_contexts:
-            raise PlaybackError('playback context closed')
-        queue = context['queueSongIds']
-        index = context['currentIndex']
-        run = uuid.uuid4().hex
-        self.run_id = None
-        await self.engine.load(self.media.stream_url(queue[index]), run,
-                               position_ms=context.get('positionMs', 0))
-        if context['playbackContextId'] in self._closed_contexts:
-            raise PlaybackError('playback context closed')
-        self.run_id = run
-        if not paused:
-            await self.engine.play()
-
-    async def _sample_feedback(self, origin, state=None, failed=False, *, periodic=False):
-        context = self.executed
-        if not context or context['playbackContextId'] in self._closed_contexts:
-            raise PlaybackError('missing execution context')
-        generation = self.wire.generation
-        try:
-            sample = await self.engine.snapshot()
-            if periodic and (context is not self.executed or not self.run_id
-                    or sample['run_id'] != self.run_id or sample['position_ms'] is None
-                    or generation != self.wire.generation or not self._accept_contexts
-                    or not self.wire.ready or context['playbackContextId'] in self._closed_contexts):
-                return
-            self.last_sample = sample
-            self.last_sample_time = self.wire.server_time_ms()
-            sampled = sample.get('position_sampled_monotonic')
-            if sampled is not None:
-                elapsed = asyncio.get_running_loop().time() - sampled
-                self.last_sample_time -= max(0, round(elapsed * 1000))
-        except Exception:
-            if periodic and self.run_id and self.engine.eof_run_id == self.run_id:
-                # The engine event loop consumes this EOF and advances the queue.
-                return
-            if not failed and state != 'stopped':
-                raise
-            sample = self.last_sample or {'position_ms': context.get('positionMs', 0), 'paused': True, 'buffering': False}
-        self.sequence += 1
-        state = state or ('paused' if sample['paused'] or sample['buffering'] else 'playing')
-        position = sample.get('position_ms')
-        if position is None:
-            if state == 'playing':
-                raise PlaybackError('no actual position sample')
-            position = context.get('positionMs', 0)
-        payload = {'playbackContextId': context['playbackContextId'],
-                   'deviceSessionId': self.wire.device_session_id, 'origin': origin,
-                   'state': state, 'positionMs': round(position) if state != 'idle' else 0,
-                   'positionSampledAtServerMs': self.last_sample_time or self.wire.server_time_ms(),
-                   'playbackRate': sample.get('speed') or 1.0, 'clientSeq': self.sequence,
-                   'appliedControlVersion': self.applied}
-        if state == 'stopped' and context.get('state') == 'stopped' and self.run_id is None:
-            # An unloaded mpv has no playhead or rate for the selected song.
-            payload.update(positionMs=context['positionMs'], playbackRate=context.get('playbackRate', 1.0))
-        if state != 'idle':
-            payload['trackId'] = context['queueSongIds'][context['currentIndex']]
-        if periodic:
-            # The local cursor stays valid even when a progress sample cannot be delivered.
-            context.update(state=state, positionMs=payload['positionMs'])
-        return payload
-
-    async def _send_feedback(self, payload):
-        def matches(message):
-            proof = message.get('payload', {})
-            if any(proof.get(key) != payload[key] for key in ('playbackContextId', 'deviceSessionId', 'clientSeq')):
-                return False
-            if payload.get('executionStatus') == 'failed':
-                return (proof.get('commandControlVersion') == payload['commandControlVersion']
-                        and proof.get('executionStatus') == 'failed')
-            return proof.get('appliedControlVersion') == payload['appliedControlVersion']
-
-        return await self.wire.send_confirmed('playback.update', payload, 'playback.update', matches)
-
-    async def _report_progress(self):
-        async with self.lock:
-            if not self.run_id or not self.wire.ready or self.announcement or self._other_audio:
-                return
-            payload = await self._sample_feedback('passive', periodic=True)
-        # The immutable sample has its own sequence. A late reply cannot change the player.
-        if payload is not None:
-            await self._send_feedback(payload)
-
-    async def _report(self, origin, command_version=None, state=None, failed=False,
-                      error_code='playback_failed'):
-        context = self.executed
-        generation = self.wire.generation
-        payload = await self._sample_feedback(origin, state, failed)
-        if origin == 'remoteCommand':
-            payload.update(executionStatus='failed' if failed else 'committed',
-                           commandControlVersion=command_version,
-                           appliedControlVersion=self.applied if failed else command_version)
-            if failed:
-                payload['errorCode'] = error_code
-        confirmation = await self._send_feedback(payload)
-        proof = confirmation['payload']
-        # The confirmation continues the SAME audio run. Do not replace run_id.
-        # Fetch canonical cursors; concurrent later accepted controls may be ahead
-        # of this applied cursor and must not replace the executed snapshot.
-        response = await self.wire.request('playback.context.status',
-            {'playbackContextId': context['playbackContextId']}, type='state',
-            reply_actions={'playback.context.status'})
-        canonical = response['payload']['playbackContext']
-        if (not self._accept_contexts or not self.wire.ready or generation != self.wire.generation
-                or context['playbackContextId'] in self._closed_contexts
-                or not self._is_ours(canonical) or canonical['epoch'] != context['epoch']):
-            raise PlaybackError('confirmation authority changed')
-        self.context = copy.deepcopy(canonical)
-        if failed:
-            self.applied = proof['appliedControlVersion']
-            self.executed = copy.deepcopy(canonical)
-        elif canonical['controlVersion'] == payload['appliedControlVersion']:
-            self.executed.update(copy.deepcopy(canonical))
-        self.executed.update(positionMs=proof['positionMs'], state=proof['state'])
-
+                logger.warning('speaker progress unavailable (%s)', type(exc).__name__)
 
     async def _engine_events(self):
         while True:
             event = await self.engine.events.get()
-            try:
-                async with self.lock:
-                    speech = self.announcement
-                    if speech and (event.run_id == speech.run_id or
-                                   (event.kind == 'disconnected' and event.run_id is None and
-                                    event.process_generation == getattr(self.engine, 'process_generation', -1))):
-                        if not speech.finished.done():
-                            speech.finished.set_result(event.kind)
-                        continue
-                    if (event.kind == 'disconnected' and self.run_id is None and
-                            event.process_generation == getattr(self.engine, 'process_generation', -1)):
-                        self.needs_engine_restart = True
-                        self.error = 'audio_unavailable'
-                        await self._safe_stop()
-                        continue
-                    if event.run_id != self.run_id or not self.run_id:
-                        continue
-                    if self._other_audio:
-                        if (event.kind == 'eof' and self.follow.active and self.follow.restored
-                                and self.follow.phase == 'release_pending'):
-                            # The original track may finish while the stop ACK is
-                            # missing. Keep its exact run until writes are allowed.
-                            self.follow.pending_eof = event, self._music_cursor(self.executed)
-                            recovery = self.handoff.recovery
-                            if (recovery.borrowed(self.executed)
-                                    and self.executed['currentIndex'] + 1 == len(self.executed['queueSongIds'])):
-                                recovery.save(dict(recovery.record, ending=self._borrowed_selection(self.executed)))
-                        continue
-                    if event.kind != 'eof':
-                        self.needs_engine_restart = True
-                        self.error = 'audio_unavailable'
-                        self.run_id = None
-                        await self._safe_stop()
-                        if self.wire.ready and self.executed:
-                            await self._report('passive', state='stopped')
-                        continue
-                    self.run_id = None  # consume once, including duplicate song IDs
-                    if (not self.wire.ready or not self.context or self.context['controlVersion'] != self.applied
-                            or self.context['playbackContextId'] in self._closed_contexts):
-                        continue
-                    queue = self.executed['queueSongIds']
-                    next_index = self.executed['currentIndex'] + 1
-                    if next_index == len(queue):
-                        if self.handoff.recovery.borrowed(self.executed):
-                            recovery = self.handoff.recovery
-                            recovery.save(dict(recovery.record, ending=self._borrowed_selection(self.executed)))
-                            await self._finish_borrowed_queue()
-                        else:
-                            await self._report_natural_end()
-                        continue
-                    await self._sync_queue(queue, next_index)
-                    await self._load(self.executed, paused=False)
-                    await self._report('passive', state='playing')
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                self.error = 'queue_advance_failed'
-                await self._safe_stop()
-
-    async def _report_natural_end(self) -> None:
-        # mpv may still expose the last audible position, or none at all, after EOF.
-        self.executed.update(state='stopped', positionMs=0)
-        await self._report('passive', state='stopped')
-
-    @staticmethod
-    def _borrowed_selection(context):
-        return [context[key] for key in ('epoch', 'controlVersion', 'queueRevision', 'currentIndex')]
-
-    async def _finish_borrowed_queue(self):
-        """End only the queue occurrence whose native run reached its final EOF. Called under lock."""
-        recovery, context = self.handoff.recovery, self.context
-        if not recovery.borrowed(context) or not self.wire.ready:
-            return False
-        ending = recovery.record.get('ending')
-        if ending != self._borrowed_selection(context):
-            if ending:
-                record = dict(recovery.record)
-                del record['ending']
-                recovery.save(record)
-            return False
-        generation = self.wire.generation
-        context_id = context['playbackContextId']
-        if self.broadcast.is_source(context_id):
-            # Closing a source is forbidden while the group owns it. Report the terminal
-            # fact now, then let the standby loop recheck the exact selection after stop.
-            self._standby_generation = generation
-            self.executed = copy.deepcopy(context)
-            self.applied = context['controlVersion']
-            await self._report_natural_end()
-            return True
-        try:
-            await self.wire.request('playback.context.close', {
-                'playbackContextId': context_id, 'expectedEpoch': context['epoch'], 'baseVersion': context['version']})
-        except ProtocolError:
-            # An update may have advanced the version, or the close ACK may have been lost.
-            if self.wire.ready and self.wire.generation == generation:
-                self._standby_generation = generation
-            return True
-        if (self.wire.ready and self.wire.generation == generation and self.context
-                and self.context['playbackContextId'] == context_id):
-            self._closed_contexts.add(context_id)
-            await self._release_closed_context(generation)
-        return True
-
-    async def _sync_queue(self, queue, index, position_ms=0):
-        context = copy.deepcopy(self.context)
-        expected_revision = context['queueRevision'] + 1
-        payload = {
-            'playbackContextId': context['playbackContextId'],
-            'deviceSessionId': self.wire.device_session_id,
-            'queueSongIds': queue, 'currentIndex': index, 'positionMs': position_ms,
-            'positionSampledAtServerMs': self.wire.server_time_ms(),
-            'baseQueueRevision': context['queueRevision'],
-            'baseControlVersion': context['controlVersion']}
-        result = await self.wire.send_confirmed('queue.context.sync', payload,
-            'queue.context.sync', lambda m: (
-                m.get('payload', {}).get('playbackContextId') == context['playbackContextId'] and
-                m['payload'].get('queueRevision') == expected_revision and
-                m['payload'].get('queueSongIds') == queue and
-                m['payload'].get('currentIndex') == index), type='state')
-        canonical = result['payload']
-        if (context['playbackContextId'] in self._closed_contexts or not self._is_ours(canonical)
-                or canonical['epoch'] != context['epoch']):
-            raise PlaybackError('queue authority changed')
-        self.context = copy.deepcopy(canonical)
-        self.executed = copy.deepcopy(canonical)
-        self.applied = canonical['controlVersion']
-
-
-    async def _progress(self):
-        while True:
-            await asyncio.sleep(1 if (self.executed or {}).get('state') == 'playing' else 2)
-            if (self._volume_retry_at is not None and time.monotonic() >= self._volume_retry_at
-                    and self.wire.ready and not self.lock.locked()):
-                await self._refresh_volume(self.wire.generation)
-            if self._standby_generation is not None and not self.lock.locked():
-                async with self.lock:
-                    await self._restore_standby()
-            if self.lock.locked() or not self.run_id or not self.wire.ready or self._other_audio:
-                continue
-            run, generation, applied = self.run_id, self.wire.generation, self.applied
-            try:
-                await self._report_progress()
-            except asyncio.CancelledError:
-                raise
-            except RateLimitedError as exc:
-                logger.warning('Progress report rate limited, retrying after %.2fs',
-                               exc.retry_after_seconds)
-                await asyncio.sleep(exc.retry_after_seconds)
-            except Exception as exc:
-                # A control can legitimately advance the version of a passive sample in flight.
-                if isinstance(exc, ProtocolError) and str(exc) in {
-                        'conflict', 'canonical_timeout', 'request_timeout', 'send_failed',
-                        'not_connected', 'connection_lost', 'server_error', 'internal_error'}:
-                    logger.warning('Progress report deferred: %s', exc)
+            async with self.lock:
+                if event.process_generation != self.engine.process_generation:
                     continue
+                if self.announcement and self.announcement['id'] == event.run_id:
+                    done = self.announcement['done']
+                    if not done.done():
+                        done.set_result(event.kind)
+                    continue
+                if event.kind == 'disconnected':
+                    self.needs_engine_restart = True
+                if not self.run_id or event.run_id != self.run_id:
+                    continue
+                self.loaded = self.run_id = None
+                try:
+                    if event.kind == 'eof' and self.state['playbackStatus'] == 'playing':
+                        await self.apply('playback.next', {}, natural=True)
+                        continue
+                except (PlaybackError, MpvError, ValueError):
+                    logger.warning('speaker could not advance')
+                self.state['playbackStatus'] = 'stopped'
+                self.report()
+
+    async def _load(self, state, guard, *, prepare=False, seek=False):
+        guard()
+        await self._reset_rate()
+        item_id = state['currentItemId']
+        if not item_id:
+            if self.run_id:
+                await self.engine.stop()
+            self.loaded = self.run_id = None
+            return
+        if self.loaded != item_id or not self.run_id:
+            song_id = state['queue'][state['currentIndex']]['songId']
+            run = uuid.uuid4().hex
+            self.loaded = self.run_id = None
+            await self.engine.load(self.media.stream_url(song_id), run, state['positionMs'])
+            self.loaded, self.run_id = item_id, run
+        elif seek:
+            await self.engine.seek(state['positionMs'])
+        guard()
+        await self.engine.set_speed(state['playbackRate'])
+        if prepare:
+            return
+        guard()
+        sample = await self.engine.snapshot()
+        guard()
+        if state['playbackStatus'] == 'playing':
+            if sample.get('paused') is not False:
+                await self.engine.play()
+        elif not sample.get('paused'):
+            await self.engine.pause()
+
+    async def _interrupt(self):
+        if self.announcement:
+            speech, self.announcement = self.announcement, None
+            if not speech['done'].done():
+                speech['done'].set_result('interrupted')
+            await self.engine.stop()
+            if speech['sample'].get('volume') is not None:
+                await self.engine.set_volume(speech['sample']['volume'])
+
+    async def apply(self, action, p, guard=lambda: None, *, natural=False):
+        guard()
+        if action == 'device.volume.set':
+            if 'volume' in p:
+                require(type(p['volume']) is int and 0 <= p['volume'] <= 100, 'bad_request')
+                await self.engine.set_volume(p['volume'])
+                self.volume.remember(p['volume'])
+            if 'muted' in p:
+                await self.engine.set_mute(p['muted'])
+            await self.sample()
+            if self.actual_volume is not None:
+                self._send('device.volume.report', dict(self.me, volume=self.actual_volume,
+                    **({'muted': self.muted} if self.muted is not None else {})), 'state')
+            return
+        await self._interrupt()
+        if not natural:
+            await self.sample()
+        guard()
+        old = self.state
+        next_state = edit(old, action, p, natural)
+        if (natural or old['currentItemId'] != next_state['currentItemId']
+                or action in ('queue.playItem', 'playback.play', 'playback.pause', 'playback.seek')):
+            if self.run_id or next_state['playbackStatus'] == 'playing':
+                await self._load(next_state, guard, seek=action in ('queue.playItem', 'playback.seek'))
+        elif action == 'playback.setRate' and self.run_id:
+            await self.engine.set_speed(next_state['playbackRate'])
+        self.state = next_state
+        needs_report = True
+        try:
+            result = self.save()
+            if action == 'queue.clear' and p['mode'] == 'all':
+                require(result in ('written', 'equivalent'), 'storage_failed')
+            # Successful remote commands already return the full snapshot.
+            # Local actions and detached leaders still need separate evidence.
+            needs_report = not p.get('commandId') or (self.detached and self.detached['leader'] == self.me)
+        finally:
+            if needs_report:
+                self.report(command_id=p.get('commandId'))
+
+    async def _project(self, source, received):
+        for _ in range(len(source['queue'])+1):
+            now = self.wire.server_time_ms()
+            elapsed = now-source['sampledAtServerMs'] if now is not None else (time.monotonic()-received)*1000
+            try:
+                return continuation(source, elapsed)
+            except PlaybackError as exc:
+                if str(exc) != 'duration_missing':
+                    raise
+                duration = source.get('durationMs')
+                if duration:
+                    source['queue'][source['currentIndex']]['durationMs'] = duration
+                missing = next((item for item in source['queue'][source['currentIndex']:]+source['queue'][:source['currentIndex']]
+                                if not item.get('durationMs')), None)
+                require(missing, 'prepare_failed')
+                song = (await self.media.get('getSong', id=missing['songId']))['song']
+                require(song.get('id') == missing['songId'] and song.get('duration'), 'prepare_failed')
+                missing['durationMs'] = round(song['duration']*1000)
+        raise PlaybackError('prepare_failed')
+
+    async def _handoff(self, p, received, guard):
+        playing = False
+        old = deepcopy(self.state)
+        ident = dict(handoffId=p['handoffId'])
+
+        def valid():
+            guard()
+            require(pair(p['target']) == self.me and p.get('targetGroup') == scope(self.group, self.me)
+                    and (self.state['queueRev'], self.state['intentRev']) ==
+                    (p['targetQueueRev'], p['targetIntentRev']) and not p.get('offerId'))
+            require(time.monotonic()-received <= 8, 'timeout')
+
+        try:
+            valid()
+            await self._interrupt()
+            await self.sample()
+            old = deepcopy(self.state)
+            source = deepcopy(p['snapshot'])
+            for _ in range(len(source['queue'])+1):
+                next_state = await self._project(source, received)
+                valid()
+                await self._load(next_state, valid, prepare=True)
+                actual = await self.engine.snapshot()
+                latest = await self._project(source, received)
+                if self.loaded != latest['currentItemId']:
+                    continue
+                latest['playbackStatus'] = 'playing'
+                seek = abs((actual.get('position_ms') or 0)-latest['positionMs']) > 150
+                await self._load(latest, valid, seek=seek)
+                playing = True
+                actual = await self.engine.snapshot()
+                require(actual.get('run_id') == self.run_id and actual.get('paused') is False
+                        and not actual.get('buffering') and actual.get('position_ms') is not None,
+                        'prepare_failed')
+                # A disconnect after mpv started must not discard local playback.
+                latest['positionMs'] = round(actual['position_ms'])
+                self.state = adopt(old, latest)
+                self.detached, self.group = self.group, None
+                self.plan += 1
+                if self.backup:
+                    self.backup['operationId'] = p['handoffId']
+                saved = self.save()
+                require(saved in ('written', 'equivalent'), 'storage_failed')
+                return dict(ident, success=True, playing=True, saveResult=saved,
+                            itemId=self.state['currentItemId'], positionMs=self.state['positionMs'],
+                            snapshot=self.snapshot())
+            raise PlaybackError('prepare_failed')
+        except (RuntimeError, ValueError, KeyError, TimeoutError) as exc:
+            if not playing and self.loaded != old['currentItemId'] and self.state['intentRev'] == old['intentRev']:
+                try:
+                    await self.engine.start()
+                    await self._load(old, lambda: None)
+                except MpvError:
+                    self.needs_engine_restart = True
+            return dict(ident, success=False, playing=playing,
+                        saveResult='failed' if playing else 'skipped',
+                        code='storage_failed' if str(exc) == 'storage_failed' else 'prepare_failed')
+
+    async def _prepare(self, p, guard):
+        identity = dict(groupId=p['groupId'], membershipId=p['membershipId'])
+        original = self.backup
+        try:
+            guard()
+            await self.sample()
+            self.backup = dict(identity, personal=original['personal'] if original else deepcopy(self.state))
+            require(self.save() != 'skipped', 'storage_failed')
+            next_state = adopt(self.state, p['snapshot'])
+            next_state['playbackStatus'] = 'paused'
+            await self._load(next_state, guard, seek=True)
+            guard()
+            self.state = next_state
+            return dict(identity, success=True)
+        except (RuntimeError, ValueError, KeyError):
+            self.backup = original
+            try:
+                self.save()
+            except PlaybackError:
+                logger.warning('could not persist the previous personal queue')
+            if self.loaded != self.state['currentItemId']:
+                try:
+                    await self.engine.start()
+                    await self._load(self.state, lambda: None)
+                except MpvError:
+                    self.needs_engine_restart = True
+            return dict(identity, success=False, code='prepare_failed')
+
+    async def _restore(self):
+        personal = adopt(self.state, self.backup['personal'])
+        personal['playbackStatus'] = 'paused' if personal['currentItemId'] else 'idle'
+        self.plan += 1
+        await self.engine.stop()
+        self.run_id = self.loaded = None
+        self.storage.write(self.wire.device_session_id, personal, None, self.exit)
+        self.state, self.backup, self.group = personal, None, None
+        self.report()
+
+    async def membership(self, view):
+        if (not view.get('complete') or 'pending' not in view or 'retentions' not in view
+                or view['revision'] < self.revision):
+            return
+        self.revision = view['revision']
+        g = next((g for g in view['groups'] if g['leader'] == self.me or member(g, self.me)), None)
+        m = member(g, self.me)
+        if self.exit:
+            if m and self.exit['membershipId'] == m['membershipId'] and self.exit['groupId'] == g['groupId']:
+                self._send('sync.leave', dict(commandId=uuid.uuid4().hex, target=group_target(g), member=m), 'command')
+                return
+            self.exit = None
+            self.save()
+        if g and self.detached and group_target(g) == group_target(self.detached):
+            return
+        self.detached = None
+        previous, self.group = self.group, g
+        if previous != g:
+            self.plan += 1
+            self.pending = self.applied = self.prediction = None
+            await self._reset_rate()
+        if previous and not g:
+            self.released = previous
+        if not previous and g and not m:
+            self.state['intentRev'] += 1
+        keep = next((k for k in view['retentions'] if k['clientId'] == self.me['clientId']), None)
+        b = self.backup
+        if keep and (not b or all(b.get(k) == keep[k] for k in ('groupId', 'membershipId', 'operationId'))):
+            if b:
+                self.storage.write(self.wire.device_session_id, self.state, None, self.exit)
+                self.backup = None
+            self.report(retention=keep)
+        elif b and not {b.get('operationId'), b['membershipId']}.intersection(view['pending']):
+            if m and m['membershipId'] == b['membershipId']:
+                if b.pop('operationId', None):
+                    self.save()
+            elif not g:
+                await self._restore()
+        if previous != self.group:
+            self.report()
+
+    async def _reset_rate(self):
+        if self.rate_timer:
+            self.rate_timer.cancel()
+            self.rate_timer = None
+            if self.run_id and not self.announcement:
+                await self.engine.set_speed(self.state['playbackRate'])
+
+    async def _correct(self, error):
+        await self._reset_rate()
+        if abs(error) <= 50 or not self.run_id or self.announcement:
+            return
+        delta = (0.02 if abs(error) <= 120 else 0.04) * (1 if error > 0 else -1)
+        await self.engine.set_speed(self.state['playbackRate'] + delta)
+        run_id = self.run_id
+
+        async def restore():
+            await asyncio.sleep(min(4, abs(error/delta)/1000))
+            async with self.lock:
+                if self.rate_timer is asyncio.current_task():
+                    self.rate_timer = None
+                    if run_id == self.run_id and not self.announcement:
+                        await self.engine.set_speed(self.state['playbackRate'])
+        self.rate_timer = self._spawn(restore())
+
+    def _cancel(self, p):
+        if not self.group or not p.get('planId'):
+            return
+        if any(p.get(k) != v for k, v in scope(self.group, self.me).items()):
+            return
+        self.plan_ids.append(p['planId'])
+        if self.pending and self.pending.get('planId') == p['planId']:
+            self.plan += 1
+            self.pending = None
+        if self.prediction and self.prediction['planId'] == p['planId']:
+            self.prediction = None
+
+    async def _wait_for_sync(self, effective_at_ms):
+        now = self.wire.server_time_ms()
+        if now is None or effective_at_ms <= now:
+            return
+        # asyncio can wake a timer one clock tick early. Keep the original
+        # deadline so a new clock sample cannot postpone an existing plan.
+        deadline = time.monotonic() + (effective_at_ms - now) / 1000
+        while (remaining := deadline - time.monotonic()) > 0:
+            await asyncio.sleep(remaining)
+
+    def _sync(self, p):
+        if (not self.backup or self.backup.get('operationId') or not self.group or
+                self.backup['membershipId'] != p['membershipId'] or
+                any(self.group[k] != p[k] for k in ('groupId', 'groupRev', 'leader'))):
+            return
+        s = p['snapshot']
+        previous = self.last_sync
+        key = tuple(p[k] for k in ('groupId', 'membershipId', 'leader'))
+        prior = previous[1] if previous and previous[0] == key else None
+        if p.get('planId'):
+            if (p['planId'] in self.plan_ids or not same_basis(prior, p.get('basis')) or 'queue' not in s):
+                return
+            self.plan_ids.append(p['planId'])
+        elif prior and (prior['stateSeq'] >= s['stateSeq'] or prior['intentRev'] > s['intentRev']):
+            return
+        elif (self.prediction and same_basis(s, self.prediction['basis'])
+              and s['sampledAtServerMs'] < self.prediction['effectiveAtServerMs']):
+            return
+        if 'queue' not in s:
+            if not previous or previous[0] != key or any(
+                    previous[1][field] != s[field] for field in ('queueRev', 'intentRev', 'currentItemId')):
+                return
+            s = {**previous[1], **s}
+        baseline = (s['intentRev'], s['queueRev'], s['currentItemId'], s['playbackStatus'])
+        if not p.get('planId'):
+            self.last_sync = (key, s, baseline)
+            self.prediction = None
+            if self.pending and self.scheduled and not self.scheduled.done() and (
+                    same_basis(s, self.pending['basis']) if self.pending.get('planId')
+                    else self.pending.get('baseline') == baseline):
+                return
+        self.pending = dict(p, baseline=baseline)
+        self.plan += 1
+        plan, generation = self.plan, self.wire.generation
+
+        def valid():
+            require(self.plan == plan and generation == self.wire.generation and self.backup
+                    and not self.backup.get('operationId') and self.group and
+                    all(self.group[k] == p[k] for k in ('groupId', 'groupRev', 'leader'))
+                    and self.backup['membershipId'] == p['membershipId'])
+
+        async def run():
+            await self._wait_for_sync(p['effectiveAtServerMs'])
+            async with self.lock:
+                if self.plan != plan or generation != self.wire.generation:
+                    return
+                self.pending = None
+                valid()
+                if p.get('planId') and not same_basis(self.last_sync[1], p['basis']):
+                    return
+                snapshot = s if p.get('planId') else self.last_sync[1]
+                await self.sample()
+                state = adopt(self.state, snapshot)
+                if state['playbackStatus'] == 'playing':
+                    now = self.wire.server_time_ms()
+                    if now is not None:
+                        state['positionMs'] += max(0, round((now-snapshot['sampledAtServerMs'])*state['playbackRate']))
+                    duration = snapshot.get('durationMs') or state['queue'][state['currentIndex']].get('durationMs')
+                    if duration and state['positionMs'] >= duration:
+                        return
+                else:
+                    state['playbackStatus'] = 'paused' if state['currentItemId'] else 'idle'
+                error = state['positionMs']-self.state['positionMs']
+                if (self.applied == (key, baseline) and self.loaded == state['currentItemId'] and
+                        self.state['playbackStatus'] == state['playbackStatus'] and
+                        self.state['playbackRate'] == state['playbackRate']):
+                    state['intentRev'] = self.state['intentRev']
+                    if abs(error) <= 250:
+                        if state['playbackStatus'] == 'playing':
+                            await self._correct(error)
+                        return
+                await self._load(state, valid, seek=abs(error) > 50)
+                valid()
+                self.state = state
+                self.applied = (key, baseline)
+                if p.get('planId'):
+                    self.prediction = p
+                self.report()
+        self.scheduled = self._spawn(run())
+
+    async def on_event(self, message):
+        action, p, gen = message['action'], message['payload'], self.wire.generation
+        if action == 'sync.plan.cancel':
+            self._cancel(p)
+            return
+        if action in ('device.list.changed', 'device.state.request', 'sync.state.push'):
+            async def update():
                 async with self.lock:
-                    if ((run, generation, applied) == (self.run_id, self.wire.generation, self.applied)
-                            and not self.announcement and not self._other_audio):
-                        self.error = 'state_confirmation_failed'
-                        self.run_id = None
-                        await self._safe_stop()
+                    if gen == self.wire.generation:
+                        if action == 'device.list.changed':
+                            await self.membership(p)
+                        elif action == 'sync.state.push':
+                            self._sync(p)
+                        else:
+                            await self.sample()
+                            self.report()
+            self._spawn(update())
+            return
+        if message['type'] != 'command':
+            return
+        now, selection = time.monotonic(), self.selection
+        source = p.get('source', {})
+        key = (gen, action, source.get('clientId'), source.get('deviceSessionId'),
+               p.get('handoffId') or p.get('operationId') or p.get('membershipId') or p.get('commandId'))
+        self.cache = {k: entry for k, entry in self.cache.items() if now-entry[0] < 120}
+        if key not in self.cache:
+            self.cache[key] = (now, self._spawn(self._execute(action, p, gen, now, selection)))
+        task = self.cache[key][1]
+
+        async def answer():
+            name, result = await task
+            if gen == self.wire.generation:
+                self._send(name, result)
+                if name == 'handoff.complete':
+                    self.report()
+        self._spawn(answer())
+
+    async def _execute(self, action, p, gen, received, selection):
+        token = None
+        if (p.get('planId') and p['planId'] not in self.plan_ids and self.group and
+                self.group['leader'] == self.me and group_target(self.group) == p.get('target')):
+            self.plan_ids.append(p['planId'])
+            self.plan += 1
+            token, self.pending = self.plan, p
+            await self._wait_for_sync(p['effectiveAtServerMs'])
+
+        def guard():
+            require(gen == self.wire.generation and selection == self.selection)
+            if p.get('planId'):
+                require(self.plan == token and same_basis(self.state, p.get('basis')), 'superseded')
+
+        async with self.lock:
+            if action == 'handoff.play':
+                return 'handoff.complete', await self._handoff(p, received, guard)
+            if action == 'sync.prepare':
+                return 'sync.ready', await self._prepare(p, guard)
+            if action == 'sync.promote':
+                result = {k: p[k] for k in ('operationId', 'membershipId', 'groupId')}
+                try:
+                    guard()
+                    require(self.backup and self.group and self.backup['membershipId'] == p['membershipId']
+                            and all(self.group[k] == p[k] for k in ('groupId', 'groupRev', 'leader'))
+                            and self.state['currentItemId'] == p['snapshot']['currentItemId']
+                            and self.state['playbackStatus'] ==
+                            ('playing' if p['snapshot']['playbackStatus'] == 'playing' else 'paused'))
+                    await self.sample()
+                    guard()
+                    self.backup['operationId'] = p['operationId']
+                    self.state['intentRev'] += 1
+                    result['saveResult'] = self.save()
+                    require(result['saveResult'] != 'skipped')
+                    result.update(success=True, snapshot=self.snapshot())
+                except RuntimeError:
+                    result.update(success=False, saveResult='failed', code='prepare_failed')
+                return 'sync.promoted', result
+
+            def valid():
+                guard()
+                target = p['target']
+                if action == 'playback.pause' and 'offerId' in p:
+                    require(not self.group and self.state['playbackStatus'] == 'playing'
+                            and all(p[k] == self.state[k] for k in ('queueRev', 'intentRev', 'currentItemId')))
+                if action == 'handoff.release':
+                    group = self.group or (p.get('sourceGroup') and self.released)
+                    require(pair(target) == self.me and
+                            (not group and not p.get('sourceGroup') or group and group['leader'] == self.me and
+                             all(group[k] == p['sourceGroup'][k] for k in ('groupId', 'groupRev'))) and
+                            self.state['queueRev'] == p['queueRev'] and self.state['intentRev'] == p['intentRev'])
+                elif action == 'device.volume.set':
+                    require(pair(target) == self.me and ('targetGroup' not in p or
+                            p['targetGroup'] == scope(self.group, self.me)))
+                elif target['kind'] == 'group':
+                    require(self.group and self.group['leader'] == self.me and group_target(self.group) == target)
+                else:
+                    require(not self.group and pair(target) == self.me)
+
+            result = dict(commandId=p['commandId'], source=p['source'])
+            try:
+                valid()
+                if action == 'handoff.release':
+                    await self.apply('queue.clear', dict(queueRev=p['queueRev'], mode='all',
+                                                         commandId=p['commandId']), valid)
+                else:
+                    await self.apply(action, p, valid)
+                result.update(success=True, snapshot=self.snapshot(command_id=p['commandId']))
+            except (RuntimeError, KeyError, ValueError, TypeError) as exc:
+                code = str(exc) if isinstance(exc, PlaybackError) else 'prepare_failed'
+                result.update(success=False, code=code)
+            return 'command.result', result
 
     async def cli(self, action, params):
         if action == 'status':
-            return {'connected': self.wire.ready, 'context': self.context,
-                    'appliedControlVersion': self.applied, 'error': self.error,
-                    'follow': self.follow.status(), 'broadcast': self.broadcast.status(),
-                    'handoffPending': self.handoff.busy,
-                    'announcing': self.announcement is not None, 'audio': await self._music_sample()}
-        if action == 'follow-status':
-            return self.follow.status()
-        if action == 'broadcast-status' and not self.wire.ready:
-            return self.broadcast.status()
-        if action == 'queue':
-            return {'songs': (self.context or {}).get('queueSongIds', []),
-                    'index': (self.context or {}).get('currentIndex')}
-        if self._announcement_request and action in ('pause', 'stop', 'play', 'resume', 'next', 'prev', 'seek'):
-            self._announcement_request.set()
-        if action in ('pause', 'stop') and (self.announcement or self._announcement_request):
             async with self.lock:
-                if self.announcement:
-                    await self._safe_stop()
-                if not (self.context or {}).get('queueSongIds'):
-                    return {'accepted': True}
-        if not self.wire.ready:
-            raise PlaybackError('server not connected')
-        if action == 'devices':
-            devices = await self.wire.request('device.list', {}, type='state', reply_actions={'device.list'})
-            return [{k: d[k] for k in ('clientId', 'deviceSessionId', 'deviceName', 'roles',
-                                        'capabilities') if k in d}
-                    for d in devices['payload']['devices']]
-        if action == 'contexts':
-            result = await self.wire.request('playback.context.list', {
-                'authorityClientId': params['client_id'],
-                'authorityDeviceSessionId': params['session_id']}, type='state',
-                reply_actions={'playback.context.list'})
-            return result['payload']['contexts']
-        if action == 'follow-stop':
-            return await self.follow.stop()
-        if action == 'handoff-cancel':
-            return await self.handoff.cancel()
-        if action == 'follow':
-            if self.broadcast.occupied or self.handoff.busy or self._announcement_request:
-                raise PlaybackError('another playback operation is in progress')
-            return await self.follow.start(params['context'])
-        if action == 'handoff':
-            if self.follow.active or self.broadcast.occupied or self._announcement_request:
-                raise PlaybackError('another playback operation is in progress')
-            return await self.handoff.start(params['target'])
-        if action.startswith('broadcast-'):
-            if self.follow.active or self.handoff.busy or self._announcement_request:
-                raise PlaybackError('another playback operation is in progress')
-            return await self.broadcast.cli(action, params)
-        if self.broadcast.occupied and action in ('pause', 'resume', 'stop'):
-            command = {'pause': 'broadcast-pause', 'resume': 'broadcast-play', 'stop': 'broadcast-stop'}
-            return await self.broadcast.cli(command[action], {})
-        if (self._other_audio and
-                action in ('play', 'pause', 'resume', 'stop', 'seek', 'next', 'prev')):
-            raise PlaybackError('finish synchronized playback before controlling the local queue')
+                actual = await self.sample()
+                return dict(connected=self.wire.ready, state=deepcopy(self.state), group=self.group,
+                            announcing=bool(self.announcement), audio=actual)
+        if action == 'queue':
+            return dict(songs=[i['songId'] for i in self.state['queue']], index=self.state['currentIndex'])
         if action == 'search':
             return await self.media.search(params['query'])
         if action == 'playlists':
             return await self.media.playlists()
-        if action == 'play':
-            generation = self.wire.generation
-            cursor = self._music_cursor(self.context)
-            if 'playlist' in params:
-                queue = await self.media.playlist(params['playlist'])
-            elif 'album' in params:
-                queue = await self.media.album(params['album'])
-            else:
-                queue = [params['song']]
-            if not queue:
-                raise PlaybackError('empty selection')
-            if len(queue) != len(set(queue)):
-                raise PlaybackError('current server contract rejects duplicate song IDs')
+        if action == 'sync-status':
+            return self.group
+        if action == 'sync-leave' and self.backup:
             async with self.lock:
-                if (self._other_audio or not self.wire.ready or generation != self.wire.generation
-                        or cursor != self._music_cursor(self.context)):
-                    raise PlaybackError('playback changed while loading selection')
-                self.run_id = None
-                await self._safe_stop()
-                await self._sync_queue(queue, 0)
-            # A routed queue.playItem establishes the execution transaction.
-            return await self._control('queue.playItem', queueIndex=0,
-                                       baseQueueRevision=self.context['queueRevision'])
-        if action in ('pause', 'resume', 'next', 'prev', 'seek'):
-            extra = {}
-            if action == 'seek':
-                value = params['seconds']
-                if isinstance(value, str) and value.startswith(('+', '-')):
-                    sample = await self._music_sample()
-                    value = (sample.get('position_ms') or 0) / 1000 + float(value)
-                extra['positionMs'] = max(0, round(float(value) * 1000))
-            return await self._control('player.' + ('play' if action == 'resume' else action), **extra)
-        if action == 'volume':
-            volume = float(params['value'])
-            if not math.isfinite(volume) or not volume.is_integer() or not 0 <= volume <= 100:
-                raise PlaybackError('volume outside 0..100')
-            await self.wire.request('device.setVolume', {'targetClientId': self.wire.client_id,
-                'targetDeviceSessionId': self.wire.device_session_id, 'volume': int(volume)})
+                self.exit = {k: self.backup[k] for k in ('groupId', 'membershipId')}
+                g = self.group
+                await self._restore()
+                if g:
+                    self._send('sync.leave', dict(commandId=uuid.uuid4().hex, target=group_target(g),
+                                                   member=member(g, self.me)), 'command')
             return {'accepted': True}
-        if action == 'stop':
-            # Protocol has no player.stop. Closing context is the canonical stop.
-            context = self.context
-            if not context or not self._is_ours(context):
-                raise PlaybackError('no confirmed authority')
-            generation = self.wire.generation
-            await self.wire.request('playback.context.close', {
-                'playbackContextId': context['playbackContextId'], 'expectedEpoch': context['epoch'],
-                'baseVersion': context['version']})
-            await self._context_closed(context['playbackContextId'], generation)
-            return {'stopped': True}
-        raise PlaybackError('unsupported CLI action')
+        if action in ('devices', 'handoff', 'sync-start', 'sync-join', 'sync-stop', 'sync-leave'):
+            view = await self.wire.request('device.list', {}, 'state')
+            devices = {d['clientId']: d for d in view['devices'] if 'player' in d['roles']}
+            if action == 'devices':
+                return list(devices.values())
+            payload = {'commandId': uuid.uuid4().hex}
+            if action == 'handoff':
+                target = pair(devices[params['target']])
+                group = next((g for g in view['groups'] if g['leader'] == target or member(g, target)), None)
+                source = group_target(self.group) if self.group else dict(kind='device', **self.me)
+                leader = self.group['leader'] if self.group else self.me
+                state = devices[leader['clientId']]['state']
+                payload.update(source=source, target=dict(kind='device', **target),
+                               **{k: state[k] for k in ('queueRev', 'intentRev', 'currentItemId')})
+                if group:
+                    payload['targetGroup'] = scope(group, target)
+                return await self.wire.request('handoff.start', payload)
+            if action == 'sync-start':
+                payload['leader'] = self.me
+            else:
+                require(self.group)
+                payload['target'] = group_target(self.group)
+            if action in ('sync-start', 'sync-join'):
+                payload['members'] = [pair(devices[k]) for k in params['participants']]
+            if action == 'sync-leave':
+                payload['member'] = self.me
+            return await self.wire.request(action.replace('-', '.'), payload)
+        if action != 'volume':
+            self.selection += 1
+        selection = self.selection
+        if action == 'play':
+            if 'playlist' in params:
+                songs = await self.media.playlist(params['playlist'])
+            elif 'album' in params:
+                songs = await self.media.album(params['album'])
+            else:
+                songs = [params['song']]
+            command, payload = 'queue.playNow', dict(songIds=songs, startIndex=0)
+        elif action == 'volume':
+            value = float(params['value'])
+            require(value.is_integer() and 0 <= value <= 100, 'bad_request')
+            command, payload = 'device.volume.set', dict(volume=int(value))
+        elif action == 'seek':
+            value = str(params['seconds'])
+            pos = float(value)*1000 + (self.state['positionMs'] if value.startswith(('+', '-')) else 0)
+            command, payload = 'playback.seek', dict(currentItemId=self.state['currentItemId'], positionMs=max(0, round(pos)))
+        elif action == 'stop':
+            command, payload = 'queue.clear', dict(mode='all', queueRev=self.state['queueRev'])
+        else:
+            require(action in ('pause', 'resume', 'next', 'prev'), 'not_supported')
+            command, payload = 'playback.'+('play' if action == 'resume' else action), {}
+        if self.group and self.wire.ready and action != 'volume':
+            return await self.wire.request(command, dict(payload, target=group_target(self.group), commandId=uuid.uuid4().hex))
+        async with self.lock:
+            require(selection == self.selection)
+            if self.backup and not self.wire.ready and action != 'volume':
+                self.exit = {k: self.backup[k] for k in ('groupId', 'membershipId')}
+                await self._restore()
+            await self.apply(command, payload)
+        return {'accepted': True}
 
     async def ha_status(self):
         result = await self.cli('status', {})
-        context = result['context'] or {}
-        queue, index = context.get('queueSongIds', []), context.get('currentIndex')
-        track_id = queue[index] if type(index) is int and 0 <= index < len(queue) else None
-        if self.follow.active:
-            context = self.follow.source or {}
-            track_id = self.follow.track
-            result['context'] = dict(context, trackId=track_id, state=self.follow.phase)
-            result['appliedControlVersion'] = (self.follow.fact or {}).get('appliedControlVersion')
-        elif self.broadcast.blocks_core:
-            overlay = self.broadcast.status()
-            track_id = overlay.get('mirrorTrackId')
-            result['context'] = overlay.get('mirrorContext', {})
-            result['appliedControlVersion'] = result['context'].get('controlVersion')
-        if not track_id or not self.wire.ready:
-            return result
-        if track_id != self._track_id or (self._track_info is None and time.monotonic() >= self._track_retry_at):
-            self._track_id = track_id
-            self._track_info = None
-            self._track_retry_at = time.monotonic() + 30
-            try:
-                async with asyncio.timeout(2):
-                    response = await self.media.get('getSong', id=track_id)
-                song = response.get('song') or {}
-                if self._track_id == track_id and song.get('id') == track_id:
-                    self._track_info = {k: song[k] for k in ('id', 'title', 'artist', 'album') if k in song}
-            except (RuntimeError, TimeoutError):
-                pass  # The HA entity can still display the canonical song ID.
-        result['track'] = self._track_info if self._track_id == track_id else None
+        s = result['state']
+        if s['currentItemId']:
+            song = s['queue'][s['currentIndex']]['songId']
+            if self._track.get('id') != song:
+                try:
+                    async with asyncio.timeout(2):
+                        data = (await self.media.get('getSong', id=song))['song']
+                        self._track = {k: data[k] for k in ('id', 'title', 'artist', 'album') if k in data}
+                except (RuntimeError, TimeoutError):
+                    logger.info('speaker metadata unavailable')
+            if self._track.get('id') == song:
+                result['track'] = self._track
         return result
 
-    async def _control(self, action, **extra):
-        if self._other_audio:
-            raise PlaybackError('finish synchronized playback before controlling the local queue')
-        context = self.context
-        if not context or not context.get('queueSongIds'):
-            raise PlaybackError('queue is empty')
-        await self.wire.request(action, {'playbackContextId': context['playbackContextId'],
-                               'baseControlVersion': context['controlVersion'], **extra})
-        return {'accepted': True, 'note': 'use status to observe committed execution'}
+    async def announce_file(self, directory, name, volume=None):
+        require(volume is None or type(volume) in (float, int) and 0 <= volume <= 100, 'bad_request')
+        with tempfile.TemporaryDirectory(prefix='announcement-') as folder:
+            clip = Path(folder) / 'speech.wav'
+            try:
+                duration = await asyncio.to_thread(prepare_wave, directory, name, clip)
+            except (OSError, ValueError, EOFError, wave.Error):
+                raise PlaybackError('invalid announcement WAV') from None
+            async with self.lock:
+                require(not self.group and not self.announcement, 'busy')
+                sample = await self.sample()
+                speech = dict(id=uuid.uuid4().hex, sample=sample, done=asyncio.get_running_loop().create_future())
+                self.announcement = speech
+                self.run_id = self.loaded = None
+            try:
+                async with self.lock:
+                    if self.announcement is speech:
+                        await self.engine.load(str(clip), speech['id'])
+                        if volume is not None:
+                            await self.engine.set_volume(volume)
+                        await self.engine.play()
+                async with asyncio.timeout(duration + 5):
+                    outcome = await asyncio.shield(speech['done'])
+            finally:
+                async with self.lock:
+                    if self.announcement is speech:
+                        await self._interrupt()
+                        if self.state['currentItemId']:
+                            await self._load(self.state, lambda: None)
+            return {'completed': outcome == 'eof'}

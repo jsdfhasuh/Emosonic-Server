@@ -5,7 +5,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-from emosonic_player.handoff import Handoff
+from legacy_v2.handoff import Handoff
 
 
 class Engine:

@@ -5,6 +5,7 @@
 #
 # Distributed under terms of the GNU AGPLv3 license.
 
+import os
 import re
 import unittest
 import uuid
@@ -30,7 +31,7 @@ class DbTestCase(unittest.TestCase):
         f1 = db.Folder.create(
             root=False,
             name="Child folder",
-            path="tests/assets",
+            path=os.path.join("tests", "assets"),
             cover_art="cover.jpg",
             parent=root_folder,
         )
@@ -38,7 +39,7 @@ class DbTestCase(unittest.TestCase):
         f2 = db.Folder.create(
             root=False,
             name="Child folder (No Art)",
-            path="tests/formats",
+            path=os.path.join("tests", "formats"),
             parent=root_folder,
         )
 
@@ -62,7 +63,7 @@ class DbTestCase(unittest.TestCase):
             duration=3599,
             has_art=True,
             bitrate=320,
-            path="tests/assets/formats/silence.ogg",
+            path=os.path.join("tests", "assets", "formats", "silence.ogg"),
             last_modification=1234,
             root_folder=root,
             folder=child,
@@ -76,7 +77,7 @@ class DbTestCase(unittest.TestCase):
             number=2,
             duration=3600,
             bitrate=96,
-            path="tests/assets/23bytes",
+            path=os.path.join("tests", "assets", "23bytes"),
             last_modification=1234,
             root_folder=root,
             folder=child,
@@ -96,7 +97,7 @@ class DbTestCase(unittest.TestCase):
             duration=5,
             has_art=has_art,
             bitrate=96,
-            path="tests/assets/formats/silence.flac",
+            path=os.path.join("tests", "assets", "formats", "silence.flac"),
             last_modification=1234,
             root_folder=root,
             folder=folder,

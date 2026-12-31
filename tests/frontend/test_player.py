@@ -41,12 +41,12 @@ class PlayerTestCase(FrontendTestBase):
         self.assertEqual(rv.status_code, 200)
         self.assertIn('data-search-url="/player/search"', rv.data)
         self.assertIn('data-meta-url="/player/track-meta"', rv.data)
-        self.assertIn("socketUrl: window.location.origin + '/emo'", rv.data)
-        self.assertIn("socketPath: '/emo/ws'", rv.data)
-        self.assertIn("roles: ['player']", rv.data)
-        self.assertIn("audio.addEventListener('ended'", rv.data)
+        self.assertIn("emo_v3.js", rv.data)
+        self.assertIn("emo_v3_player.js", rv.data)
+        self.assertIn("emo_v3_ui.js", rv.data)
+        self.assertIn('id="strict-player-audio"', rv.data)
         self.assertIn("authPasswordUrl", rv.data)
-        self.assertIn("queue.context.sync", rv.data)
+        self.assertIn('id="strict-clear-queue"', rv.data)
 
     def test_player_search_returns_track_payloads_for_title_artist_and_album(self):
         self._login("alice", "Alic3")

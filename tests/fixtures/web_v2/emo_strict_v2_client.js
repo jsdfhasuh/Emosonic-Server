@@ -1,3 +1,4 @@
+// Frozen historical V2 fixture. Never served by the V3 Web application.
 (function (root, factory) {
   const exported = factory();
   if (typeof module === 'object' && module.exports) {

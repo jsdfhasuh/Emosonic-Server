@@ -5,18 +5,37 @@
 #
 # Distributed under terms of the GNU AGPLv3 license.
 
+import gc
 import inspect
 import os
 import os.path
 import shutil
 import sys
 import tempfile
+import time
 import unittest
 
 from supysonic.db import release_database
 from supysonic.config import DefaultConfig
 from supysonic.managers.user import UserManager
 from supysonic.web import create_application
+
+
+def remove_test_database(path):
+    """Release SQLite cursor cycles and briefly allow Windows to release handles."""
+    for delay in (0, 0.025, 0.1, 0.25):
+        try:
+            os.remove(path)
+            return
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) != 32:
+                raise
+        # The traceback can itself retain a query result until this except
+        # block has exited. Let outstanding finalizers finish before retrying.
+        if delay:
+            time.sleep(delay)
+        gc.collect()
+    os.remove(path)
 
 
 class TestConfig(DefaultConfig):
@@ -130,7 +149,7 @@ class TestBase(unittest.TestCase):
         release_database()
         shutil.rmtree(self.__dir)
         os.close(self.__db[0])
-        os.remove(self.__db[1])
+        remove_test_database(self.__db[1])
         for attr in (
             "BASE",
             "WEBAPP",

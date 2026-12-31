@@ -1,0 +1,592 @@
+{
+  "register": {
+    "protocolVersion": "3.0.0",
+    "clientId": "phone",
+    "deviceSessionId": "session-phone",
+    "deviceName": "本机手机",
+    "roles": [
+      "player",
+      "controller"
+    ],
+    "capabilities": {
+      "canPlay": true,
+      "canPause": true,
+      "canSeek": true,
+      "canSetVolume": true,
+      "canHandoff": true,
+      "canSyncPlay": true
+    }
+  },
+  "controllerRegister": {
+    "protocolVersion": "3.0.0",
+    "clientId": "ha",
+    "deviceSessionId": "session-ha",
+    "deviceName": "Home Assistant",
+    "roles": [
+      "controller"
+    ],
+    "capabilities": {
+      "canPlay": false,
+      "canPause": false,
+      "canSeek": false,
+      "canSetVolume": false,
+      "canHandoff": false,
+      "canSyncPlay": false
+    }
+  },
+  "registerAck": {
+    "action": "device.register",
+    "clientId": "phone",
+    "deviceSessionId": "session-phone",
+    "protocolVersion": "3.0.0",
+    "serverTimeMs": 1798718400000,
+    "negotiatedCapabilities": {
+      "canPlay": true,
+      "canPause": true,
+      "canSeek": true,
+      "canSetVolume": true,
+      "canHandoff": true,
+      "canSyncPlay": true
+    }
+  },
+  "snapshot": {
+    "clientId": "speaker",
+    "deviceSessionId": "session-speaker",
+    "stateSeq": 46,
+    "queueRev": 9,
+    "intentRev": 12,
+    "playbackStatus": "playing",
+    "queue": [
+      {
+        "itemId": "a1",
+        "songId": "A",
+        "durationMs": 180000
+      },
+      {
+        "itemId": "b",
+        "songId": "B",
+        "durationMs": 210000
+      },
+      {
+        "itemId": "a2",
+        "songId": "A",
+        "durationMs": 180000
+      }
+    ],
+    "originalItemIds": [
+      "a1",
+      "b",
+      "a2"
+    ],
+    "currentItemId": "a2",
+    "currentIndex": 2,
+    "positionMs": 74000,
+    "sampledAtServerMs": 1798718400000,
+    "playbackRate": 1,
+    "shuffle": false,
+    "repeatMode": "all",
+    "volume": 50,
+    "muted": false,
+    "syncGroupId": null,
+    "syncRole": null
+  },
+  "idle": {
+    "clientId": "phone",
+    "deviceSessionId": "session-phone",
+    "stateSeq": 7,
+    "queueRev": 0,
+    "intentRev": 0,
+    "playbackStatus": "idle",
+    "queue": [],
+    "originalItemIds": [],
+    "currentItemId": null,
+    "currentIndex": -1,
+    "positionMs": 0,
+    "sampledAtServerMs": 1798718400000,
+    "playbackRate": 1,
+    "shuffle": false,
+    "repeatMode": "all",
+    "volume": 0,
+    "muted": false,
+    "syncGroupId": null,
+    "syncRole": null
+  },
+  "progress": {
+    "clientId": "speaker",
+    "deviceSessionId": "session-speaker",
+    "stateSeq": 47,
+    "queueRev": 9,
+    "intentRev": 12,
+    "playbackStatus": "playing",
+    "currentItemId": "a2",
+    "positionMs": 75000,
+    "sampledAtServerMs": 1798718401000,
+    "playbackRate": 1
+  },
+  "reorder": {
+    "commandId": "c2",
+    "target": {
+      "kind": "device",
+      "clientId": "speaker",
+      "deviceSessionId": "session-speaker"
+    },
+    "itemId": "a2",
+    "beforeItemId": "b"
+  },
+  "keep": {
+    "commandId": "c3",
+    "target": {
+      "kind": "group",
+      "groupId": "living",
+      "groupRev": 3
+    },
+    "mode": "keepCurrent",
+    "currentItemId": "a2",
+    "queueRev": 9
+  },
+  "start": {
+    "commandId": "c1",
+    "source": {
+      "kind": "device",
+      "clientId": "speaker",
+      "deviceSessionId": "session-speaker"
+    },
+    "target": {
+      "kind": "device",
+      "clientId": "phone",
+      "deviceSessionId": "session-phone"
+    },
+    "queueRev": 9,
+    "intentRev": 12,
+    "currentItemId": "a2"
+  },
+  "play": {
+    "handoffId": "h1",
+    "commandId": "c1",
+    "source": {
+      "kind": "device",
+      "clientId": "speaker",
+      "deviceSessionId": "session-speaker"
+    },
+    "target": {
+      "kind": "device",
+      "clientId": "phone",
+      "deviceSessionId": "session-phone"
+    },
+    "snapshot": {
+      "clientId": "speaker",
+      "deviceSessionId": "session-speaker",
+      "stateSeq": 46,
+      "queueRev": 9,
+      "intentRev": 12,
+      "playbackStatus": "playing",
+      "queue": [
+        {
+          "itemId": "a1",
+          "songId": "A",
+          "durationMs": 180000
+        },
+        {
+          "itemId": "b",
+          "songId": "B",
+          "durationMs": 210000
+        },
+        {
+          "itemId": "a2",
+          "songId": "A",
+          "durationMs": 180000
+        }
+      ],
+      "originalItemIds": [
+        "a1",
+        "b",
+        "a2"
+      ],
+      "currentItemId": "a2",
+      "currentIndex": 2,
+      "positionMs": 74000,
+      "sampledAtServerMs": 1798718400000,
+      "playbackRate": 1,
+      "shuffle": false,
+      "repeatMode": "all",
+      "volume": 50,
+      "muted": false,
+      "syncGroupId": null,
+      "syncRole": null
+    },
+    "targetQueueRev": 0,
+    "targetIntentRev": 0
+  },
+  "complete": {
+    "handoffId": "h1",
+    "success": true,
+    "playing": true,
+    "itemId": "a2",
+    "positionMs": 74300,
+    "saveResult": "written",
+    "snapshot": {
+      "clientId": "phone",
+      "deviceSessionId": "session-phone",
+      "stateSeq": 8,
+      "queueRev": 1,
+      "intentRev": 1,
+      "playbackStatus": "playing",
+      "queue": [
+        {
+          "itemId": "a1",
+          "songId": "A",
+          "durationMs": 180000
+        },
+        {
+          "itemId": "b",
+          "songId": "B",
+          "durationMs": 210000
+        },
+        {
+          "itemId": "a2",
+          "songId": "A",
+          "durationMs": 180000
+        }
+      ],
+      "originalItemIds": [
+        "a1",
+        "b",
+        "a2"
+      ],
+      "currentItemId": "a2",
+      "currentIndex": 2,
+      "positionMs": 74300,
+      "sampledAtServerMs": 1798718400300,
+      "playbackRate": 1,
+      "shuffle": false,
+      "repeatMode": "all",
+      "volume": 0,
+      "muted": false,
+      "syncGroupId": null,
+      "syncRole": null
+    }
+  },
+  "release": {
+    "handoffId": "h1",
+    "commandId": "c1",
+    "source": {
+      "clientId": "phone",
+      "deviceSessionId": "session-phone"
+    },
+    "target": {
+      "kind": "device",
+      "clientId": "speaker",
+      "deviceSessionId": "session-speaker"
+    },
+    "queueRev": 9,
+    "intentRev": 12
+  },
+  "group": {
+    "groupId": "living",
+    "groupRev": 3,
+    "leader": {
+      "clientId": "speaker",
+      "deviceSessionId": "session-speaker"
+    },
+    "members": [
+      {
+        "clientId": "pc",
+        "deviceSessionId": "session-pc",
+        "membershipId": "m2"
+      }
+    ]
+  },
+  "retention": {
+    "clientId": "pc",
+    "groupId": "living",
+    "membershipId": "m2",
+    "operationId": "h3"
+  },
+  "offer": {
+    "offerId": "o1",
+    "offerVersion": 1,
+    "controllerClientId": "ha",
+    "eventId": "home1",
+    "sourceClientId": "pc",
+    "sourceDeviceSessionId": "session-pc",
+    "queueRev": 9,
+    "intentRev": 12,
+    "currentItemId": "a2",
+    "targetClientId": "phone",
+    "createdAtMs": 1798718400000,
+    "autoUntilMs": 1798718420000,
+    "expiresAtMs": 1798718520000,
+    "status": "waiting"
+  },
+  "invalid": {
+    "version": {
+      "protocolVersion": "2.12.0",
+      "clientId": "phone",
+      "deviceSessionId": "session-phone",
+      "deviceName": "本机手机",
+      "roles": [
+        "player",
+        "controller"
+      ],
+      "capabilities": {
+        "canPlay": true,
+        "canPause": true,
+        "canSeek": true,
+        "canSetVolume": true,
+        "canHandoff": true,
+        "canSyncPlay": true
+      }
+    },
+    "malformedCapabilities": {
+      "protocolVersion": "3.0.0",
+      "clientId": "phone",
+      "deviceSessionId": "session-phone",
+      "deviceName": "本机手机",
+      "roles": [
+        "player",
+        "controller"
+      ],
+      "capabilities": {
+        "canPlay": true,
+        "canPause": 1,
+        "canSeek": true,
+        "canSetVolume": true,
+        "canHandoff": true,
+        "canSyncPlay": true
+      }
+    },
+    "extraCapability": {
+      "protocolVersion": "3.0.0",
+      "clientId": "phone",
+      "deviceSessionId": "session-phone",
+      "deviceName": "本机手机",
+      "roles": [
+        "player",
+        "controller"
+      ],
+      "capabilities": {
+        "canPlay": true,
+        "canPause": true,
+        "canSeek": true,
+        "canSetVolume": true,
+        "canHandoff": true,
+        "canSyncPlay": true,
+        "supportsFollow": true
+      }
+    },
+    "badAck": {
+      "action": "device.register",
+      "clientId": "phone",
+      "deviceSessionId": "replaced",
+      "protocolVersion": "3.0.0",
+      "serverTimeMs": 1798718400000,
+      "negotiatedCapabilities": {
+        "canPlay": true,
+        "canPause": true,
+        "canSeek": true,
+        "canSetVolume": true,
+        "canHandoff": true,
+        "canSyncPlay": true
+      }
+    },
+    "badQueue": {
+      "clientId": "speaker",
+      "deviceSessionId": "session-speaker",
+      "stateSeq": 46,
+      "queueRev": 9,
+      "intentRev": 12,
+      "playbackStatus": "playing",
+      "queue": [
+        {
+          "itemId": "a1",
+          "songId": "A",
+          "durationMs": 180000
+        },
+        {
+          "itemId": "b",
+          "songId": "B",
+          "durationMs": 210000
+        },
+        {
+          "itemId": "a1",
+          "songId": "A",
+          "durationMs": 180000
+        }
+      ],
+      "originalItemIds": [
+        "a1",
+        "b",
+        "a2"
+      ],
+      "currentItemId": "a2",
+      "currentIndex": 2,
+      "positionMs": 74000,
+      "sampledAtServerMs": 1798718400000,
+      "playbackRate": 1,
+      "shuffle": false,
+      "repeatMode": "all",
+      "volume": 50,
+      "muted": false,
+      "syncGroupId": null,
+      "syncRole": null
+    },
+    "wrongOriginal": {
+      "clientId": "speaker",
+      "deviceSessionId": "session-speaker",
+      "stateSeq": 46,
+      "queueRev": 9,
+      "intentRev": 12,
+      "playbackStatus": "playing",
+      "queue": [
+        {
+          "itemId": "a1",
+          "songId": "A",
+          "durationMs": 180000
+        },
+        {
+          "itemId": "b",
+          "songId": "B",
+          "durationMs": 210000
+        },
+        {
+          "itemId": "a2",
+          "songId": "A",
+          "durationMs": 180000
+        }
+      ],
+      "originalItemIds": [
+        "a1",
+        "a1",
+        "b"
+      ],
+      "currentItemId": "a2",
+      "currentIndex": 2,
+      "positionMs": 74000,
+      "sampledAtServerMs": 1798718400000,
+      "playbackRate": 1,
+      "shuffle": false,
+      "repeatMode": "all",
+      "volume": 50,
+      "muted": false,
+      "syncGroupId": null,
+      "syncRole": null
+    },
+    "wrongIndex": {
+      "clientId": "speaker",
+      "deviceSessionId": "session-speaker",
+      "stateSeq": 46,
+      "queueRev": 9,
+      "intentRev": 12,
+      "playbackStatus": "playing",
+      "queue": [
+        {
+          "itemId": "a1",
+          "songId": "A",
+          "durationMs": 180000
+        },
+        {
+          "itemId": "b",
+          "songId": "B",
+          "durationMs": 210000
+        },
+        {
+          "itemId": "a2",
+          "songId": "A",
+          "durationMs": 180000
+        }
+      ],
+      "originalItemIds": [
+        "a1",
+        "b",
+        "a2"
+      ],
+      "currentItemId": "a2",
+      "currentIndex": 0,
+      "positionMs": 74000,
+      "sampledAtServerMs": 1798718400000,
+      "playbackRate": 1,
+      "shuffle": false,
+      "repeatMode": "all",
+      "volume": 50,
+      "muted": false,
+      "syncGroupId": null,
+      "syncRole": null
+    },
+    "clearAllWithAnchor": {
+      "commandId": "c4",
+      "target": {
+        "kind": "device",
+        "clientId": "speaker",
+        "deviceSessionId": "session-speaker"
+      },
+      "mode": "all",
+      "queueRev": 9,
+      "currentItemId": "a2"
+    },
+    "skip": {
+      "handoffId": "h1",
+      "success": true,
+      "playing": true,
+      "itemId": "a2",
+      "positionMs": 74300,
+      "saveResult": "skipped",
+      "snapshot": {
+        "clientId": "phone",
+        "deviceSessionId": "session-phone",
+        "stateSeq": 8,
+        "queueRev": 1,
+        "intentRev": 1,
+        "playbackStatus": "playing",
+        "queue": [
+          {
+            "itemId": "a1",
+            "songId": "A",
+            "durationMs": 180000
+          },
+          {
+            "itemId": "b",
+            "songId": "B",
+            "durationMs": 210000
+          },
+          {
+            "itemId": "a2",
+            "songId": "A",
+            "durationMs": 180000
+          }
+        ],
+        "originalItemIds": [
+          "a1",
+          "b",
+          "a2"
+        ],
+        "currentItemId": "a2",
+        "currentIndex": 2,
+        "positionMs": 74300,
+        "sampledAtServerMs": 1798718400300,
+        "playbackRate": 1,
+        "shuffle": false,
+        "repeatMode": "all",
+        "volume": 0,
+        "muted": false,
+        "syncGroupId": null,
+        "syncRole": null
+      }
+    },
+    "lateOffer": {
+      "offerId": "o1",
+      "offerVersion": 1,
+      "controllerClientId": "ha",
+      "eventId": "home1",
+      "sourceClientId": "pc",
+      "sourceDeviceSessionId": "session-pc",
+      "queueRev": 9,
+      "intentRev": 12,
+      "currentItemId": "a2",
+      "targetClientId": "phone",
+      "createdAtMs": 1798718400000,
+      "autoUntilMs": 1798718520000,
+      "expiresAtMs": 1798718520000,
+      "status": "waiting"
+    }
+  }
+}

@@ -7,6 +7,7 @@ import os
 import tempfile
 import threading
 import unittest
+from tests.testbase import remove_test_database
 from unittest import mock
 from uuid import uuid4
 
@@ -102,7 +103,7 @@ class EmoWebSocketStoreTestCase(unittest.TestCase):
 
     def tearDown(self):
         db.release_database()
-        os.remove(self.db_path)
+        remove_test_database(self.db_path)
 
     def _complete_exact_handoff(
         self,

@@ -1,47 +1,35 @@
 # EmoSonic 无头播放端与 SSH CLI
 
 独立 Python 播放组件，不导入 Supysonic 的 Flask/数据库运行时。一个
-`emosonic-playerd` 管理一个 mpv。手机/电脑 App 与本地 CLI 共用服务端
-canonical 播放上下文、authority、队列及 controlVersion；CLI 不直接控制
-mpv，不维护第二份业务队列。
+`emosonic-playerd` 管理一个 mpv 和音箱本机唯一的播放队列。手机、电脑和
+本机 CLI 共用这条执行路径。远程命令绑定设备会话或同步组版本，音量按设备调节。
 
 ## 范围和验证边界
 
-音箱支持播放、暂停、定位、音量、队列和自然下一首，并通过 Emo Socket 协商
-Follow 跟随、Broadcast 群播和双向 Handoff 接力。仅启用 Core 的服务器仍可用于普通遥控。
-手机退出时音箱可以继续播放。音箱与服务端失联时停止输出，重连后重新确认播放任务。
+音箱支持播放、暂停、定位、音量、队列和自然下一首。只要音源可达，实时连接断开、
+重连、注册失败都不影响本机播放及曲终前进。队列按条目 ID 区分同一歌曲的不同位置，
+按当前顺序和循环模式前进。重启后恢复为暂停。V2 的交接、跟随及群播文件只读留存，
+不会覆盖按账号、服务器、设备隔离的 `queue-v3-*.json`。
 
-在 App 完整播放器的设备栏选「跟随」，会让手上的设备跟着所选音箱播放。
-「切换播放」把正在播放的任务交给所选设备。支持 [r20 恢复](../specs/emosonic_strict_v2_r20_handoff_restore.md)
-的音箱有队列时也能接手，可连续切换。结束最后接手的任务时恢复最初的队列。
-仅支持 r19 的目标仍须空闲。
-「选入群播」和「开始群播」可以让本机和所选设备一起播放。
+用 `emosonic devices` 查看当前播放器及其会话。以下命令在选定设备上执行。
 
-从 SSH 反向操作时，先执行 `emosonic devices`，再用
-`emosonic contexts CLIENT_ID SESSION_ID` 查看所选设备的播放任务：
-
-- `emosonic follow CONTEXT_ID` 让音箱跟着该任务播放，`emosonic follow-status`
-  查看状态和估算偏差，`emosonic follow-stop` 恢复音箱原任务。
-- `emosonic handoff CLIENT_ID` 将音箱正在播的任务交给目标。`emosonic handoff-cancel`
-  可取消尚未完成的交接。被交接的一端预载并按时起播，原端在转移成功后释放播放。
-- `emosonic broadcast-start CLIENT_ID [CLIENT_ID ...]` 以音箱为源组播。
-  `broadcast-status` 查询组状态，`broadcast-pause`、`broadcast-play`、
-  `broadcast-seek 毫秒`、`broadcast-play-item 从零开始的索引` 和 `broadcast-stop`
-  分别用于控制和退组。群主和音源可以控制全组。
-
-普通播放仍能插播 HA 门口通知并恢复原曲。在跟随、群播或交接占用音频时，
-播放器会向 HA 报告当前模式忙，以免插播打断按时起播或覆盖另一设备的播放位置。
+- `emosonic handoff CLIENT_ID` 切换播放。目标在本地收令 8 秒内起播并保存，服务端从
+  派发起独立计时 12 秒。只有目标成功后才释放版本仍匹配的原播放。未确认时先核对两端状态。
+- `emosonic sync-start CLIENT_ID [CLIENT_ID ...]` 以音箱为主设备建立同步组。
+  `sync-join` 向当前组添加成员，`sync-status` 查看组状态，`sync-stop` 结束同步。
+  `sync-leave` 退出同步，副设备恢复个人队列并暂停，主设备退出时尝试交棒。
+- CLI 普通播控作用于当前组，音量始终只影响本机。独播期间可以插播 HA 门口通知并恢复原曲。
 
 本目录提供开发代码、测试和部署材料，**不表示已在用户 OpenWrt 部署**。
 USB 实际出声、音质、三首连续播放、拔插、资源趋势和对现有 HA/网络服务的
 影响均需实机验收。容器构建通过、IPC success、null 输出测试都不等同实际
 声卡出声；未有记录的实机项目状态为 **NOT_RUN**。
 
-基线服务端协议为 2.9.0。当前仓库的生产 conformance readiness 未就绪，
+基线服务端协议为 V3 `3.0.0`。当前仓库的生产 conformance readiness 未就绪，
 本组件不会将其改为 true、关闭校验，或额外要求精确 schemaHash/buildCommit。
 部署前核对**实际运行服务器**的版本、既有开发/实验模式及 Core readiness。
 真实握手拒绝时应修复配置/协议原因，不伪造注册成功。假服务器测试不能替代
-真实服务器的全新 clientId、零上下文注册和第一次播放贯通验收。
+真实服务器的全新 clientId、空队列注册和第一次播放贯通验收。
 
 ## 开发和构建（在自己的 Linux 开发环境）
 
@@ -85,8 +73,8 @@ OpenWrt 上的 emosonic-playerd → 私有 Unix socket / mpv JSON IPC
                             → mpv 的 ALSA 输出 → snd-usb-audio → AB13X → 音箱
 ```
 
-App 和 SSH CLI 仍走同一个 playerd 与服务端队列。没有 MPD、PulseAudio、
-蓝牙、图形界面或对外开放的 mpv 端口；这次也不改服务器协议。
+App 和 SSH CLI 仍走同一个 playerd 和本机队列。没有 MPD、PulseAudio、
+蓝牙、图形界面或对外开放的 mpv 端口。
 
 1. 在 OpenWrt 上插好声卡，用 `cat /proc/asound/cards` 和 `aplay -l`（若已安装）
    对照 USB 声卡与播放设备；有多个 USB 声卡时，用 `lsusb`（若已安装）
@@ -143,8 +131,7 @@ App 和 SSH CLI 仍走同一个 playerd 与服务端队列。没有 MPD、PulseA
 音箱将 0–20% 等比例映射到 mpv 的 0–30%，再将 20–40% 映射到 30–40%。
 40% 及以上沿用原来的输出。App、HA 和 CLI 看到和保存的都是音箱百分比。
 例如设置 20% 时，mpv 的读数是 30%，音箱回报 20%，重启后仍为同一响度。
-连接或重连成功后，音箱主动上报实测音量，控制端首次打开群播面板即可读取。
-读取或上报暂时失败时，音箱会重新采样并重试。
+连接或重连成功后，音箱主动上报实测音量，控制端打开设备列表即可读取。
 
 ## App 和 CLI
 
@@ -209,26 +196,24 @@ docker compose -f player/compose.yaml stop player
 
 ## 验收顺序
 
-1. 全新设备注册 → App 可见 → 建立上下文 → canonical 队列确认 → 第一首实际
+1. 全新设备注册 → App 可见 → 空队列可调音量 → 点歌 → 第一首实际
    播放 → App 状态正确 → 自然结束下一首。重启已有身份再验证恢复。
 2. 测试 seek/音量/暂停、相同歌曲多个 occurrence、next 与 EOF 并发、过期控制、
    迟到 mpv 事件、断线和重连；确认不重放、不双响、不漏掉同一 run 合法 EOF。
 3. 实际 USB 放音至少跨三首、手机退出、声卡拔插、进程退出、资源趋势和现有
    HA/网络服务检查；各项单独记录 PASS/FAIL/NOT_RUN。
-4. 分别验证跟随时的曲目、两端实际位置和暂停，群播的定时执行和退组恢复，
-   以及 Handoff 往返及中途取消。检查源端在交接前持续播放，目标确认执行后原端释放。
+4. 分别验证同步组曲目、两端实际位置和暂停，定时执行和退组恢复，
+   以及切换播放往返和移交失败。检查源端在目标起播保存前持续播放，目标成功后原端释放。
 
 参考：[mpv IPC](https://mpv.io/manual/stable/#json-ipc)、
 [Python Socket.IO](https://python-socketio.readthedocs.io/en/stable/client.html)、
 [官方 Python 镜像](https://hub.docker.com/_/python)、
 [Alpine ARM64 mpv](https://pkgs.alpinelinux.org/package/v3.23/community/aarch64/mpv)。
 
-### Current protocol limitation
-The selected server's strict contract rejects duplicate song IDs in one queue
-(`strict_v2_contract.py`, `_normalize_string_array`). A playlist containing the
-same ID twice is rejected explicitly; it is never silently deduplicated. This
-is a discovered difference from the handoff's duplicate-occurrence example.
-Repeated executions of the same song still have distinct mpv run identities.
+### 本地回归范围
+`tests/test_v3.py` 读取共享协议样例，使用模拟 mpv 和真实临时文件验证断线曲终、
+重复歌曲、切换播放、同步和恢复。旧 `tests/legacy_v2/` 仅供历史用例回放。
+这些结果无法证明 USB 声卡实际出声。
 
 
 ## Build artifact

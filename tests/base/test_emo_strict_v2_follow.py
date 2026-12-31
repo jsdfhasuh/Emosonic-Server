@@ -4,7 +4,7 @@ from unittest import mock
 
 from supysonic import db
 from supysonic.emo import follow_store
-from supysonic.emo import ws as emo_ws
+from supysonic.emo import legacy_ws as emo_ws
 from supysonic.emo.follow_store import getFollowSafetyLeaseForFollower
 from supysonic.emo.ws_state import get_state
 from supysonic.emo.ws_store import (
@@ -1591,7 +1591,7 @@ class StrictV2FollowTestCase(EmoWebSocketTestCase):
                     },
                 )
                 with mock.patch(
-                    "supysonic.emo.ws._server_time_ms",
+                    "supysonic.emo.legacy_ws._server_time_ms",
                     return_value=1000,
                 ):
                     self.prepare_follow_pair(
@@ -1645,7 +1645,7 @@ class StrictV2FollowTestCase(EmoWebSocketTestCase):
             },
         )
         with mock.patch(
-            "supysonic.emo.ws._server_time_ms",
+            "supysonic.emo.legacy_ws._server_time_ms",
             return_value=1000,
         ):
             self.prepare_follow_pair(

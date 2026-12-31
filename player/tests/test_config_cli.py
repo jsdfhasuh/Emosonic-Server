@@ -14,6 +14,7 @@ from emosonic_player.main import main as daemon_main
 
 
 class ConfigTests(unittest.TestCase):
+    @unittest.skipUnless(hasattr(os, 'O_NOFOLLOW'), 'requires POSIX file ownership and link handling')
     def test_password_owner_only_and_no_follow(self):
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / 'secret'
@@ -39,6 +40,10 @@ class ConfigTests(unittest.TestCase):
             path.write_text(json.dumps(config))
             with self.assertRaises(ValueError):
                 load_config(str(path))
+
+    @unittest.skipUnless(hasattr(os, 'O_NOFOLLOW'), 'requires POSIX file ownership and link handling')
+    def test_identity(self):
+        with tempfile.TemporaryDirectory() as root:
             identity = str(Path(root) / 'id')
             self.assertEqual(client_identity(identity), client_identity(identity))
 

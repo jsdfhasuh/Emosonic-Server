@@ -344,7 +344,7 @@ def emo_broadcast_abandon(
 ):
     """Atomically abandon recovery and decommission one exact device pair."""
     from .emo.broadcast_store import BroadcastStoreError
-    from .emo.ws import abandonBroadcastRecoveryAndDecommission
+    from .emo.legacy_ws import abandonBroadcastRecoveryAndDecommission
 
     try:
         outcome = abandonBroadcastRecoveryAndDecommission(

@@ -10,7 +10,7 @@ from jsonschema import Draft202012Validator
 
 from supysonic import db
 from supysonic.db import release_database
-from supysonic.emo import ws as emo_ws
+from supysonic.emo import legacy_ws as emo_ws
 from supysonic.emo.broadcast_store import (
   abandonBroadcastRecovery,
   broadcastRecoveryAbandonFingerprint,
@@ -23,7 +23,7 @@ from supysonic.emo.protocol_metadata import (
   get_strict_v2_metadata,
   get_strict_v2_registration_descriptor,
 )
-from supysonic.emo.ws import (
+from supysonic.emo.legacy_ws import (
   CAPABILITY_PLAYBACK_CONTEXT_V2,
   _build_message,
   init_socketio,
@@ -35,9 +35,9 @@ from supysonic.emo.ws_store import (
 )
 from supysonic.emo.ws_state import get_state
 from supysonic.managers.user import UserManager
-from supysonic.web import create_application
+from tests.base.legacy_emo import create_application
 
-from tests.testbase import TestConfig
+from tests.testbase import TestConfig, remove_test_database
 
 
 STRICT_V2_CAPABILITIES = {
@@ -105,7 +105,7 @@ class EmoWebSocketTestCase(unittest.TestCase):
     release_database()
     shutil.rmtree(self.__dir)
     os.close(self.__db[0])
-    os.remove(self.__db[1])
+    remove_test_database(self.__db[1])
     self.strict_conformance_patcher.stop()
 
   def connect_authenticated_client(self, user_name, password, request_id="auth-1"):
@@ -135,8 +135,8 @@ class EmoWebSocketTestCase(unittest.TestCase):
     }
 
     with mock.patch.object(socketio, "init_app") as init_app:
-      with mock.patch("supysonic.emo.ws.get_strict_v2_metadata", return_value=metadata):
-        with self.assertLogs("supysonic.emo.ws", level="WARNING") as logs:
+      with mock.patch("supysonic.emo.legacy_ws.get_strict_v2_metadata", return_value=metadata):
+        with self.assertLogs("supysonic.emo.legacy_ws", level="WARNING") as logs:
           init_socketio(self.app)
 
     init_app.assert_called_once_with(
@@ -150,7 +150,7 @@ class EmoWebSocketTestCase(unittest.TestCase):
     self.assertEqual(
       logs.output,
       [
-        "WARNING:supysonic.emo.ws:"
+        "WARNING:supysonic.emo.legacy_ws:"
         "emo event=strict_v2_registration_metadata "
         "protocol_version=2.12.0 "
         f"schema_hash={'a' * 64} "

@@ -28,9 +28,13 @@ class EmoWebStrictV2FixtureTestCase(unittest.TestCase):
     def setUpClass(cls):
         cls.fixture = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
 
-    def test_fixture_covers_every_strict_request_action(self):
+    def test_fixture_covers_every_historical_web_action(self):
         actions = [item["message"]["action"] for item in self.fixture["requests"]]
-        self.assertEqual(set(actions), set(ACTION_SCHEMAS))
+        # The historical Web fixture predates the HA/Android departure offer extension.
+        departure = {"handoff.offer.create", "handoff.offer.respond",
+                     "handoff.offer.cancel", "handoff.offer.get"}
+        self.assertEqual(set(actions) | departure, set(ACTION_SCHEMAS))
+        self.assertTrue(set(actions).isdisjoint(departure))
         self.assertEqual(len(actions), len(set(actions)) + 1)
         self.assertEqual(actions.count("device.register"), 2)
 

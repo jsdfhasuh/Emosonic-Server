@@ -1,3 +1,4 @@
+# Historical 2.12 test fixture. Never loaded by the daemon.
 """The speaker's own queue while another device's Handoff owns its output."""
 import copy
 import json
@@ -7,8 +8,8 @@ import os
 from pathlib import Path
 import tempfile
 
-from .config import recovery_scope
-from .errors import PlaybackError
+from emosonic_player.config import recovery_scope
+from emosonic_player.errors import PlaybackError
 from .protocol import ProtocolError
 
 

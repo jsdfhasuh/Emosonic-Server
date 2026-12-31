@@ -211,7 +211,7 @@ def serialize_album(album, user, server_type=None):
     return info
 
 
-def serialize_track_child(track, user, prefs):
+def serialize_track_child(track, user, prefs, *, file_size=None):
     from .annotations import RatingTrack, StarredTrack
 
     info = {
@@ -222,7 +222,9 @@ def serialize_track_child(track, user, prefs):
         "album": track.album.name,
         "artist": track.artist.get_artist_name(),
         "track": track.number,
-        "size": os.path.getsize(track.path) if os.path.isfile(track.path) else -1,
+        "size": file_size if file_size is not None else (
+            os.path.getsize(track.path) if os.path.isfile(track.path) else -1
+        ),
         "contentType": track.mimetype,
         "suffix": track.suffix(),
         "duration": track.duration,

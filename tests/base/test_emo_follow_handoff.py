@@ -8,7 +8,7 @@ from unittest import mock
 
 from supysonic import db
 from supysonic.emo import follow_store
-from supysonic.emo import ws as emo_ws
+from supysonic.emo import legacy_ws as emo_ws
 from supysonic.emo.ws_state import get_state
 from supysonic.emo.ws_store import getPlaybackContextState, getPlaybackHandoff
 from tests.base import test_emo_strict_v2_handoff as handoff_tests

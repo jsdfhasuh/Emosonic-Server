@@ -8,9 +8,9 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from emosonic_player.errors import PlaybackError
-from emosonic_player.follow import Follow
-from emosonic_player.playback import Player
-from emosonic_player.protocol import ProtocolError
+from legacy_v2.follow import Follow
+from legacy_v2.playback import Player
+from legacy_v2.protocol import ProtocolError
 
 
 def context(name, songs, *, index=0, state='playing'):

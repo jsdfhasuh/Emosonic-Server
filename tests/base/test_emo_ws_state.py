@@ -2,16 +2,9 @@ import threading
 import unittest
 from unittest import mock
 
-from importlib.util import module_from_spec, spec_from_file_location
-from pathlib import Path
+from supysonic.emo import ws_state as MODULE
 
 
-MODULE_PATH = Path(__file__).resolve().parents[2] / "supysonic" / "emo" / "ws_state.py"
-MODULE_SPEC = spec_from_file_location("emo_ws_state", MODULE_PATH)
-if MODULE_SPEC is None or MODULE_SPEC.loader is None:
-    raise RuntimeError("Unable to load emo ws_state module")
-MODULE = module_from_spec(MODULE_SPEC)
-MODULE_SPEC.loader.exec_module(MODULE)
 WebSocketState = MODULE.WebSocketState
 ClientSeqStaleError = MODULE.ClientSeqStaleError
 QueueRevisionMismatchError = MODULE.QueueRevisionMismatchError

@@ -11,7 +11,7 @@ from flask_socketio.test_client import SocketIOTestClient
 
 from supysonic import db
 from supysonic.emo import broadcast_store as emo_broadcast_store
-from supysonic.emo import ws as emo_ws
+from supysonic.emo import legacy_ws as emo_ws
 from supysonic.emo import ws_store as emo_store
 from supysonic.emo.broadcast_store import terminalBroadcastState
 from supysonic.emo.ws_store import (

@@ -2,7 +2,6 @@
 import argparse
 import asyncio
 from contextlib import AsyncExitStack, asynccontextmanager
-import fcntl
 import json
 import logging
 import math
@@ -13,13 +12,9 @@ import socket
 import stat
 import struct
 import tempfile
-import uuid
 import wave
 
-from .broadcast import Broadcast
 from .config import client_identity, load_config, read_password, validate_audio_device
-from .follow import Follow
-from .handoff_restore import HandoffRecovery
 from .mpv import MpvError, MpvPlayer
 from .playback import Player, PlaybackError
 from .protocol import ProtocolClient, ProtocolError
@@ -109,6 +104,8 @@ async def control_socket(path, player, ha_audio=None):
 
 
 async def run(config):
+    import fcntl
+
     runtime = private_directory(config['runtime_dir'])
     lockfd = os.open(runtime / 'daemon.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
@@ -119,14 +116,9 @@ async def run(config):
     password = read_password(config['password_file'])
     identity = client_identity(config['client_id_file'])
     state_dir = Path(config['state_dir'])
-    recovery_sessions = {sid for profile in (Follow, Broadcast, HandoffRecovery)
-                         if (sid := profile.recovery_session(
-                             state_dir, config['server_url'], config['username'], identity))}
-    if len(recovery_sessions) > 1:
-        raise ValueError('inconsistent synchronized playback recovery sessions')
-    session = recovery_sessions.pop() if recovery_sessions else 'instance-' + uuid.uuid4().hex
+    session = Player.session(state_dir, config['server_url'], config['username'], identity)
     wire = ProtocolClient(config['server_url'], config['username'], password, identity,
-                          session, config['device_name'], offer_handoff_restore=True)
+                          session, config['device_name'])
     media = MediaClient(config['server_url'], config['username'], password)
     engine = MpvPlayer(config['audio_device'], str(runtime))
     player = Player(wire, engine, media, state_dir)

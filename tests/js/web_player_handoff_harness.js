@@ -1,6 +1,6 @@
 'use strict';
 
-// Run the complete production page script and shared request/message handling.
+// Frozen regression harness for the historical V2 page and its old message handling.
 // DOM, media, time, ownership and network bootstrap use deterministic doubles;
 // the page's Handoff builders and execution functions are unmodified.
 const fs = require('node:fs/promises');
@@ -113,7 +113,7 @@ async function createPage(options = {}) {
   context.window = context;
   context.location = { origin: 'http://localhost', href: 'http://localhost/player' };
   context.addEventListener = () => {};
-  await vm.runInContext(await fs.readFile(path.join(ROOT, 'supysonic/static/js/emo_strict_v2_client.js'), 'utf8'), context);
+  await vm.runInContext(await fs.readFile(path.join(ROOT, 'tests/fixtures/web_v2/emo_strict_v2_client.js'), 'utf8'), context);
   let client;
   const RealClient = context.EmoStrictV2.StrictV2Client;
   let ownerLock;
@@ -208,10 +208,8 @@ async function createPage(options = {}) {
       return this;
     }
   };
-  const html = await fs.readFile(path.join(ROOT, 'supysonic/templates/player_strict_v2.html'), 'utf8');
-  const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)];
-  if (scripts.length !== 1) throw new Error('Expected one complete inline player script');
-  const script = scripts[0][1].replace('{{ emo_web_bootstrap | tojson }}', JSON.stringify({
+  const historical = await fs.readFile(path.join(ROOT, 'tests/fixtures/web_v2/player.inline.js'), 'utf8');
+  const script = historical.replace('{{ emo_web_bootstrap | tojson }}', JSON.stringify({
     strictV2Profiles: options.profiles || { handoff: true, broadcast: true },
     acceptanceMode: true, followLeaseUrl: '/lease',
   }));

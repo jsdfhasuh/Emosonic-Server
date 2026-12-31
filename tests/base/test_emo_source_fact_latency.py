@@ -6,7 +6,7 @@ import unittest
 from unittest import mock
 
 from supysonic import db
-from supysonic.emo import ws
+from supysonic.emo import legacy_ws as ws
 from tests.base import test_emo_strict_v2_broadcast as broadcast_tests
 from tests.base import test_emo_strict_v2_follow as follow_tests
 

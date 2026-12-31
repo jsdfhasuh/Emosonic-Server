@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from unittest import mock
 
 from supysonic.db import release_database
-from supysonic.emo import ws as emo_ws
+from supysonic.emo import legacy_ws as emo_ws
 from supysonic.emo import ws_store as emo_store
 from supysonic.emo.follow_store import getFollowSafetyLeaseForFollower
 from supysonic.emo.strict_v2_acceptance import (
@@ -20,7 +20,7 @@ from supysonic.emo.strict_v2_contract import (
     validate_strict_output,
 )
 from supysonic.emo.strict_v2_safety import strict_v2_safety
-from supysonic.emo.ws import (
+from supysonic.emo.legacy_ws import (
     begin_strict_v2_shutdown,
     socketio,
     strict_request_cache,
@@ -28,7 +28,7 @@ from supysonic.emo.ws import (
 from supysonic.emo.ws_state import get_state
 from supysonic.emo.ws_store import getPlaybackContextState
 from supysonic.managers.user import UserManager
-from supysonic.web import create_application
+from tests.base.legacy_emo import create_application
 
 from tests.testbase import TestConfig
 
@@ -970,7 +970,7 @@ class StrictV2CoreTestCase(unittest.TestCase):
         payload = self.strict_registration_payload()
 
         with self.enable_all_profiles(), mock.patch(
-            "supysonic.emo.ws._register_device",
+            "supysonic.emo.legacy_ws._register_device",
             wraps=emo_ws._register_device,
         ) as register_device:
             responses = [
@@ -1640,7 +1640,7 @@ class StrictV2CoreTestCase(unittest.TestCase):
             emo_ws,
             "_handle_playback_context_ensure",
             side_effect=RuntimeError(exception_text),
-        ), self.assertLogs("supysonic.emo.ws", level="ERROR") as captured:
+        ), self.assertLogs("supysonic.emo.legacy_ws", level="ERROR") as captured:
             response = self.create_context(
                 client,
                 request_id="context-internal-error",
@@ -2923,7 +2923,7 @@ class StrictV2CoreTestCase(unittest.TestCase):
                 [2, 3],
             )
             self.messages(controller)
-            with self.assertLogs("supysonic.emo.ws", level="ERROR"):
+            with self.assertLogs("supysonic.emo.legacy_ws", level="ERROR"):
                 feedback = self.emit_strict(
                     player,
                     "event",
@@ -3138,7 +3138,7 @@ class StrictV2CoreTestCase(unittest.TestCase):
             "terminalAtMs": 2000,
         }
 
-        with self.assertLogs("supysonic.emo.ws", level="WARNING") as captured:
+        with self.assertLogs("supysonic.emo.legacy_ws", level="WARNING") as captured:
             emitted = emo_ws._broadcast_control_settled(
                 legacy_terminal,
                 context,
@@ -6856,7 +6856,7 @@ class StrictV2CoreTestCase(unittest.TestCase):
             emo_ws,
             "_settle_strict_control_execution_unknown",
             side_effect=CompensationFailure("injected compensation failure"),
-        ), self.assertLogs("supysonic.emo.ws", level="ERROR") as captured:
+        ), self.assertLogs("supysonic.emo.legacy_ws", level="ERROR") as captured:
             response = self.emit_strict(
                 controller,
                 "command",

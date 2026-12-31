@@ -14,7 +14,7 @@ const {
   restoreBroadcastParticipantContext,
   stableStringify,
   validateQueue,
-} = require('../../supysonic/static/js/emo_strict_v2_client.js');
+} = require('../fixtures/web_v2/emo_strict_v2_client.js');
 
 const WEB_FIXTURES = JSON.parse(fs.readFileSync(
   path.join(__dirname, '..', 'fixtures', 'emo_web_strict_v2', 'requests.json'),

@@ -25,6 +25,7 @@ def write_wave(path, frames):
 
 
 class AnnouncementFileTests(unittest.TestCase):
+    @unittest.skipUnless(hasattr(os, 'mkfifo'), 'requires a POSIX FIFO')
     def test_accepts_pcm_and_rejects_links_nonfiles_and_invalid_input(self):
         with tempfile.TemporaryDirectory() as root:
             audio = Path(root) / 'audio'
@@ -41,6 +42,7 @@ class AnnouncementFileTests(unittest.TestCase):
                     prepare_wave(audio, name, output)
 
 
+@patch('socket.SO_PEERCRED', 17, create=True)
 class SocketTests(unittest.IsolatedAsyncioTestCase):
     async def test_announcement_volume_passes_through_private_socket(self):
         player = AsyncMock()
@@ -51,7 +53,7 @@ class SocketTests(unittest.IsolatedAsyncioTestCase):
         writer = MagicMock()
         writer.drain, writer.wait_closed = AsyncMock(), AsyncMock()
         writer.get_extra_info.return_value.getsockopt.return_value = struct.pack('3i', 99, 0, 0)
-        with patch('os.getuid', return_value=10001):
+        with patch('os.getuid', return_value=10001, create=True):
             await serve_cli(reader, writer, player, Path('/ha/audio'))
         self.assertTrue(json.loads(writer.write.call_args.args[0])['ok'])
         player.announce_file.assert_awaited_once_with(Path('/ha/audio'), 'notice.wav', volume=60)
@@ -68,7 +70,7 @@ class SocketTests(unittest.IsolatedAsyncioTestCase):
                 writer = MagicMock()
                 writer.drain, writer.wait_closed = AsyncMock(), AsyncMock()
                 writer.get_extra_info.return_value.getsockopt.return_value = struct.pack('3i', 99, uid, uid)
-                with patch('os.getuid', return_value=10001):
+                with patch('os.getuid', return_value=10001, create=True):
                     await serve_cli(reader, writer, player, Path('/ha/audio') if ha else None)
                 result = json.loads(writer.write.call_args.args[0])
                 self.assertEqual(result['ok'], allowed)
@@ -85,18 +87,18 @@ class SocketTests(unittest.IsolatedAsyncioTestCase):
             write_wave(music, 8000 * 10)
             write_wave(audio / 'notice.wav', 8000)
             engine = MpvPlayer('null', runtime, timeout=5, allow_null_output_for_tests=True)
-            wire = MagicMock(ready=True, generation=1, client_id='box', device_session_id='speaker')
+            wire = MagicMock(ready=False, generation=1, client_id='box', device_session_id='speaker',
+                             server_url='https://example.test', username='alice',
+                             identity={'clientId': 'box', 'deviceSessionId': 'speaker'})
             media = MagicMock()
             media.stream_url.return_value = str(music)
-            player = Player(wire, engine, media)
-            context = dict(playbackContextId='one', authorityClientId='box', authorityDeviceSessionId='speaker',
-                           queueRevision=1, controlVersion=1, epoch=1, positionMs=1500,
-                           currentIndex=0, state='playing', queueSongIds=['music'])
-            player.context, player.executed = dict(context), dict(context)
+            player = Player(wire, engine, media, directory)
             await engine.start()
             event_task = asyncio.create_task(player._engine_events())
             try:
-                await player._load(context, paused=False)
+                await player.cli('play', {'song': 'music'})
+                await player.cli('seek', {'seconds': '1.5'})
+                item, intent = player.state['currentItemId'], player.state['intentRev']
                 before = (await engine.snapshot())['position_ms']
                 endpoint = shared / 'control.sock'
                 async with control_socket(endpoint, player, audio):
@@ -107,7 +109,9 @@ class SocketTests(unittest.IsolatedAsyncioTestCase):
                 actual = await engine.snapshot()
                 self.assertFalse(actual['paused'])
                 self.assertAlmostEqual(actual['position_ms'], before, delta=500)
-                self.assertEqual(player.context, context)
+                self.assertEqual(player.state['currentItemId'], item)
+                self.assertEqual(player.state['intentRev'], intent)
+                self.assertEqual(player.state['playbackStatus'], 'playing')
             finally:
                 event_task.cancel()
                 await asyncio.gather(event_task, return_exceptions=True)

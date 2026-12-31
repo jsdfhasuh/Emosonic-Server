@@ -1,3 +1,4 @@
+# Historical 2.12 test fixture. Never loaded by the daemon.
 """Strict-v2 Handoff. The source owns the context until the server commits the transfer."""
 import asyncio
 from collections import deque
@@ -6,7 +7,7 @@ from dataclasses import dataclass, field
 import math
 import uuid
 
-from .errors import PlaybackError
+from emosonic_player.errors import PlaybackError
 from .handoff_restore import HandoffRecovery
 from .protocol import ProtocolError
 

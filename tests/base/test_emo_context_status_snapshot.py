@@ -8,7 +8,7 @@ from unittest import mock
 from flask import g
 
 from supysonic import db
-from supysonic.emo import ws as emo_ws
+from supysonic.emo import legacy_ws as emo_ws
 from supysonic.emo import ws_store
 from supysonic.emo.strict_v2_contract import StrictOutputValidationError, validate_strict_output
 from tests.base import test_emo_ws as ws_tests

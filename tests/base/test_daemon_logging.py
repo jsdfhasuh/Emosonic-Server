@@ -192,7 +192,11 @@ class DaemonLoggingTestCase(unittest.TestCase):
 
         daemon = Daemon(config)
 
-        with patch("supysonic.daemon.server.Listener", return_value=fake_listener), patch(
+        # The listener and watcher are fakes. Keep the scheduler's background
+        # workers out of this logging test and later tests' temporary databases.
+        with patch.object(daemon.scheduler, "start") as start_scheduler, patch(
+            "supysonic.daemon.server.Listener", return_value=fake_listener
+        ), patch(
             "supysonic.daemon.server.SupysonicWatcher", return_value=fake_watcher
         ), patch("supysonic.daemon.server.Thread", return_value=fake_thread), patch(
             "supysonic.daemon.server.close_connection"
@@ -202,6 +206,7 @@ class DaemonLoggingTestCase(unittest.TestCase):
             "supysonic.daemon.server.get_secret_key", return_value=b"secret"
         ):
             daemon.run()
+            start_scheduler.assert_called_once_with()
 
         with open(os.path.join(self._tmp_dir, "daemon.log"), "r", encoding="utf-8") as f:
             content = f.read()

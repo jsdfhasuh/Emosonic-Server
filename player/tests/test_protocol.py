@@ -1,7 +1,7 @@
 import asyncio
 import unittest
 from unittest.mock import AsyncMock, patch
-from emosonic_player.protocol import CAPABILITIES, HEARTBEAT_INTERVAL_SECONDS, ProtocolClient, ProtocolError
+from legacy_v2.protocol import CAPABILITIES, HEARTBEAT_INTERVAL_SECONDS, ProtocolClient, ProtocolError
 
 
 class Socket:
@@ -114,7 +114,7 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
         await self.client.close()
         lost = asyncio.Event()
         self.client.on_disconnect = AsyncMock(side_effect=lost.set)
-        with patch('emosonic_player.protocol.HEARTBEAT_INTERVAL_SECONDS', .01):
+        with patch('legacy_v2.protocol.HEARTBEAT_INTERVAL_SECONDS', .01):
             await self.client.connect()
             self.socket.ping_seen.clear()
             await asyncio.wait_for(self.socket.ping_seen.wait(), 1)
@@ -167,7 +167,7 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                 raise asyncio.CancelledError
 
         with patch.object(self.socket, 'emit', side_effect=limit_first_ping), \
-                patch('emosonic_player.protocol.asyncio.sleep', side_effect=sleep):
+                patch('legacy_v2.protocol.asyncio.sleep', side_effect=sleep):
             with self.assertRaises(asyncio.CancelledError):
                 await self.client._heartbeat(generation)
         self.assertEqual(delays, [HEARTBEAT_INTERVAL_SECONDS, 2.4,

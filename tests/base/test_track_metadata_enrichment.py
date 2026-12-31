@@ -31,7 +31,7 @@ from supysonic.scanner_func.scanner_track_enrich import (
     runTrackMetadataEnrichmentPass,
 )
 
-from ..testbase import TestConfig
+from ..testbase import TestConfig, remove_test_database
 
 
 class StaticLLMMetadataProvider:
@@ -70,7 +70,7 @@ class TrackMetadataEnrichmentTestCase(unittest.TestCase):
     def tearDown(self):
         db.release_database()
         os.close(self._db_file[0])
-        os.remove(self._db_file[1])
+        remove_test_database(self._db_file[1])
 
     def _create_track(self, path="music/album/track.flac", folder=None, root=None):
         if root is None:
@@ -473,13 +473,13 @@ class TrackMetadataEnrichmentTestCase(unittest.TestCase):
         child = db.Folder.create(
             root=False,
             name="Child",
-            path="library/child",
+            path=os.path.join("library", "child"),
             parent=root,
         )
         grandchild = db.Folder.create(
             root=False,
             name="Grandchild",
-            path="library/child/grandchild",
+            path=os.path.join("library", "child", "grandchild"),
             parent=child,
         )
         track = self._create_track(

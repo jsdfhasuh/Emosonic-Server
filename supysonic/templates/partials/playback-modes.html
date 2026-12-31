@@ -1,0 +1,17 @@
+<div class="row-actions">
+  <button id="queue-shuffle" class="btn btn-sm" aria-pressed="false">{{ tr('Shuffle','随机') }}</button>
+  <button id="queue-repeat" class="btn btn-sm"></button>
+  <select class="form-select form-select-sm w-auto" id="queue-rate" aria-label="{{ tr('Speed','倍速') }}">
+    {% for speed in [0.5,0.75,1,1.25,1.5,1.75,2] %}<option value="{{ speed }}">{{ speed }}×</option>{% endfor %}
+  </select>
+</div>
+<dialog id="clear-choice" class="border rounded p-3 bg-body text-body">
+  <form method="dialog">
+    <p id="clear-message"></p>
+    <div class="row-actions">
+      <button class="btn" value="cancel" autofocus>{{ tr('Cancel','取消') }}</button>
+      <button class="btn" value="keepCurrent">{{ tr('Keep current','保留当前') }}</button>
+      <button class="btn btn-danger" value="all">{{ tr('Clear all','清空所有') }}</button>
+    </div>
+  </form>
+</dialog>

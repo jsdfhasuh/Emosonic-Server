@@ -4,7 +4,7 @@ from unittest import mock
 
 from peewee import OperationalError
 
-from supysonic.emo import ws as emo_ws
+from supysonic.emo import legacy_ws as emo_ws
 
 
 class EmoControlWatchdogTestCase(unittest.TestCase):

@@ -44,6 +44,7 @@ from .db_layer.emo import (
     EmoPlaybackLocalIntent,
     EmoPlaybackPrepareTransaction,
     EmoPermanentDeviceDecommission,
+    EmoSyncState,
 )
 from .db_layer.library import (
     Album,
@@ -67,6 +68,7 @@ from .db_layer.runtime import (
     release_database,
 )
 from .db_layer.schema import SCHEMA_VERSION, execute_sql_resource_script
+from .db_layer.serializers import serialize_track_child
 from .db_layer.track_metadata import (
     TrackMetadata,
     TrackMetadataEnrichmentTask,

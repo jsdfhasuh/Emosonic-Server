@@ -1,3 +1,4 @@
+# Historical 2.12 test fixture. Never loaded by the daemon.
 """Strict Follow receiver. Mirrored audio is never reported as local queue playback."""
 import asyncio
 import copy
@@ -9,8 +10,8 @@ import tempfile
 import time
 import uuid
 
-from .config import recovery_scope
-from .errors import PlaybackError
+from emosonic_player.config import recovery_scope
+from emosonic_player.errors import PlaybackError
 from .protocol import ProtocolError
 
 

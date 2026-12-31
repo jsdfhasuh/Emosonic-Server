@@ -342,6 +342,12 @@ class MpvPlayer:
             if type(actual) not in (int, float) or not math.isfinite(actual) or abs(actual - target) > 0.1:
                 raise MpvError("mpv_volume_unconfirmed")
 
+    async def set_mute(self, muted: bool) -> None:
+        async with self._operation():
+            await self._command(["set_property", "mute", muted])
+            if await self._command(["get_property", "mute"]) is not muted:
+                raise MpvError("mpv_mute_unconfirmed")
+
     async def stop(self) -> None:
         async with self._operation():
             self._invalidate()
@@ -362,7 +368,7 @@ class MpvPlayer:
             result = {"run_id": run, "process_generation": self._generation}
             for prop, key in (("audio-pts", "position_ms"), ("time-pos", "position_ms"),
                               ("duration", "duration_ms"), ("pause", "paused"), ("paused-for-cache", "buffering"),
-                              ("volume", "volume"), ("speed", "speed")):
+                              ("volume", "volume"), ("mute", "muted"), ("speed", "speed")):
                 if prop == "time-pos" and result.get("position_ms") is not None:
                     continue
                 before = asyncio.get_running_loop().time()

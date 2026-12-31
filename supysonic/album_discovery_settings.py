@@ -149,12 +149,16 @@ def load_album_discovery_apple_token(config: AlbumDiscoveryConfig) -> Optional[s
     return _secret(_section(config), "apple_music_developer_token_file", "APPLE_MUSIC_DEVELOPER_TOKEN")
 
 
+def load_oracle_access_token(config: AlbumDiscoveryConfig) -> Optional[str]:
+    return _secret(_section(config), "oracle_access_token_file", "ALBUM_DISCOVERY_ORACLE_ACCESS_TOKEN")
+
+
 def load_album_discovery_oracle_tokens(
     config: AlbumDiscoveryConfig,
 ) -> Tuple[Optional[str], Optional[str]]:
     section = _section(config)
     return (
-        _secret(section, "oracle_access_token_file", "ALBUM_DISCOVERY_ORACLE_ACCESS_TOKEN"),
+        load_oracle_access_token(config),
         _secret(section, "oracle_delivery_token_file", "ALBUM_DISCOVERY_ORACLE_DELIVERY_TOKEN"),
     )
 

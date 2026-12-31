@@ -9,9 +9,9 @@ from flask_socketio.test_client import SocketIOTestClient
 
 from supysonic.db import execute_sql_resource_script
 from supysonic.db_layer.core import db
-from supysonic.emo import ws as emo_ws
+from supysonic.emo import legacy_ws as emo_ws
 from supysonic.emo import ws_state as emo_ws_state
-from supysonic.emo.ws import (
+from supysonic.emo.legacy_ws import (
     _expire_handoff_complete,
     _expire_prepare,
     socketio,
@@ -479,7 +479,7 @@ class StrictV2HandoffTestCase(EmoWebSocketTestCase):
         }
         payload.update(overrides or {})
         with mock.patch(
-            "supysonic.emo.ws._server_time_ms",
+            "supysonic.emo.legacy_ws._server_time_ms",
             return_value=server_received_at_ms,
         ):
             target.emit(
@@ -1588,11 +1588,11 @@ class StrictV2HandoffTestCase(EmoWebSocketTestCase):
             raise RuntimeError("injected handoff status emit failure")
 
         with mock.patch(
-            "supysonic.emo.ws._broadcast_handoff_status",
+            "supysonic.emo.legacy_ws._broadcast_handoff_status",
             side_effect=fail_after_settlement,
         ):
             with mock.patch(
-                "supysonic.emo.ws._server_time_ms",
+                "supysonic.emo.legacy_ws._server_time_ms",
                 return_value=commit["payload"]["effectiveAtServerMs"],
             ):
                 target.emit("message", complete_request, namespace="/emo")
@@ -1624,7 +1624,7 @@ class StrictV2HandoffTestCase(EmoWebSocketTestCase):
         self.assertEqual(handoff["status"], "completed")
 
         with mock.patch(
-            "supysonic.emo.ws._server_time_ms",
+            "supysonic.emo.legacy_ws._server_time_ms",
             return_value=commit["payload"]["effectiveAtServerMs"],
         ):
             target.emit("message", complete_request, namespace="/emo")
@@ -2045,7 +2045,7 @@ class StrictV2HandoffTestCase(EmoWebSocketTestCase):
         _source, target, controller = self.connect_handoff_devices()
 
         with mock.patch(
-            "supysonic.emo.ws._send_playback_prepare",
+            "supysonic.emo.legacy_ws._send_playback_prepare",
             side_effect=RuntimeError("injected prepare emit failure"),
         ):
             first_messages = self.start_handoff(controller)
@@ -2168,7 +2168,7 @@ class StrictV2HandoffTestCase(EmoWebSocketTestCase):
             raise RuntimeError("injected commit emit failure")
 
         with mock.patch(
-            "supysonic.emo.ws._send_strict_handoff_commit",
+            "supysonic.emo.legacy_ws._send_strict_handoff_commit",
             side_effect=fail_after_settlement,
         ):
             target.emit("message", ready_request, namespace="/emo")
@@ -2419,7 +2419,7 @@ class StrictV2HandoffTestCase(EmoWebSocketTestCase):
             raise RuntimeError("injected cancel emit failure")
 
         with mock.patch(
-            "supysonic.emo.ws._broadcast_handoff_cancel",
+            "supysonic.emo.legacy_ws._broadcast_handoff_cancel",
             side_effect=fail_after_settlement,
         ):
             target.emit("message", ready_request, namespace="/emo")
@@ -2675,10 +2675,10 @@ class StrictV2HandoffTestCase(EmoWebSocketTestCase):
         }
 
         with mock.patch(
-            "supysonic.emo.ws._broadcast_handoff_cancel",
+            "supysonic.emo.legacy_ws._broadcast_handoff_cancel",
             side_effect=RuntimeError("injected cancel push failure"),
         ), mock.patch(
-            "supysonic.emo.ws._broadcast_handoff_status",
+            "supysonic.emo.legacy_ws._broadcast_handoff_status",
             side_effect=RuntimeError("injected status push failure"),
         ):
             controller.emit("message", cancel_request, namespace="/emo")
@@ -2722,7 +2722,7 @@ class StrictV2HandoffTestCase(EmoWebSocketTestCase):
             self.get_messages(client)
 
         with mock.patch(
-            "supysonic.emo.ws._server_time_ms",
+            "supysonic.emo.legacy_ws._server_time_ms",
             return_value=prepare["expiresAtMs"],
         ):
             _expire_prepare(start_ack["payload"]["prepareId"])
@@ -2757,10 +2757,10 @@ class StrictV2HandoffTestCase(EmoWebSocketTestCase):
             self.get_messages(client)
 
         with mock.patch(
-            "supysonic.emo.ws._broadcast_handoff_cancel",
+            "supysonic.emo.legacy_ws._broadcast_handoff_cancel",
             side_effect=RuntimeError("injected timeout cancel failure"),
         ), mock.patch(
-            "supysonic.emo.ws._server_time_ms",
+            "supysonic.emo.legacy_ws._server_time_ms",
             return_value=prepare["expiresAtMs"],
         ):
             _expire_prepare(start_ack["payload"]["prepareId"])
@@ -2807,7 +2807,7 @@ class StrictV2HandoffTestCase(EmoWebSocketTestCase):
         )
 
         with mock.patch(
-            "supysonic.emo.ws._server_time_ms",
+            "supysonic.emo.legacy_ws._server_time_ms",
             return_value=handoff["completeExpiresAtMs"],
         ):
             _expire_handoff_complete(start_ack["payload"]["handoffId"])
@@ -2924,10 +2924,10 @@ class StrictV2HandoffTestCase(EmoWebSocketTestCase):
         )
 
         with mock.patch(
-            "supysonic.emo.ws._broadcast_handoff_cancel",
+            "supysonic.emo.legacy_ws._broadcast_handoff_cancel",
             side_effect=RuntimeError("injected timeout cancel failure"),
         ), mock.patch(
-            "supysonic.emo.ws._server_time_ms",
+            "supysonic.emo.legacy_ws._server_time_ms",
             return_value=handoff["completeExpiresAtMs"],
         ):
             _expire_handoff_complete(start_ack["payload"]["handoffId"])
@@ -3241,7 +3241,7 @@ class StrictV2HandoffTestCase(EmoWebSocketTestCase):
             self.get_messages(client)
 
         with mock.patch(
-            "supysonic.emo.ws._broadcast_handoff_cancel",
+            "supysonic.emo.legacy_ws._broadcast_handoff_cancel",
             side_effect=RuntimeError("injected disconnect cancel failure"),
         ):
             target.disconnect(namespace="/emo")

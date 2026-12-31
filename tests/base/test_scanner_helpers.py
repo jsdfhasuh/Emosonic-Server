@@ -491,8 +491,11 @@ class ScannerHelpersTestCase(unittest.TestCase):
             ):
                 scanner_folder.scanFolder(scanner, root_folder, logger)
 
+            path = root_folder.path
+            if os.sep == "\\" or " " in path:
+                path = json.dumps(path, ensure_ascii=False)
             logger.info.assert_any_call(
-                f"scanner event=folder_start folder={root_folder.name} path={root_folder.path}",
+                f"scanner event=folder_start folder={root_folder.name} path={path}",
             )
             logger.info.assert_any_call(
                 f"scanner event=folder_end folder={root_folder.name} stopped=false",
