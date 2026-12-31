@@ -130,6 +130,23 @@ class RepairTest(TestBase):
         self.run_job()
         self.assertEqual(self.artist_match.call_args.args[1].id, fresh.id)
 
+    @patch("supysonic.metadata_repair.commons_portrait")
+    def test_commons_requires_opt_in_and_saves_lineage(self, commons):
+        url = "https://music.apple.com/cn/artist/456"
+        self.artist_match.return_value = Match(url, "")
+        credit = {"provider": "Wikimedia Commons", "author": "Photographer", "license": "CC BY 4.0"}
+        commons.return_value = self._image(""), credit
+        self.assertEqual(repair._artist(self.config, self.artist_task, self.root), "review")
+        commons.assert_not_called()
+        self.config.DAEMON["apple_metadata_commons"] = True
+        self.assertEqual(repair._artist(self.config, self.artist_task, self.root), "repaired")
+        commons.assert_called_once_with(url)
+        self.download.assert_not_called()
+        data = repair._profile(Artist.get_by_id(self.artist.id))
+        self.assertEqual(data["apple_music_url"], url)
+        self.assertEqual(data["portrait_source"], credit)
+        self.assertEqual(ReviewTask.get_by_id(self.artist_task.id).status, "confirmed")
+
     def test_manual_change_and_dismissal_during_request_win(self) -> None:
         def during_download(kind: str) -> Picture.Image:
             if kind == "photo":

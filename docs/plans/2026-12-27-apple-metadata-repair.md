@@ -46,3 +46,13 @@ Apple 搜索使用艺人名、专辑名和歌曲名。开通模型复核还需�
 - 国区没有找到证据时，对至少三首歌的专辑，可用 [Apple iTunes Search API](https://performance-partners.apple.com/search-api) 的美国区公开元数据补查主唱。要求专辑名和曲数唯一匹配，完整曲目表通过校验，每一首的碟号、曲序、版本标识和时长均能对齐，目标曲名和署名也必须符合。复用地区查询的限速，按天缓存最近 32 张专辑。仅使用曲目表与艺人编号，不请求试听内容，不更改用户地区或专辑投递设置。
 
 最终只下载国区同一艺人编号下的专用头像。中外文艺名不一致时仍需模型确认。证据冲突、只有专辑代用图或曲库资料已变更时不写入。用 `tests.base.test_apple_metadata`、`tests.base.test_metadata_repair` 和 `tests.base.test_regional_catalog` 复测，按原批次艺人去重并检查三种尺寸和审核状态。
+
+## 缺头像复核与暂停恢复（2026-12-31）
+
+艺人匹配遇到单次 HTTP 400 或 422 时，保留原请求的费用预留和输入标记，五分钟后允许处理其他输入。再次连续拒绝、凭据错误、额度不足或用量不明时仍会暂停。HTTP 408 和 409 按临时故障退避。日志记录工作类型、HTTP 状态、分类、暂停类型和时间，不记录上游正文、提示或凭据。硬暂停必须排查后再由运维人员恢复，不能凭时间戳清除。
+
+对同一首歌有很多位歌手的情况，可以从歌曲详情的演唱人员列表核对姓名和专用头像资源。保留歌曲、专辑、时长、版本与主唱核验。热门曲目不足时按已找到的 Apple 艺人编号查询 iTunes 美国区该艺人的曲目列表。客串必须同时核实主唱及客串署名，遇到翻译差异时还需模型复核。姓名相同不足以认定是同一个人。
+
+在 `[daemon]` 设 `apple_metadata_commons = yes` 可开启 Wikimedia Commons 照片补充，默认关闭。仅当录音署名已经核实，Apple 中国区同一艺人页没有专用头像时启用。依据公开的 Apple 艺人编号查询 Wikidata，要求唯一人物和唯一照片，保留来源、作者、许可及图片处理说明到艺人 `info.json` 的 `portrait_source`。只向 Wikidata 发送 Apple 编号，不发送本地路径、听歌记录或模型提示。未核实的照片、合唱团和专辑代用图不会写入。关闭该开关只停止后续查询。
+
+验证时核对 `tests.base.test_openai_recommendations`、`tests.base.test_metadata_repair`、`tests.base.test_apple_metadata`、`tests.base.test_commons_portrait`，以及修改前后同一批歌手的待审状态与三种尺寸文件。

@@ -6,14 +6,15 @@ from uuid import uuid4
 
 from PIL import Image
 
-from supysonic.album_discovery_catalog import CatalogAlbum, CatalogError, CatalogTrack
+from supysonic.album_discovery_catalog import CatalogAlbum, CatalogArtist, CatalogError, CatalogTrack
 from supysonic.album_discovery_public_catalog import PublicAppleMusicCatalog, _parse_page
 from supysonic.apple_metadata import (
     _metadata_release, download_artwork, match_album, match_artist, match_artist_again,
     representative_tracks,
 )
 from supysonic.artist_recordings import (
-    _itunes_credit, _itunes_release, _release_credit, _release_ids, _same_title, match_artist_recordings,
+    _indexed_credit, _itunes_credit, _itunes_release, _release_credit, _release_ids, _same_title,
+    _vocal_credit, match_artist_recordings,
 )
 from supysonic.db import Album, Artist, Track
 
@@ -82,6 +83,55 @@ class CatalogMatchTest(TestCase):
         self.assertIsNone(match_artist(self.catalog, self.artist, self.tracks))
         self.header["circleArtwork"] = self.header["fallbackArtwork"]
         self.assertIsNone(match_artist(self.catalog, self.artist, self.tracks))
+        verified = match_artist(self.catalog, self.artist, self.tracks, allow_unpictured=True)
+        self.assertEqual((verified.url, verified.artwork), (ARTIST, ""))
+        self.header["title"] = "Different artist"
+        self.assertIsNone(match_artist(self.catalog, self.artist, self.tracks, allow_unpictured=True))
+
+    @patch("supysonic.artist_recordings._LOOKUP")
+    def test_extended_artist_list_verifies_host_slot_and_edition(self, lookup):
+        guest = Artist(id=uuid4(), name="Guest")
+        label = CatalogArtist("456", "Guest")
+        lookup.storefront = "us"
+        header = {"wrapperType": "artist", "artistName": "Guest", "artistId": 456}
+        song = {"wrapperType": "track", "kind": "song", "artistName": "Singer & Guest",
+                "artistId": 999, "trackName": "First", "trackId": 1001, "trackTimeMillis": 181400,
+                "trackNumber": 1, "discNumber": 1, "trackCount": 2, "collectionName": "Collection",
+                "collectionId": 123, "collectionViewUrl": ALBUM.replace("/cn/", "/us/") + "?i=1001"}
+        def match(**extra):
+            lookup._results.return_value = [header, dict(song, **extra)]
+            return _indexed_credit(guest, self.tracks, label, lambda _: False)
+        self.assertEqual(match(), self.tracks[0])
+        self.assertEqual(match(artistName="Singer", trackName="First (with Guest)"), self.tracks[0])
+        for change in (dict(artistName="Singer"), dict(artistName="Other & Guest"),
+                       dict(artistName="Singer & Guest Two"), dict(trackNumber=2),
+                       dict(trackName="First (Live)"), dict(trackTimeMillis=190000),
+                       dict(collectionName="Unrelated"), dict(trackId=222)):
+            self.assertIsNone(match(**change))
+        with patch("supysonic.artist_recordings._song_id", return_value="222"):
+            self.assertIsNone(match())
+        header["artistId"] = 777
+        self.assertIsNone(match())
+
+    @patch("supysonic.artist_recordings._candidates")
+    def test_ensemble_vocalist_requires_same_dedicated_art_and_song(self, candidates):
+        candidates.return_value = {"456": CatalogArtist("456", "Singer")}
+        data = {"url": "https://music.apple.com/cn/song/1001", "inAlbum": {"url": ALBUM}}
+        credit = {"name": "Singer", "roleNames": ["声乐"], "artwork": self.header["artwork"]}
+        detail = Mock(schema={"audio": data})
+        detail.rows.return_value = [credit]
+        self.catalog._song_detail.return_value = detail, {"title": "First"}
+        def match():
+            return _vocal_credit(self.catalog, self.artist, "1001", "123", "First", [])
+        self.assertEqual(match().artist_id, "456")
+        credit["roleNames"] = ["吉他"]
+        self.assertIsNone(match())
+        credit["roleNames"] = ["声乐"]
+        credit["artwork"] = {"dictionary": {"url": ART.replace("b.jpg", "different.jpg")}}
+        self.assertIsNone(match())
+        credit["artwork"] = self.header["artwork"]
+        data["inAlbum"]["url"] = ALBUM.replace("123", "222")
+        self.assertIsNone(match())
 
     def test_name_alone_cannot_identify_artist(self) -> None:
         self.tracks[0].duration = 194

@@ -188,6 +188,22 @@ def _pause(
     return deadline
 
 
+def _provider_failure(workload: str, state: dict, details: dict) -> tuple[bool, str]:
+    """Classify the rejection without persisting a provider body or user text."""
+    status = details.get("upstreamStatus")
+    if details.get("quotaExhausted"):
+        return True, "quota"
+    if status in (401, 403):
+        return True, "access"
+    if details.get("retryable") or status in (408, 409):
+        return False, "temporary"
+    if workload == "metadata_match" and status in (400, 422):
+        # A single input can be rejected independently of other artists. The
+        # input marker prevents replay. Stop on consecutive bad requests.
+        return state["n"] > 0, "metadata_request"
+    return True, "rejected"
+
+
 def _validate_json(value: object, schema: Mapping[str, object]) -> None:
     """Validate the deliberately small schema vocabulary used by these prompts."""
     if "anyOf" in schema:
@@ -343,10 +359,14 @@ def request_recommendation_json(config: object, messages: list, schema: dict, *,
                 if response.status_code != 200:
                     details = _extract_upstream_error(response, api_key=settings["api_key"])
                     # Never infer zero billable usage from an HTTP status alone.
-                    hard = details.get("quotaExhausted", False) or not details.get("retryable", False)
+                    hard, category = _provider_failure(workload, state, details)
                     retry_hint = details.get("retryAfterSeconds", 0)
                     retry_hint = min(86400, max(0, int(retry_hint))) if isinstance(retry_hint, (int, float)) and math.isfinite(retry_hint) else 0
                     deadline = _pause(state_key, state, state_version, hard=hard, retry_after=retry_hint)
+                    logger.warning(
+                        "openai_recommendation_rejected workload=%s status=%s category=%s hard=%s retry_at=%s",
+                        workload, response.status_code, category, hard, deadline,
+                    )
                     raise OpenAIRecommendationError("OpenAI rejected the recommendation request.", reason="upstream", retry_at=deadline)
                 try:
                     result = response.json()

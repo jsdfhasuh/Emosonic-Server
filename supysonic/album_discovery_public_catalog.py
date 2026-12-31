@@ -137,7 +137,7 @@ def _parse_page(html, kind, identifier):
             if not isinstance(identifier, str):
                 return False
             if kind == "song":
-                return identifier == "songDetail"
+                return identifier in ("songDetail", "performer")
             if kind == "search":
                 return identifier in ("track-section - song", "square-section - album",
                                       "bubble-section - artist")

@@ -224,7 +224,7 @@ def _credit_rows(catalog: PublicAppleMusicCatalog, track: Track, name: str,
 
 
 def _artist_image(catalog: PublicAppleMusicCatalog, artist_id: str, name: str,
-                  assisted: bool) -> Match | None:
+                  assisted: bool, *, allow_unpictured: bool = False) -> Match | None:
     page = catalog._page("artist", artist_id)
     for section in page.sections if page else ():
         if ".ArtistDetailHeader-" not in section:
@@ -237,6 +237,8 @@ def _artist_image(catalog: PublicAppleMusicCatalog, artist_id: str, name: str,
             artwork = _artwork(row, "circleArtwork") or _artwork(row)
             if artwork and artwork != _artwork(row, "fallbackArtwork"):
                 return Match(page.canonical, artwork, assisted=assisted)
+            if allow_unpictured:
+                return Match(page.canonical, "", assisted=assisted)
     return None
 
 
@@ -319,7 +321,7 @@ def _search_recordings(catalog: PublicAppleMusicCatalog, queries: list[tuple[Tra
 
 
 def match_artist_again(catalog: PublicAppleMusicCatalog, artist: Artist, samples: list[Track],
-                       hints: dict, check: NameCheck) -> Match | None:
+                       hints: dict, check: NameCheck, *, allow_unpictured: bool = False) -> Match | None:
     """Model suggestions are search keys. Only Apple credits supply artist IDs."""
     original = artist.get_artist_name()
     aliases = {normalized(n): n for n in hints["aliases"] if normalized(n) != normalized(original)}
@@ -378,11 +380,11 @@ def match_artist_again(catalog: PublicAppleMusicCatalog, artist: Artist, samples
     if (normalized(original) != normalized(label) or any(_track_name(a) != _track_name(b) for a, b in pairs)):
         if not check({"kind": "artist", "names": [original, label], "title_pairs": pairs}):
             return None
-    return _artist_image(catalog, identifier, label, True)
+    return _artist_image(catalog, identifier, label, True, allow_unpictured=allow_unpictured)
 
 
 def match_artist(catalog: PublicAppleMusicCatalog, artist: Artist, tracks: Sequence[Track],
-                 check: NameCheck | None = None) -> Match | None:
+                 check: NameCheck | None = None, *, allow_unpictured: bool = False) -> Match | None:
     """Use a verified recording credit, including guests, never a name-only hit."""
     name = artist.get_artist_name()
     if normalized(name) in {"", "unknown", "unknown artist", "群星", "various artists", "未知艺术家"}:
@@ -409,12 +411,12 @@ def match_artist(catalog: PublicAppleMusicCatalog, artist: Artist, tracks: Seque
             return None
         if exact:
             key, label = next(iter(exact.items()))
-            return _artist_image(catalog, key, label, False)
+            return _artist_image(catalog, key, label, False, allow_unpictured=allow_unpictured)
         if check and len(alternatives) == 1:
             key, label = next(iter(alternatives.items()))
             if check({"kind": "artist", "names": [name, label],
                       "recording": track.title, "album": track.album.name}):
-                return _artist_image(catalog, key, label, True)
+                return _artist_image(catalog, key, label, True, allow_unpictured=allow_unpictured)
             return None
     # For translated track titles, the complete verified release can still
     # identify its own album artist. Never use this for an incidental guest.
@@ -428,5 +430,6 @@ def match_artist(catalog: PublicAppleMusicCatalog, artist: Artist, tracks: Seque
                        and normalized(_text(credit.get("name"))) == normalized(name)
                        and (key := _identity(credit.get("url"), "artist"))} if page else set()
             if len(credits) == 1:
-                return _artist_image(catalog, credits.pop(), name, result.assisted)
+                return _artist_image(catalog, credits.pop(), name, result.assisted,
+                                     allow_unpictured=allow_unpictured)
     return None

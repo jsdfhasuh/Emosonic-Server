@@ -28,6 +28,7 @@ from .apple_metadata import (
 from .artist_charts import normalized
 from .artist_recordings import match_artist_recordings
 from .artist_recommendations import artist_tracks
+from .commons_portrait import commons_portrait
 from .config import DefaultConfig
 from .covers import readable_cover, write_artist_images
 from .db import Album, Artist, Image, Meta, ReviewTask, Track, connection_scope, db, now
@@ -302,16 +303,20 @@ def _has_portrait(artist: Artist, profile: dict) -> bool:
 
 
 def _install_portrait(root: Path, artist: Artist, profile: dict, match: Match,
-                      picture: Picture.Image) -> None:
+                      picture: Picture.Image, attribution: dict | None = None) -> None:
     directory = root / "artist" / str(artist.id)
     directory.mkdir(parents=True, exist_ok=True)
     # The old profile (possibly from a different provider) remains intact.
-    target = directory / ("apple-" + uuid4().hex)
+    target = directory / (("commons-" if attribution else "apple-") + uuid4().hex)
     with TemporaryDirectory(dir=directory) as tmp:
         stage = Path(tmp)
         paths = write_artist_images(stage, picture)
         data = dict(profile, image={k: str(target / Path(v).name) for k, v in paths.items()},
                     apple_music_url=match.url)
+        if attribution:
+            data["portrait_source"] = attribution
+        else:
+            data.pop("portrait_source", None)
         (stage / "info.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
         stage.rename(target)
     artist.artist_info_json = str(target / "info.json")
@@ -331,20 +336,30 @@ def _artist(config: DefaultConfig, task: ReviewTask, root: Path, *,
         return "alias"
     tracks = artist_tracks(artist)
     checker = (lambda data: _check_names(config, data)) if config.DAEMON.get("apple_metadata_llm") is True else None
+    commons = config.DAEMON.get("apple_metadata_commons") is True
     with requests.Session() as session:
         catalog = PublicAppleMusicCatalog(session=session)
-        match = None if retry_only or recordings_only else match_artist(catalog, artist, tracks, checker)
+        match = None if retry_only or recordings_only else match_artist(
+            catalog, artist, tracks, checker, allow_unpictured=commons,
+        )
         if (not match and checker and tracks and normalized(artist.name) not in
                 {"", "unknown", "unknown artist", "群星", "various artists", "未知艺术家"}):
             samples = representative_tracks(artist, tracks)
             hints = _search_hints(config, artist, samples) if samples else {}
             if not recordings_only and (hints.get("works") or hints.get("aliases")):
-                match = match_artist_again(catalog, artist, samples, hints, checker)
+                match = match_artist_again(catalog, artist, samples, hints, checker, allow_unpictured=commons)
             if not match and samples:
-                match = match_artist_recordings(catalog, artist, samples, hints, checker)
+                match = match_artist_recordings(catalog, artist, samples, hints, checker,
+                                                allow_unpictured=commons, extended=True)
     if not match:
         return "review"
-    picture = download_artwork(match.artwork)
+    attribution = None
+    if match.artwork:
+        picture = download_artwork(match.artwork)
+    elif commons and (photo := commons_portrait(match.url)):
+        picture, attribution = photo
+    else:
+        return "review"
     with db.atomic():
         fresh = Artist.get_or_none(Artist.id == artist.id)
         if (not fresh or fresh.real_artist_id or fresh.name != artist.name
@@ -353,7 +368,7 @@ def _artist(config: DefaultConfig, task: ReviewTask, root: Path, *,
                 or not _artist_tasks().where(ReviewTask.id == task.id).exists()
                 or _track_keys(artist_tracks(fresh)) != _track_keys(tracks)):
             return "changed"
-        _install_portrait(root, fresh, profile, match, picture)
+        _install_portrait(root, fresh, profile, match, picture, attribution)
         _resolve(task, buildArtistReviewSnapshot(fresh), clean=True)
         for alias in fresh.aliases:
             for pending in _artist_tasks().where(ReviewTask.entity_id == str(alias.id)):

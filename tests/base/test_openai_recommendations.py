@@ -394,6 +394,59 @@ class OpenAIRecommendationsTestCase(unittest.TestCase):
         self.assertNotIn("test-private-key", str(caught.exception))
         self.assertTrue(json.loads(Meta.get_by_id(STATE_KEY).value)["hard"])
 
+    def test_metadata_rejection_cools_down_then_other_inputs_can_run(self):
+        self.response.status_code = 400
+        self.response.json.return_value = {"error": {"message": "private request details"}}
+        with patch("supysonic.openai_recommendations.time.time", return_value=10000):
+            with self.assertLogs("supysonic.openai_recommendations", "WARNING") as logs:
+                with self.assertRaises(OpenAIRecommendationError) as error:
+                    self.call("metadata_match")
+            self.assertEqual(error.exception.reason, "upstream")
+            self.assertIn("status=400 category=metadata_request hard=False", logs.output[0])
+            self.assertNotIn("private", str(logs.output))
+            self.assertNotIn("test-private-key", str(logs.output))
+            with self.assertRaises(OpenAIRecommendationError) as blocked:
+                self.call("metadata_match")
+            self.assertEqual(blocked.exception.reason, "paused")
+            self.post.assert_called_once()
+        reserved = self.budget.snapshot()["day_reserved_micro_usd"]
+        self.assertGreater(reserved, 0)
+        self.response.status_code = 200
+        self.response.json.return_value = completion()
+        with patch("supysonic.openai_recommendations.time.time", return_value=10301):
+            self.assertTrue(self.call("metadata_match")["ok"])
+        self.assertIsNone(Meta.get_or_none(Meta.key == STATE_KEY))
+        self.assertEqual(self.budget.snapshot()["day_reserved_micro_usd"], reserved)
+
+    def test_repeated_invalid_metadata_or_access_failure_stops_calls(self):
+        for status, attempts in ((400, 2), (422, 2), (401, 1), (403, 1), (404, 1)):
+            with self.subTest(status=status):
+                Meta.delete().where(Meta.key == STATE_KEY).execute()
+                self.post.reset_mock()
+                self.response.status_code = status
+                self.response.json.return_value = {"error": {"message": "rejected"}}
+                for n in range(attempts + 1):
+                    with patch("supysonic.openai_recommendations.time.time", return_value=10000 + n * 3600):
+                        with self.assertRaises(OpenAIRecommendationError) as error:
+                            self.call("metadata_match")
+                        self.assertEqual(error.exception.reason, "paused" if n == attempts else "upstream")
+                self.assertTrue(json.loads(Meta.get_by_id(STATE_KEY).value)["hard"])
+                self.assertEqual(self.post.call_count, attempts)
+
+    def test_timeout_and_conflict_responses_back_off_without_resending(self):
+        for status in (408, 409):
+            with self.subTest(status=status):
+                Meta.delete().where(Meta.key == STATE_KEY).execute()
+                self.post.reset_mock()
+                self.response.status_code = status
+                self.response.json.return_value = {}
+                with self.assertRaises(OpenAIRecommendationError):
+                    self.call("metadata_match")
+                state = json.loads(Meta.get_by_id(STATE_KEY).value)
+                self.assertFalse(state["hard"])
+                self.assertGreater(state["u"], 0)
+                self.post.assert_called_once()
+
     def test_bad_configuration_and_oversize_never_send(self):
         for overrides in ({"api_base_url": "https://other.example/v1"},
                           {"daily_model": "other"}, {"_budget_config": {}},

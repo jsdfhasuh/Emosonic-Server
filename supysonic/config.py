@@ -115,6 +115,7 @@ class DefaultConfig:
         "apple_metadata_interval": 60,
         "apple_metadata_batch_size": 8,
         "apple_metadata_llm": False,
+        "apple_metadata_commons": False,
         "apple_metadata_dir": "",
         "track_metadata_enrichment": False,
         "track_metadata_enrichment_provider": "local",

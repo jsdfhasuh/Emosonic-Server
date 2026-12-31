@@ -6,20 +6,23 @@ from functools import lru_cache
 import re
 from threading import Lock
 import time
+from urllib.parse import parse_qs, urlsplit
 
 from .album_discovery_catalog import CatalogAlbum, CatalogArtist, catalog_identifier
 from .album_discovery_public_catalog import (
     PublicAppleMusicCatalog, _artists, _descriptor, _identity, _items, _object, _text,
 )
-from .apple_metadata import Match, NameCheck, _aligned, _artist_image, _edition, _name, _song_id, _track_name
+from .apple_metadata import (
+    Match, NameCheck, _aligned, _artist_image, _artwork, _edition, _name, _song_id, _track_name,
+)
 from .artist_charts import _link_title, normalized
 from .db import Artist, Track
-from .regional_catalog import _Lookup, _manifest
+from .regional_catalog import _Lookup, _manifest, _song
 
 
 _LOOKUP = _Lookup("us")
 _LOOKUP_LOCK = Lock()
-_FEATURE = re.compile(r"\s*[\[(](?:feat\.?|ft\.?|featuring)\s+([^()\[\]]+)[\])]$", re.I)
+_FEATURE = re.compile(r"\s*[\[(](?:feat\.?|ft\.?|featuring|with)\s+([^()\[\]]+)[\])]$", re.I)
 _SOURCE = re.compile(r'\s*\(from (?:the (?:series|film|movie) |["“])[^()]*\)$', re.I)
 
 
@@ -100,16 +103,24 @@ def _on_profile(catalog: PublicAppleMusicCatalog, artist: Artist, candidate: Cat
     return None
 
 
+def _candidates(catalog: PublicAppleMusicCatalog, artist: Artist, aliases: list[str]) -> dict[str, CatalogArtist]:
+    names = {normalized(n) for n in [artist.name, *aliases]}
+    candidates = {}
+    for term in [artist.name, *aliases[:1]]:
+        page = catalog._page("search", term)
+        for row in page.rows("bubble-section - artist") if page else ():
+            identifier = _descriptor(row, "artist")
+            label = _text(row.get("title"))
+            if identifier and normalized(label) in names:
+                candidates[identifier] = CatalogArtist(identifier, label)
+        if candidates:
+            break
+    return candidates
+
+
 def _profiles(catalog: PublicAppleMusicCatalog, artist: Artist, samples: list[Track],
               aliases: list[str]) -> dict[str, tuple[CatalogArtist, Track]]:
-    names = {normalized(n) for n in [artist.name, *aliases]}
-    page = catalog._page("search", artist.name)
-    candidates = {}
-    for row in page.rows("bubble-section - artist") if page else ():
-        identifier = _descriptor(row, "artist")
-        label = _text(row.get("title"))
-        if identifier and normalized(label) in names:
-            candidates[identifier] = CatalogArtist(identifier, label)
+    candidates = _candidates(catalog, artist, aliases)
     if not candidates or len(candidates) > 4:
         return {}
     hits = {}
@@ -117,6 +128,35 @@ def _profiles(catalog: PublicAppleMusicCatalog, artist: Artist, samples: list[Tr
         if track := _on_profile(catalog, artist, candidate, samples):
             hits[identifier] = candidate, track
     return hits
+
+
+def _vocal_credit(catalog: PublicAppleMusicCatalog, artist: Artist, song: str, album: str,
+                  title: str, aliases: list[str]) -> CatalogArtist | None:
+    """Artist links stop at ten on some ensemble recordings. Check the vocal credits."""
+    page, detail = catalog._song_detail(song)
+    audio = _object(page.schema.get("audio")) if page else {}
+    if (_identity(audio.get("url"), "song") != song
+            or _identity(_object(audio.get("inAlbum")).get("url"), "album") != album
+            or _track_name(_text(detail.get("title"))) != _track_name(title)):
+        return None
+    names = {normalized(n) for n in [artist.name, *aliases]}
+    vocalists = [r for r in page.rows("performer") if isinstance(r, dict)
+                 and normalized(_text(r.get("name"))) in names
+                 and {"声乐", "主唱", "Vocals", "Lead Vocals"}.intersection(_items(r.get("roleNames")))]
+    if len(vocalists) != 1:
+        return None
+    vocalist = vocalists[0]
+    path = urlsplit(_artwork(vocalist)).path.rsplit("/", 1)[0]
+    if not re.match(r"^/image/thumb/(?:AMCArtistImages|Features)\d*/v4/", path):
+        return None
+    matches = []
+    for candidate in list(_candidates(catalog, artist, aliases).values())[:4]:
+        if normalized(candidate.name) != normalized(vocalist["name"]):
+            continue
+        image = _artist_image(catalog, candidate.artist_id, candidate.name, True)
+        if image and urlsplit(image.artwork).path.rsplit("/", 1)[0] == path:
+            matches.append(candidate)
+    return matches[0] if len(matches) == 1 else None
 
 
 def _release_ids(catalog: PublicAppleMusicCatalog, track: Track, track_count: int):
@@ -189,6 +229,8 @@ def _release_credit(catalog: PublicAppleMusicCatalog, identifier: str, artist: A
         return possible[0]
     if not possible and len(credits) == 1 and track.artist_id == artist.id:
         return credits[0]  # A different spelling still needs an affirmative name check.
+    if not possible and track.artist_id != artist.id:
+        return _vocal_credit(catalog, artist, ids[0], identifier, title, aliases)
     return None
 
 
@@ -239,8 +281,68 @@ def _itunes_credit(catalog: PublicAppleMusicCatalog, artist: Artist, track: Trac
     return None
 
 
+def _indexed_recordings(identifier: str) -> tuple[str, list[dict]]:
+    """The artist lookup includes guest performances outside the short CN chart."""
+    with _LOOKUP_LOCK:
+        rows = _LOOKUP._results("https://itunes.apple.com/lookup",
+                                {"id": identifier, "entity": "song", "limit": 200})
+    headers = [r for r in rows if r.get("wrapperType") == "artist"]
+    if len(headers) != 1 or str(headers[0].get("artistId")) != identifier:
+        return "", []
+    label = _text(headers[0].get("artistName"))
+    if not label:
+        return "", []
+    tracks = []
+    for row in rows:
+        song = _song(row, _LOOKUP.storefront)
+        if not song or type(row.get("discNumber")) is not int or type(row.get("trackNumber")) is not int:
+            continue
+        if parse_qs(urlsplit(row["collectionViewUrl"]).query).get("i") != [song["track_id"]]:
+            continue
+        tracks.append(dict(song, disc=row["discNumber"], number=row["trackNumber"]))
+    return label, tracks
+
+
+def _indexed_credit(artist: Artist, samples: list[Track], candidate: CatalogArtist,
+                    check: NameCheck) -> Track | None:
+    label, rows = _indexed_recordings(candidate.artist_id)
+    names = {normalized(candidate.name), normalized(label)}
+    for track in samples[:4]:
+        guest = track.artist_id != artist.id
+        for row in rows:
+            if (not track.duration or abs(track.duration - row["duration"]) > 2
+                    or (track.disc or 1, track.number) != (row["disc"], row["number"])
+                    or _edition(track.title) != _edition(row["title"])
+                    or (expected := _song_id(track)) and expected != row["track_id"]):
+                continue
+            if guest:
+                # The iTunes artistId often belongs to the host. Both names must be
+                # credited, and this song must occur on the guest's own artist list.
+                credits = set(re.split(r"\s*(?:,|&|、)\s*", normalized(row["artist"])))
+                host = normalized(track.artist.name)
+                if host not in credits or host in names:
+                    continue
+                feature = _FEATURE.search(normalized(row["title"]))
+                if feature:
+                    credits.update(re.split(r"\s*(?:,|&|、)\s*", feature[1]))
+                if not names.intersection(credits):
+                    continue
+            elif row["artist_id"] != candidate.artist_id or normalized(row["artist"]) not in names:
+                continue
+            if _same_title(track.title, row["title"]) and _name(track.album.name) == _name(row["album"]):
+                return track
+            if not (guest or _name(track.album.name) == _name(row["album"])):
+                continue
+            if check({"kind": "artist", "names": [artist.name, candidate.name],
+                      "title_pairs": [(track.title, row["title"]), (track.album.name, row["album"])],
+                      "credited_as": row["artist"]}):
+                return track
+    return None
+
+
 def match_artist_recordings(catalog: PublicAppleMusicCatalog, artist: Artist, samples: list[Track],
-                            hints: dict, check: NameCheck) -> Match | None:
+                            hints: dict, check: NameCheck, *, allow_unpictured: bool = False,
+                            extended: bool = False) -> Match | None:
     """Use actual library tracks even if the model returned no representative works."""
     if not samples:
         return None
@@ -263,6 +365,12 @@ def match_artist_recordings(catalog: PublicAppleMusicCatalog, artist: Artist, sa
                 hits[credit.artist_id] = credit, track
         if not hits and (credit := _itunes_credit(catalog, artist, track, local, aliases)):
             hits[credit.artist_id] = credit, track
+    if not hits and extended:
+        candidates = _candidates(catalog, artist, aliases)
+        if len(candidates) <= 4:
+            for key, candidate in candidates.items():
+                if track := _indexed_credit(artist, samples, candidate, check):
+                    hits[key] = candidate, track
     if len(hits) != 1:
         return None
     candidate, track = next(iter(hits.values()))
@@ -271,4 +379,5 @@ def match_artist_recordings(catalog: PublicAppleMusicCatalog, artist: Artist, sa
         "recording": track.title, "album": track.album.name,
     }):
         return None
-    return _artist_image(catalog, candidate.artist_id, candidate.name, True)
+    return _artist_image(catalog, candidate.artist_id, candidate.name, True,
+                         allow_unpictured=allow_unpictured)
