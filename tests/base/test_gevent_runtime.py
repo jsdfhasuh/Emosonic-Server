@@ -7,6 +7,80 @@ import unittest
 
 
 class GeventRuntimeTestCase(unittest.TestCase):
+    def test_slow_media_reads_allow_realtime_callbacks_and_keep_ranges(self):
+        self.run_isolated(
+            """
+            from supysonic.server.gevent import GeventServer
+            GeventServer.prepare_runtime()
+
+            from pathlib import Path
+            from threading import get_native_id
+            from types import SimpleNamespace
+            from unittest.mock import patch
+
+            import gevent
+            import werkzeug.utils
+            from flask import Flask, has_app_context, request
+            from gevent import monkey
+            from supysonic.api import media
+
+            app = Flask(__name__)
+            app.config["TRANSCODING"] = {}
+            source = Path("tests/assets/formats/silence.flac").resolve()
+            track = SimpleNamespace(
+                path=str(source), id="track", suffix=lambda: "flac",
+                bitrate=320, duration=2, has_art=True, mimetype="audio/flac",
+            )
+            hub_thread = get_native_id()
+            loop = gevent.get_hub().loop
+            calls = []
+            files = []
+            parse = media.mediafile.MediaFile
+
+            def slow_io(label):
+                assert get_native_id() != hub_thread, label
+                assert not has_app_context()
+                release = monkey.get_original("_thread", "allocate_lock")()
+                release.acquire()
+                loop.run_callback_threadsafe(release.release)
+                assert release.acquire(timeout=5), "realtime loop stalled during " + label
+                calls.append(label)
+
+            def read_metadata(path):
+                slow_io("metadata")
+                return parse(path)
+
+            def open_stream(path, mode):
+                stream = open(path, mode)
+                files.append(stream)
+                read = stream.read
+                def delayed_read(size):
+                    slow_io("stream")
+                    return read(size)
+                stream.read = delayed_read
+                return stream
+
+            with patch.object(media, "get_entity", return_value=track), \\
+                 patch.object(media, "_should_record_playback", return_value=False), \\
+                 patch.object(media.mediafile, "MediaFile", side_effect=read_metadata), \\
+                 patch.object(werkzeug.utils, "open", open_stream, create=True), \\
+                 patch.object(media, "open", open_stream, create=True):
+                for variant in ("original", "flac_no_picture"):
+                    with app.test_request_context(
+                        "/rest/stream.view?variant=" + variant,
+                        headers={"Range": "bytes=-8"},
+                    ):
+                        request.client = SimpleNamespace(format=None, bitrate=None)
+                        with media.stream_media() as response:
+                            assert response.status_code == 206
+                            assert b"".join(response.response) == source.read_bytes()[-8:]
+                        assert files[-1].closed
+            assert calls.count("metadata") == 1
+            assert calls.count("stream") >= 2
+            assert len(files) == 2
+            """
+        )
+
     def test_flac_cache_writer_yields_to_other_requests_and_builds_once(self):
         self.run_isolated(
             """

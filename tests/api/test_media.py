@@ -20,6 +20,7 @@ import mediafile
 from mutagen.flac import FLAC
 from PIL import Image
 
+from supysonic.api.media import _FlacNoPictureFile, _open_flac_no_picture
 from supysonic.db import Folder, Artist, Album, Track
 
 from .apitestbase import ApiTestBase
@@ -205,7 +206,124 @@ class MediaTestCase(ApiTestBase):
             self.assertEqual(len(FLAC(BytesIO(rv.data)).pictures), 0)
         self.assertEqual(Track[trackid].play_count, 1)
 
-    def test_flac_no_picture_retry_and_cached_range(self):
+    def test_flac_picture_padding_preserves_audio_and_byte_ranges(self):
+        track = Track[self.format_trackids["flac"]]
+        args = {
+            "u": "alice", "p": "Alic3", "c": "tests", "id": str(track.id),
+            "variant": "flac_no_picture",
+        }
+        endpoint = "/rest/stream.view"
+        original = Path(track.path).read_bytes()
+        flac = FLAC(BytesIO(original))
+        audio_start = 4 + sum(4 + len(block.write()) for block in flac.metadata_blocks)
+        audio = original[audio_start:]
+        prefix = original[:4 + 4 + 34]  # native marker and STREAMINFO
+        picture = flac.pictures[0]
+        first = picture.write()
+        picture.data += bytes(70_000)
+        last = picture.write()
+        first_length = len(first).to_bytes(3, "big")
+        last_length = len(last).to_bytes(3, "big")
+        source = (
+            prefix + b"\x06" + first_length + first
+            + b"\x86" + last_length + last + audio
+        )
+        expected = (
+            prefix + b"\x01" + first_length + bytes(len(first))
+            + b"\x81" + last_length + bytes(len(last)) + audio
+        )
+        with tempfile.TemporaryDirectory() as directory, patch(
+            "supysonic.api.media._get_or_create_flac_no_picture",
+            side_effect=AssertionError("native FLAC must not materialize a copy"),
+        ):
+            path = Path(directory) / "pictures.flac"
+            path.write_bytes(source)
+            track.path = str(path)
+            track.save()
+            with closing(self.client.get(endpoint, query_string=args)) as response:
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.data, expected)
+                self.assertEqual(FLAC(BytesIO(response.data)).pictures, [])
+                self.assertEqual(response.headers["EmoSonic-Source-Attached-Picture-Count"], "2")
+                self.assertNotEqual(
+                    response.headers["EmoSonic-Media-Fingerprint"],
+                    response.headers["EmoSonic-Sanitized-Fingerprint"],
+                )
+                etag = response.headers["ETag"]
+            last_offset = len(prefix) + 4 + len(first)
+            for start in (
+                len(prefix) - 2, last_offset, last_offset + 1, last_offset + 4,
+                65534, len(source) - len(audio) - 2, len(source) - 9,
+            ):
+                with self.subTest(start=start), closing(self.client.get(
+                    endpoint, query_string=args,
+                    headers={"Range": f"bytes={start}-{start + 8}", "If-Range": etag},
+                )) as response:
+                    self.assertEqual(response.status_code, 206)
+                    self.assertEqual(response.data, expected[start:start + 9])
+                    self.assertEqual(response.content_length, 9)
+                    self.assertEqual(
+                        response.headers["EmoSonic-Output-Content-Length"], str(len(source))
+                    )
+            self.assertEqual(path.read_bytes(), source)
+
+    def test_flac_no_picture_cold_head_and_tail_do_not_copy_or_read_whole_track(self):
+        track = Track[self.format_trackids["flac"]]
+        args = {"u": "alice", "p": "Alic3", "c": "tests", "id": str(track.id)}
+        endpoint = "/rest/stream.view"
+        size = 163_091_422
+        reads = []
+        read = _FlacNoPictureFile.read
+
+        def record_read(view, requested=-1):
+            reads.append((view.tell(), requested))
+            return read(view, requested)
+
+        with tempfile.TemporaryDirectory() as directory, patch(
+            "supysonic.api.media._write_flac_no_picture",
+            side_effect=AssertionError("must not copy the source"),
+        ), patch.object(_FlacNoPictureFile, "read", record_read):
+            path = Path(directory) / "large.flac"
+            shutil.copyfile(track.path, path)
+            with path.open("r+b") as source:
+                source.seek(size - 4)
+                source.write(b"tail")
+            track.path = str(path)
+            track.save()
+            variant = dict(args, variant="flac_no_picture")
+            with closing(self.client.head(endpoint, query_string=variant)) as response:
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.content_length, size)
+                etag = response.headers["ETag"]
+            with closing(self.client.head(endpoint, query_string=args)) as response:
+                self.assertNotEqual(response.headers["ETag"], etag)
+            with closing(self.client.get(
+                endpoint, query_string=variant, headers={"If-None-Match": etag}
+            )) as response:
+                self.assertEqual(response.status_code, 304)
+            with closing(self.client.get(
+                endpoint, query_string=variant, headers={"Range": f"bytes={size}-"}
+            )) as response:
+                self.assertEqual(response.status_code, 416)
+            self.assertEqual(reads, [])
+            with closing(self.client.get(
+                endpoint, query_string=variant, headers={"Range": "bytes=-4"}
+            )) as response:
+                self.assertEqual(response.status_code, 206)
+                self.assertEqual(response.data, b"tail")
+            self.assertEqual(reads, [(size - 4, 65536)])
+
+    def test_flac_picture_scan_rejects_unknown_or_incomplete_layouts(self):
+        track = Track[self.format_trackids["flac"]]
+        self.assertIsNone(_open_flac_no_picture(track.path, 2))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "unsupported.flac"
+            for data in (b"ID3", b"fLaC\x00\x00\x00\x22", b"fLaC\x86\x00\x00\x01X"):
+                path.write_bytes(data)
+                self.assertIsNone(_open_flac_no_picture(str(path), 1))
+
+    @patch("supysonic.api.media._open_flac_no_picture", return_value=None)
+    def test_flac_no_picture_retry_and_cached_range(self, scan):
         track_id = self.format_trackids["flac"]
         args = {
             "u": "alice", "p": "Alic3", "c": "tests", "v": self.apiVersion,
@@ -228,6 +346,7 @@ class MediaTestCase(ApiTestBase):
                 self.assertEqual(response.data, b"f")
             writer.assert_not_called()
         self.assertEqual(Track[track_id].play_count, 0)
+        scan.assert_called()
 
     def test_range_requests_reuse_media_info_until_file_changes(self):
         track = Track[self.format_trackids["flac"]]
@@ -403,7 +522,7 @@ class MediaTestCase(ApiTestBase):
             variant="flac_no_picture",
         )
         with patch(
-            "supysonic.api.media._get_or_create_flac_no_picture",
+            "supysonic.api.media._open_flac_no_picture",
             side_effect=OSError("boom"),
         ):
             with closing(

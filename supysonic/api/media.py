@@ -16,10 +16,11 @@ import shutil
 import subprocess
 import zlib
 from collections import OrderedDict
+from contextlib import ExitStack
 from functools import partial
 from io import BytesIO
 from threading import Lock
-from typing import Dict, Optional, Tuple
+from typing import BinaryIO, Dict, Optional, Tuple
 from xml.etree import ElementTree
 
 import mediafile
@@ -30,6 +31,7 @@ from gevent import get_hub, monkey
 from mutagen import MutagenError
 from mutagen.flac import FLAC
 from PIL import Image
+from werkzeug.wsgi import FileWrapper, wrap_file
 from zipstream import ZipStream
 
 from ..cache import CacheMiss
@@ -173,12 +175,9 @@ def _track_duration_ms(track: Track) -> Optional[int]:
 def _read_media_info(track: Track, path: Optional[str] = None) -> MediaInfo:
     media_path = os.path.abspath(path or track.path)
     container = track.suffix() or None
-    audio_codec = container
-    sample_rate = None
-    bit_depth = None
-    channels = None
     bitrate = _track_bitrate_bps(track)
     duration_ms = _track_duration_ms(track)
+    has_art = track.has_art
     # Range requests read different bytes of the same file. Cache only the
     # parsed metadata, with every file and catalog value it depends on.
     try:
@@ -188,13 +187,42 @@ def _read_media_info(track: Track, path: Optional[str] = None) -> MediaInfo:
     if stat is not None:
         key = (
             media_path, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns,
-            stat.st_ctime_ns, container, bitrate, duration_ms, track.has_art,
+            stat.st_ctime_ns, container, bitrate, duration_ms, has_art,
         )
         with _media_info_cache_lock:
             cache = current_app.extensions.setdefault("stream_media_info", OrderedDict())
             if key in cache:
                 cache.move_to_end(key)
                 return cache[key]
+
+    # Keep ORM access and the per-app cache on the request thread. Cold tag
+    # reads can otherwise hold up every socket heartbeat on the same hub.
+    args = (media_path, container, bitrate, duration_ms, has_art, stat)
+    if monkey.is_module_patched("threading"):
+        info, cacheable = get_hub().threadpool.apply(_parse_media_info, args)
+    else:
+        info, cacheable = _parse_media_info(*args)
+    if stat is not None and cacheable:
+        with _media_info_cache_lock:
+            cache[key] = info
+            cache.move_to_end(key)
+            if len(cache) > _MEDIA_INFO_CACHE_SIZE:
+                cache.popitem(last=False)
+    return info
+
+
+def _parse_media_info(
+    media_path: str,
+    container: Optional[str],
+    bitrate: Optional[int],
+    duration_ms: Optional[int],
+    has_art: bool,
+    stat: Optional[os.stat_result],
+) -> Tuple[MediaInfo, bool]:
+    audio_codec = container
+    sample_rate = None
+    bit_depth = None
+    channels = None
     attached_picture_count = None
     attached_picture_codec = None
     attached_picture_width = None
@@ -215,7 +243,7 @@ def _read_media_info(track: Track, path: Optional[str] = None) -> MediaInfo:
             bitrate = tag.bitrate if tag.bitrate >= 10000 else tag.bitrate * 1000
         if tag.length:
             duration_ms = int(tag.length * 1000)
-    cacheable = stat is not None and tag is not None
+    cacheable = tag is not None
     if container == "flac":
         try:
             (
@@ -239,7 +267,7 @@ def _read_media_info(track: Track, path: Optional[str] = None) -> MediaInfo:
             cacheable = cacheable and attached_picture_width is not None
 
     if attached_picture_count is None:
-        attached_picture_count = 1 if track.has_art else 0
+        attached_picture_count = 1 if has_art else 0
 
     audio_stream_count = 1 if audio_codec else None
     stream_count = None
@@ -262,13 +290,7 @@ def _read_media_info(track: Track, path: Optional[str] = None) -> MediaInfo:
         attached_picture_height=attached_picture_height,
         content_length=stat.st_size if stat is not None else _file_content_length(media_path),
     )
-    if cacheable:
-        with _media_info_cache_lock:
-            cache[key] = info
-            cache.move_to_end(key)
-            if len(cache) > _MEDIA_INFO_CACHE_SIZE:
-                cache.popitem(last=False)
-    return info
+    return info, cacheable
 
 
 def _info_headers(prefix: str, info: MediaInfo) -> Dict[str, str]:
@@ -330,7 +352,9 @@ def _can_sanitize_flac(source_info: MediaInfo) -> bool:
     )
 
 
-def _sanitized_output_info(source_info: MediaInfo, path: str) -> MediaInfo:
+def _sanitized_output_info(
+    source_info: MediaInfo, content_length: Optional[int]
+) -> MediaInfo:
     return MediaInfo(
         container="flac",
         audio_codec=source_info.audio_codec,
@@ -345,7 +369,7 @@ def _sanitized_output_info(source_info: MediaInfo, path: str) -> MediaInfo:
         attached_picture_codec=None,
         attached_picture_width=None,
         attached_picture_height=None,
-        content_length=_file_content_length(path),
+        content_length=content_length,
     )
 
 
@@ -435,6 +459,121 @@ def _sanitized_cache_key(track: Track) -> str:
     return "{}-{}.flac".format(track.id, digest[:16])
 
 
+class _FlacNoPictureFile:
+    """Seekable FLAC view. Do not expose a raw fileno that bypasses read()."""
+
+    def __init__(self, source: BinaryIO, pictures: Tuple[Tuple[int, int], ...]):
+        self._source = source
+        self._pictures = pictures
+
+    def read(self, size: int = -1) -> bytes:
+        start = self._source.tell()
+        data = self._source.read(size)
+        if not data or start >= self._pictures[-1][1]:
+            return data
+
+        stop = start + len(data)
+        out = bytearray(data)
+        for header, end in self._pictures:
+            if header >= stop:
+                break
+            if end <= start:
+                continue
+            # PADDING (1) has the same 24-bit length field as PICTURE (6).
+            # Preserve the last-block flag, all other metadata and frame offsets.
+            if header >= start:
+                out[header - start] = (data[header - start] & 0x80) | 1
+            left, right = max(header + 4, start) - start, min(end, stop) - start
+            if left < right:
+                out[left:right] = bytes(right - left)
+        return bytes(out)
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        return self._source.seek(offset, whence)
+
+    def seekable(self) -> bool:
+        return True
+
+    def tell(self) -> int:
+        return self._source.tell()
+
+    def close(self) -> None:
+        self._source.close()
+
+
+def _open_flac_no_picture(
+    path: str, expected_pictures: int
+) -> Optional[Tuple[_FlacNoPictureFile, os.stat_result]]:
+    # Inspect only the block headers. Leave non-native or inconsistent layouts
+    # to the existing Mutagen writer instead of risking an incomplete rewrite.
+    with ExitStack() as files:
+        source = files.enter_context(open(path, "rb"))
+        stat = os.fstat(source.fileno())
+        if source.read(4) != b"fLaC":
+            return None
+        pictures = []
+        for index in range(1024):
+            offset = source.tell()
+            header = source.read(4)
+            if len(header) != 4:
+                return None
+            kind = header[0] & 0x7F
+            length = int.from_bytes(header[1:], "big")
+            end = offset + 4 + length
+            if kind == 127 or end > stat.st_size:
+                return None
+            if index == 0 and (kind != 0 or length != 34):
+                return None
+            if kind == 6:
+                pictures.append((offset, end))
+            if header[0] & 0x80:
+                if not pictures or len(pictures) != expected_pictures:
+                    return None
+                source.seek(0)
+                view = _FlacNoPictureFile(source, tuple(pictures))
+                files.pop_all()
+                return view, stat
+            source.seek(end)
+        return None
+
+
+def _stream_flac_no_picture(track: Track, expected_pictures: int) -> Optional[Response]:
+    args = (track.path, expected_pictures)
+    if monkey.is_module_patched("threading"):
+        opened = get_hub().threadpool.apply(_open_flac_no_picture, args)
+    else:
+        opened = _open_flac_no_picture(*args)
+    if opened is None:
+        return None
+
+    source, stat = opened
+    with ExitStack() as files:
+        files.callback(source.close)
+        identity = (
+            f"flac-padding-v1:{track.id}:{stat.st_dev}:{stat.st_ino}:"
+            f"{stat.st_mtime_ns}:{stat.st_ctime_ns}:{stat.st_size}"
+        )
+        digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()
+        response = current_app.response_class(
+            wrap_file(request.environ, source, buffer_size=64 * 1024),
+            mimetype="audio/flac",
+            direct_passthrough=True,
+        )
+        response.content_length = stat.st_size
+        response.last_modified = stat.st_mtime
+        response.cache_control.no_cache = True
+        response.headers.set(
+            "Content-Disposition", "inline", filename=f"{track.id}-{digest[:16]}.flac"
+        )
+        response.set_etag(digest)
+        response.headers["EmoSonic-Sanitized-Fingerprint"] = "sha256:" + digest
+        response.make_conditional(
+            request.environ, accept_ranges=True, complete_length=stat.st_size
+        )
+        files.pop_all()  # The WSGI wrapper now owns the source, including HEAD/304.
+        return response
+
+
 def _write_flac_no_picture(source_path: str, output_path: str) -> None:
     shutil.copyfile(source_path, output_path)
     sanitized = FLAC(output_path)
@@ -516,6 +655,27 @@ def prepare_transcoding_cmdline(
     return ret
 
 
+class _AudioFileWrapper(FileWrapper):
+    """Keep disk reads off the gevent hub, retaining Werkzeug's range support."""
+
+    def __next__(self) -> bytes:
+        job = get_hub().threadpool.spawn(self.file.read, max(self.buffer_size, 64 * 1024))
+        try:
+            data = job.get()
+        finally:
+            # A cancelled request must not close a file still in use by a worker.
+            if not job.ready():
+                job.wait()
+        if not data:
+            raise StopIteration
+        return data
+
+
+def _enable_audio_file_wrapper() -> None:
+    if monkey.is_module_patched("threading"):
+        request.environ.setdefault("wsgi.file_wrapper", _AudioFileWrapper)
+
+
 @api_routing("/stream")
 def stream_media():
     res = get_entity(Track)
@@ -541,6 +701,7 @@ def stream_media():
     ):
         return _variant_error("Unsupported stream variant '{}'".format(variant), 400)
 
+    _enable_audio_file_wrapper()
     source_info = _read_media_info(res)
     src_suffix = res.suffix()
     dst_suffix = res.suffix()
@@ -558,17 +719,25 @@ def stream_media():
                 "Stream variant '{}' not found for track".format(variant), 404
             )
 
+        sanitized_path = None
         try:
-            sanitized_path = _get_or_create_flac_no_picture(res)
+            response = _stream_flac_no_picture(res, source_info.attached_picture_count)
+            if response is None:
+                sanitized_path = _get_or_create_flac_no_picture(res)
+                response = send_file(
+                    sanitized_path, mimetype="audio/flac", conditional=True
+                )
         except (OSError, MutagenError):
             return _variant_error(
                 "Failed to generate stream variant '{}'".format(variant), 500
             )
 
-        output_info = _sanitized_output_info(source_info, sanitized_path)
-        response = send_file(
-            sanitized_path, mimetype="audio/flac", conditional=True
+        length = (
+            response.content_range.length
+            if "Content-Range" in response.headers
+            else response.content_length
         )
+        output_info = _sanitized_output_info(source_info, length)
         response.headers["Accept-Ranges"] = "bytes"
         _add_stream_headers(
             response,
@@ -791,6 +960,7 @@ def download_media():
     if uid is not None:
         try:
             rv = Track[uid]
+            _enable_audio_file_wrapper()
             return send_file(rv.path, mimetype=rv.mimetype, conditional=True)
         except Track.DoesNotExist:
             try:  # Album -> stream zipped tracks
