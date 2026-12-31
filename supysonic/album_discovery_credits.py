@@ -4,12 +4,14 @@ import json
 import logging
 import re
 import unicodedata
+from dataclasses import dataclass
 from functools import lru_cache
-from typing import Dict, Iterable, List, Optional
+from typing import Dict, Iterable, List, Optional, Sequence
 from uuid import UUID
 
 import requests
 
+from .album_discovery_catalog import CatalogTrack
 from .db import Album, AlbumArtist, Artist, Meta, Track, TrackArtist, connection_scope, db
 from .metadata_pricing import MODEL, PROFILE_MODEL
 from .nfo import artist_search
@@ -32,7 +34,101 @@ def credits(value: str) -> List[str]:
             for name in split_artist_names(part)]
 
 
-def matches_index(album: Album, label: str) -> bool:
+@dataclass(frozen=True)
+class IndexedRecording:
+    catalog: CatalogTrack
+    media_artist: Optional[str]
+    indexed: Track
+
+
+def _possible_groups(label: str) -> Iterable[str]:
+    """A literal artist can occupy any consecutive part of a longer credit."""
+    separators = list(re.finditer(r"\s+&\s+|[,、]", label))
+    starts = [0] + [m.end() for m in separators]
+    ends = [m.start() for m in separators] + [len(label)]
+    for first, start in enumerate(starts):
+        for last in range(first + 1, len(ends)):
+            value = label[start:ends[last]].strip()
+            if len(value) > Artist.name.max_length:
+                break
+            # Respect literal commas already recognized by the NFO parser.
+            if len(credits(value)) > 1:
+                yield value
+
+
+def _credit_identities(labels: Iterable[str], indexed: Iterable[Artist]) -> Dict[str, List[UUID]]:
+    """Resolve complete lists. Ambiguous names and repeated aliases cannot prove a credit."""
+    from .frontend.metadata_actions import resolvePrimaryArtist
+
+    parts = {value: credits(value) for value in labels}
+    groups = {group for label in parts for group in _possible_groups(label)}
+    group_keys = {_key(group) for group in groups}
+    # Include indexed spellings so a case-sensitive database can still compare
+    # normalized names.
+    names = {name for group in parts.values() for name in group}
+    names.update(artist.name for artist in indexed)
+    candidates = list(names | groups)
+    identities = {}
+    for offset in range(0, len(candidates), 400):
+        for artist in Artist.select().where(Artist.name.in_(candidates[offset:offset + 400])):
+            key = _key(artist.name)
+            if key in group_keys or key in identities:
+                return {}
+            identities[key] = resolvePrimaryArtist(artist).id
+
+    resolved = {}
+    for value, group in parts.items():
+        ids = [identities.get(_key(name)) for name in group]
+        if not ids or None in ids or len(set(ids)) != len(ids):
+            return {}
+        resolved[value] = ids
+    return resolved
+
+
+def _matches_with_guests(
+    label: str, lead: Artist, participants: Sequence[Artist], recordings: Sequence[IndexedRecording],
+) -> bool:
+    """Explain the scanner's album-wide credits using only this edition's recordings."""
+    from .frontend.metadata_actions import resolvePrimaryArtist
+
+    if len({r.catalog.song_id for r in recordings}) != len(recordings):
+        return False
+    if any(_key(r.media_artist or "") != _key(r.catalog.artist) for r in recordings):
+        return False
+    labels = {label, *(r.catalog.artist for r in recordings)}
+    resolved = _credit_identities(labels, [lead, *participants])
+    if not resolved or lead.id not in resolved[label]:
+        return False
+
+    actual = {artist.id for artist in participants}
+    if len(actual) != len(participants):
+        return False
+    explained = {artist_id for ids in resolved.values() for artist_id in ids}
+    if actual | {lead.id} != explained:
+        return False
+
+    # Even exact album-wide totals cannot justify a guest on a different song.
+    linked = {r.indexed.id: set() for r in recordings}
+    for relation in (TrackArtist.select(TrackArtist, Artist).join(Artist)
+                     .where(TrackArtist.track_id.in_(list(linked)))):
+        members = linked[relation.track_id_id]
+        artist_id = resolvePrimaryArtist(relation.artist_id).id
+        if artist_id in members:
+            return False
+        members.add(artist_id)
+    for recording in recordings:
+        track = recording.indexed
+        expected = resolved[recording.catalog.artist]
+        if track.artist_id != expected[0] and resolvePrimaryArtist(track.artist).id != expected[0]:
+            return False
+        if linked[track.id] | {expected[0]} != set(expected):
+            return False
+    return True
+
+
+def matches_index(
+    album: Album, label: str, *, recordings: Sequence[IndexedRecording] = (),
+) -> bool:
     """Resolve single leads by identity and require full credits for collaborations."""
     from .frontend.metadata_actions import resolvePrimaryArtist
 
@@ -57,14 +153,23 @@ def matches_index(album: Album, label: str) -> bool:
                     expected.add(_key(resolved.name))
                 else:
                     expected.add(_key(part))
-            actual = {_key(resolvePrimaryArtist(album.artist).name)}
-            actual.update(
-                _key(resolvePrimaryArtist(row).name) for row in
+            if len(expected) != len(parts):
+                return False
+            lead = resolvePrimaryArtist(album.artist)
+            participants = [
+                resolvePrimaryArtist(row) for row in
                 Artist.select().join(AlbumArtist).where(AlbumArtist.album_id == album)
-            )
+            ]
+            actual = {_key(lead.name), *(_key(row.name) for row in participants)}
+            if actual == expected:
+                return True
+            if not recordings or len(parts) < 2 or not expected < actual:
+                return False
+            if any(row.indexed.album_id != album.id for row in recordings):
+                return False
+            return _matches_with_guests(label, lead, participants, recordings)
         except (ValueError, Artist.DoesNotExist):
             return False
-    return len(expected) == len(parts) and actual == expected
 
 
 _SCHEMA = {

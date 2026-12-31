@@ -20,12 +20,14 @@ from supysonic.album_discovery_candidates import (
     AlbumDiscoveryEvidence,
 )
 from supysonic.album_discovery_catalog import CatalogAlbum, CatalogTrack
+from supysonic.album_discovery_daily import get_ready_discovery_selections, select_daily_discovery
 from supysonic.album_discovery_oracle import DeliveryFile, DeliveryManifest, OracleAlbumState
 from supysonic.album_discovery_quota import get_album_download_order, get_album_download_quota
 from supysonic.album_discovery_service import AlbumDiscoveryError, AlbumDiscoveryService
 from supysonic.album_discovery_settings import StoragePolicyError, load_album_discovery_runtime
 from supysonic.album_discovery_storage import orders_missing_release, snapshot
 from supysonic.config import DefaultConfig
+from supysonic.scanner import Scanner
 
 
 def candidate(album_id: str) -> AlbumDiscoveryCandidate:
@@ -699,6 +701,80 @@ class AlbumDiscoveryServiceTestCase(unittest.TestCase):
         self.assertEqual(db.AlbumDiscoverySelection.get().representative_track_id, local_track.id)
         self.assertEqual(self.service.tracked_releases(self.user)[0].status, "ready")
         self.assertEqual(len(self.oracle.attempts), 1)
+
+    @patch("supysonic.album_discovery_credits.normalize_ready_artists")
+    def test_scanned_guest_reconciles_existing_order_from_saved_receipt(self, normalize) -> None:
+        source = Path(__file__).parents[1] / "assets" / "formats" / "silence.flac"
+        initial = self.candidates[0]
+        song = replace(initial.album.tracks[0], artist="Lead, Second, Third & Guest",
+                       duration_ms=round(MediaFile(str(source)).length * 1000))
+        album = replace(initial.album, artist="Lead, Second & Third", tracks=(song,),
+                        url=initial.album.url.replace("/cn/", "/tr/"))
+        discovery = AlbumDiscoveryCandidates(candidates=(replace(initial, album=album),))
+        self.write_policy(3, True, "tr")
+        with patch("supysonic.album_discovery_service.discover_regional_candidates",
+                   return_value=discovery), patch(
+            "supysonic.album_discovery_service.lookup_release", return_value=album,
+        ):
+            self.assertEqual(self.service.run_nightly(now=self.now), {"status": "complete", "submitted": 1})
+        original = get_album_download_order("main", album.album_id, storefront="tr")
+        release = db.AlbumDiscoveryRelease.get()
+        selection = db.AlbumDiscoverySelection.get()
+        path = self.root / album.artist / album.title / "01.flac"
+        path.parent.mkdir(parents=True)
+        shutil.copyfile(source, path)
+        media = MediaFile(str(path))
+        media.title, media.album = song.title, album.title
+        media.artist, media.albumartist = song.artist, album.artist
+        media.track = media.disc = 1
+        media.save()
+        path.with_name("album.nfo").write_text(
+            "<album><albumartist>Lead, Second, Third</albumartist>"
+            "<artist>Lead, Second, Third, Guest</artist>"
+            f"<track><cdnum>1</cdnum><position>1</position><title>{song.title}</title>"
+            "<artist>Lead,Second,Third,Guest</artist></track></album>", encoding="utf-8",
+        )
+        db.Folder.create(name="library", root=True, path=str(self.root))
+        Scanner().scan_file(str(path))
+        indexed = db.Track.get(db.Track.path == str(path))
+        self.assertEqual(indexed.album.artist.name, "Lead")
+
+        def links():
+            return (set(db.AlbumArtist.select().tuples()), set(db.TrackArtist.select().tuples()))
+
+        before = links()
+        self.assertEqual([len(group) for group in before], [4, 4])
+        # Persist the old conflict as it stood after the remote delivery was archived.
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        release.reconciliation = json.dumps({
+            "ready": False, "local_album_id": None, "representative_track_id": None,
+            "tracks": [{
+                "song_id": song.song_id, "disc_number": 1, "track_number": 1,
+                "status": "missing", "reason": "index_conflict", "batch_id": "archived",
+                "sha256": digest, "size": path.stat().st_size,
+                "path": path.relative_to(self.root).as_posix(),
+            }],
+        })
+        release.save(only=[db.AlbumDiscoveryRelease.reconciliation])
+        self.write_policy(0, False, "cn")
+        self.assertEqual(self.service.reconcile_orders(), {"checked": 0, "ready": 0})
+        self.write_policy(0, False, "tr")
+        self.assertEqual(self.service.reconcile_orders(), {"checked": 1, "ready": 1})
+        self.assertEqual(self.service.reconcile_orders(), {"checked": 0, "ready": 0})
+        self.assertEqual(get_album_download_order("main", album.album_id, storefront="tr"), original)
+        self.assertEqual(len(self.oracle.attempts), 1)
+        self.assertEqual(self.oracle.closed, [])
+        self.assertEqual(links(), before)
+        self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), digest)
+        normalize.assert_called_once_with(self.config, [release.id])
+        result = self.service.tracked_releases(self.user)[0].reconciliation
+        self.assertEqual(result.verified[0].batch_id, "archived")
+        self.assertEqual(result.representative_track_id, str(indexed.id))
+        day = db.AlbumDiscoveryRelease.get_by_id(release.id).ready_at.date() + timedelta(days=1)
+        choices = get_ready_discovery_selections(self.user, day, storefront="tr", library_key="main")
+        self.assertEqual([row.id for row in choices], [selection.id])
+        daily = select_daily_discovery(self.user, choices, [indexed], 1, set())
+        self.assertEqual([row.representative_track_id for row in daily.selections], [indexed.id])
 
     def test_existing_remote_and_explicit_rejection_never_charge_a_new_slot(self) -> None:
         self.oracle.external["101"] = "subscription-101"

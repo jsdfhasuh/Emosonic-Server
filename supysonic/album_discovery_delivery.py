@@ -13,7 +13,7 @@ from typing import BinaryIO, Dict, Iterable, List, Mapping, Optional, Tuple
 from mediafile import MediaFile, UnreadableFileError
 
 from .album_discovery_catalog import CatalogAlbum, CatalogTrack
-from .album_discovery_credits import matches_index
+from .album_discovery_credits import IndexedRecording, matches_index
 from .album_discovery_oracle import DeliveryManifest, parse_delivery_path
 from .album_discovery_storefront import album_url_identity
 from .db import Album, Artist, Track, connection_scope
@@ -255,7 +255,7 @@ def _inspect_path(
     records: List[Track],
     receipts: List[_Receipt],
     require_receipts: bool,
-    artist_matches: Dict[object, bool],
+    recordings: Dict[str, List[IndexedRecording]],
 ) -> Optional[ReconciledTrack]:
     guessed = expected.get(_position_from_path(path)) if _matches_album_label(
         path.parts[1], path.parts[0], album,
@@ -321,16 +321,16 @@ def _inspect_path(
     if len(records) != 1:
         return _result(track, "ambiguous_index", path, receipt=receipt)
     indexed = records[0]
-    if indexed.album_id not in artist_matches:
-        artist_matches[indexed.album_id] = matches_index(indexed.album, album.artist)
     if (
         _normalize(indexed.album.name) != album_title
-        or not artist_matches[indexed.album_id]
         or indexed.disc != track.disc_number or indexed.number != track.track_number
         or _normalize(indexed.title) != _normalize(track.title)
         or not _same_duration(indexed.duration, track.duration_ms)
     ):
         return _result(track, "index_conflict", path, receipt=receipt)
+    recordings.setdefault(str(indexed.album_id), []).append(IndexedRecording(
+        track, media.artist, indexed,
+    ))
     return replace(
         _result(track, "", path, indexed, receipt),
         verified_path=str(file), file_identity=_file_identity(before),
@@ -380,14 +380,32 @@ def reconcile_album(
     delivery_paths = _delivery_paths(album, deliveries, previous_tracks)
     indexed_paths = _indexed_paths(root, album, delivery_paths)
     reports: Dict[str, List[ReconciledTrack]] = {}
-    artist_matches = {}
+    recordings: Dict[str, List[IndexedRecording]] = {}
     for path in sorted(set(delivery_paths) | set(indexed_paths)):
         result = _inspect_path(
             root, path, album, expected, indexed_paths.get(path, []),
-            delivery_paths.get(path, []), require_receipts, artist_matches,
+            delivery_paths.get(path, []), require_receipts, recordings,
         )
         if result is not None:
             reports.setdefault(result.song_id, []).append(result)
+
+    # The scanner also links track guests to the album. Only a complete set of
+    # independently verified recordings from the same index can prove those links.
+    conflicts = {
+        album_id for album_id, group in recordings.items()
+        if not matches_index(
+            group[0].indexed.album, album.artist,
+            recordings=group if len(group) == len(album.tracks) else (),
+        )
+    }
+    if conflicts:
+        for choices in reports.values():
+            for index, item in enumerate(choices):
+                if item.album_id in conflicts:
+                    choices[index] = replace(
+                        item, status="missing", reason="index_conflict", track_id=None,
+                        album_id=None, verified_path=None, file_identity=None,
+                    )
 
     checked = _select_tracks(album, reports)
     matched = [track for track in checked if track.track_id]

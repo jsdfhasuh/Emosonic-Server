@@ -2,6 +2,7 @@ import hashlib
 import json
 import shutil
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock
@@ -70,6 +71,154 @@ class AlbumDeliveryTestCase(unittest.TestCase):
 
     def manifest(self, batch_id: str, *files: DeliveryFile) -> DeliveryManifest:
         return DeliveryManifest(batch_id, ALBUM_URL, "cleaned", files, "a" * 64)
+
+    def collaboration(self, *artists: str, label: str = "Artist & Partner") -> tuple:
+        tracks = tuple(replace(item, artist=name) for item, name in zip(self.expected, artists))
+        album = replace(self.album, artist=label, tracks=tracks)
+        rows, files = [], []
+        for item in tracks:
+            path = self.write_audio(f"Artist/Release/{item.title}.flac", item)
+            media = MediaFile(str(path))
+            media.albumartist, media.artist = label, item.artist
+            media.save()
+            rows.append(self.add_index(path, item))
+            files.append(self.delivered(path))
+        return album, rows, self.manifest("batch", *files)
+
+    def link(self, name: str, *tracks: db.Track) -> db.Artist:
+        artist, _ = db.Artist.get_or_create(name=name)
+        db.AlbumArtist.get_or_create(album_id=self.local_album, artist_id=artist)
+        for track in tracks:
+            db.TrackArtist.create(track_id=track, artist_id=artist)
+        return artist
+
+    def test_guest_must_be_credited_on_the_right_recording(self) -> None:
+        album, (first, second), batch = self.collaboration(
+            "Artist, Partner & Guest", "Artist & Partner",
+        )
+        self.link("Artist", first, second)
+        self.link("Partner", first, second)
+        guest = self.link("Guest", second)
+
+        def check():
+            return reconcile_album(album, "101", self.root, [batch], require_receipts=True)
+
+        self.assertFalse(check().verified)
+        db.TrackArtist.update(track_id=first).where(db.TrackArtist.artist_id == guest).execute()
+        self.assertTrue(check().ready)
+        db.TrackArtist.create(track_id=second, artist_id=guest)
+        self.assertFalse(check().verified)
+        db.TrackArtist.delete().where(db.TrackArtist.artist_id == guest).execute()
+        self.assertFalse(check().verified)
+
+    def test_credit_proof_requires_catalog_file_index_and_every_main_artist(self) -> None:
+        album, (row,), batch = self.collaboration("Artist, Partner & Guest")
+        self.link("Artist", row)
+        guest = self.link("Guest", row)
+
+        def check(release=album, receipt=batch):
+            return reconcile_album(release, "101", self.root, [receipt], require_receipts=True)
+
+        self.assertFalse(check().ready)
+        self.link("Partner", row)
+        self.assertTrue(check().ready)
+        self.assertFalse(check(replace(album, tracks=(self.expected[0],))).ready)
+        self.assertFalse(check(receipt=replace(batch, album_url=ALBUM_URL.replace("/cn/", "/tr/"))).ready)
+        row.artist = guest
+        row.save()
+        self.assertFalse(check().ready)
+        row.artist = self.artist
+        row.save()
+        self.local_album.artist = guest
+        self.local_album.save()
+        self.assertFalse(check().ready)
+        self.local_album.artist = self.artist
+        self.local_album.save()
+        self.assertTrue(check().ready)
+        media = MediaFile(row.path)
+        media.artist = "Artist & Partner"
+        media.save()
+        self.assertEqual(check().missing[0].reason, "checksum_conflict")
+        refreshed = self.manifest("batch", self.delivered(Path(row.path)))
+        self.assertEqual(check(receipt=refreshed).missing[0].reason, "index_conflict")
+
+    def test_distinct_guests_and_aliases_do_not_license_unrelated_album_credits(self) -> None:
+        album, (first, second), batch = self.collaboration(
+            "Artist, K/DA & Tyler, The Creator", "Alias & Another", label="Artist & K/DA",
+        )
+        self.link("Artist", first, second)
+        self.link("K/DA", first)
+        self.link("Tyler, The Creator", first)
+        self.link("Another", second)
+        db.Artist.create(name="Alias", real_artist=self.artist)
+        self.assertTrue(reconcile_album(album, "101", self.root, [batch]).ready)
+        self.link("Tyler")
+        self.assertFalse(reconcile_album(album, "101", self.root, [batch]).verified)
+
+    def test_separate_tracks_can_have_different_leads_and_only_one_guest(self) -> None:
+        album, (first, second), batch = self.collaboration("Artist & GUEST", "Partner")
+        self.link("Artist", first)
+        self.link("Guest", first)
+        second.artist = self.link("Partner", second)
+        second.save()
+        result = reconcile_album(album, "102", self.root, [batch])
+        self.assertTrue(result.ready)
+        self.assertEqual(result.representative_track_id, str(second.id))
+        db.Artist.create(name="GUEST")
+        self.assertFalse(reconcile_album(album, "102", self.root, [batch]).verified)
+
+    def test_duplicate_guest_name_does_not_establish_identity(self) -> None:
+        album, (row,), batch = self.collaboration("Artist, Partner & Guest")
+        self.link("Artist", row)
+        self.link("Partner", row)
+        self.link("Guest", row)
+        db.Artist.create(name="Guest")
+        self.assertFalse(reconcile_album(album, "101", self.root, [batch]).verified)
+
+    def test_compound_artist_is_not_proof_of_separate_members(self) -> None:
+        album, (row,), batch = self.collaboration("Artist, Partner & Guest")
+        self.link("Artist", row)
+        self.link("Partner", row)
+        self.link("Guest", row)
+        db.Artist.create(name="Artist & Partner")
+        self.assertFalse(reconcile_album(album, "101", self.root, [batch]).verified)
+
+    def test_compound_credit_inside_a_longer_list_is_ambiguous(self) -> None:
+        album, (row,), batch = self.collaboration("Artist, Duo & Company, Partner & Guest")
+        for name in ("Artist", "Duo", "Company", "Partner", "Guest"):
+            self.link(name, row)
+        self.assertTrue(reconcile_album(album, "101", self.root, [batch]).ready)
+        db.Artist.create(name="Duo & Company")
+        self.assertFalse(reconcile_album(album, "101", self.root, [batch]).verified)
+
+    def test_incomplete_or_duplicate_recordings_cannot_explain_album_links(self) -> None:
+        album, (first, second), batch = self.collaboration(
+            "Artist, Partner & Guest", "Artist & Partner",
+        )
+        self.link("Artist", first, second)
+        self.link("Partner", first, second)
+        self.link("Guest", first)
+        partial = replace(batch, files=batch.files[:1])
+        result = reconcile_album(album, "101", self.root, [partial], require_receipts=True)
+        self.assertFalse(result.verified)
+        self.assertEqual(result.tracks[1].reason, "waiting_for_receipt")
+        duplicate = Path(first.path).with_name("duplicate.flac")
+        shutil.copyfile(first.path, duplicate)
+        clone = self.add_index(duplicate, album.tracks[0])
+        for name in ("Artist", "Partner", "Guest"):
+            self.link(name, clone)
+        ambiguous = replace(batch, files=(*partial.files, self.delivered(duplicate)))
+        result = reconcile_album(album, "101", self.root, [ambiguous], require_receipts=True)
+        self.assertFalse(result.verified)
+        self.assertIsNone(result.representative_track_id)
+
+    def test_repeated_alias_is_not_a_distinct_guest(self) -> None:
+        album, (row,), batch = self.collaboration("Artist, Partner, Guest & Alias")
+        self.link("Artist", row)
+        self.link("Partner", row)
+        guest = self.link("Guest", row)
+        db.Artist.create(name="Alias", real_artist=guest)
+        self.assertFalse(reconcile_album(album, "101", self.root, [batch]).verified)
 
     def test_partial_cross_batch_receipts_skip_attachments_and_wait_for_index(self) -> None:
         first = self.write_audio("Artist/Release/CD1/1-01 First.flac", self.expected[0])
