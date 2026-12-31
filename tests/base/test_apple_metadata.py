@@ -336,12 +336,61 @@ class CatalogMatchTest(TestCase):
         self.assertIsNone(match())
 
     def test_feature_and_soundtrack_suffixes_do_not_collapse_editions(self) -> None:
+        self.assertTrue(_same_title("It's You", "It′s You"))
         self.assertTrue(_same_title("Song", "Song (feat. Singer)"))
         self.assertTrue(_same_title("Song [feat. Guest]", "Song"))
         self.assertTrue(_same_title("Song", "Song (from the series Example)"))
         for other in ("Song (feat. Guest) [Live]", "Song (Acoustic Version)", "Song (Remix)"):
             self.assertFalse(_same_title("Song", other))
         self.assertFalse(_same_title("Song (feat. Guest)", "Song (feat. Other)"))
+
+    def test_translated_soundtrack_needs_full_sequence_sufficient_titles_and_unique_host(self) -> None:
+        self.album.name = "Story: The Beginning"
+        guest = Artist(id=uuid4(), name="Guest")
+        header = {"contentDescriptor": descriptor("artist", "789", ARTIST.replace("456", "789"))}
+        guest_link = {"title": guest.name, "segue": {"destination": header}}
+        tracks = [Track(title=f"Song {n}", disc=1, number=n, duration=180+n, path="",
+                        album=self.album, artist=self.artist) for n in range(1, 9)]
+        rows = [{"discNumber": 1, "trackNumber": n, "duration": (180+n) * 1000, "title": f"Song {n}"}
+                for n in range(1, 9)]
+        rows[0].update(self.song, title="Translated", subtitleLinks=[self.credit, guest_link],
+                       playAction={"$kind": "playAction", "items": [
+                           {"contentDescriptor": self.song["contentDescriptor"]}]})
+        album = page("album", "123", ALBUM, "track-list - 123", rows)
+        album.schema = {"@type": "MusicAlbum", "url": ALBUM, "name": "Story (Original Soundtrack)"}
+        search = page("search", "Story", "https://music.apple.com/cn/search?term=Story",
+                      "square-section - album", [{**self.row, "title": album.schema["name"], "trackCount": 8}])
+        self.catalog._page.side_effect = lambda k, i: album if k == "album" else search if i == "Story" else None
+        self.assertEqual(list(_release_ids(self.catalog, tracks[0], 8)), ["123"])
+
+        def match():
+            return _release_credit(self.catalog, "123", guest, tracks[0], tracks, [])
+
+        self.assertEqual(match().artist_id, "789")
+        rows = album.rows("track-list - 123")
+        rows[7]["duration"] += 3000
+        self.assertIsNone(match())
+        rows[7]["duration"] -= 3000
+        rows[0]["title"] = "Translated (Live)"
+        self.assertIsNone(match())
+        rows[0]["title"] = "Translated"
+        rows[1]["title"] = rows[2]["title"] = "Unrelated"
+        self.assertIsNone(match())
+        rows[1]["title"] = "Song 2"
+        with patch("supysonic.artist_recordings._host_names", return_value={"singer"}):
+            rows[0]["subtitleLinks"][0]["title"] = "译名"
+            self.assertIsNone(match())
+        with patch("supysonic.artist_recordings._host_names", side_effect=[{"singer"}, set()]):
+            self.assertEqual(match().artist_id, "789")
+        rows[0]["subtitleLinks"][0]["title"] = "Singer"
+        rows[0]["subtitleLinks"][1]["title"] = "嘉宾"
+        with patch("supysonic.artist_recordings._host_names", return_value={"guest"}):
+            self.assertEqual(match().artist_id, "789")
+        with patch("supysonic.artist_recordings._host_names", return_value={"other"}):
+            self.assertIsNone(match())
+        rows[0]["subtitleLinks"][1]["title"] = "Guest"
+        rows.pop()
+        self.assertIsNone(match())
 
     def test_album_search_uses_title_links_and_limits_translated_candidates(self) -> None:
         direct = {**self.row, "titleLinks": [{"title": "Collection"}]}

@@ -22,13 +22,14 @@ from .regional_catalog import _Lookup, _manifest, _song
 
 _LOOKUP = _Lookup("us")
 _LOOKUP_LOCK = Lock()
+_SOUNDTRACK = re.compile(r"\b(?:soundtrack|music from the original tv series)\b", re.I)
 _FEATURE = re.compile(r"\s*[\[(](?:feat\.?|ft\.?|featuring|with)\s+([^()\[\]]+)[\])]$", re.I)
 _SOURCE = re.compile(r'\s*\(from (?:the (?:series|film|movie) |["“])[^()]*\)$', re.I)
 
 
 def _title(value: str) -> str:
     # Keep version labels such as Live, Remix and Acoustic in the comparison.
-    value = _track_name(value).replace("’", "'")
+    value = _track_name(value).replace("’", "'").replace("′", "'")
     return _FEATURE.sub("", _SOURCE.sub("", value)).strip()
 
 
@@ -187,11 +188,39 @@ def _release_ids(catalog: PublicAppleMusicCatalog, track: Track, track_count: in
             translated = identifier
     if translated:
         yield translated
+    # A drama subtitle or broadcaster suffix can hide the entire soundtrack.
+    if track_count >= 8:
+        term = re.split(r":\s+|\s+\([^()]+\)\s+OST$|\s+OST$", track.album.name, maxsplit=1, flags=re.I)[0].strip()
+        if term and term != track.album.name:
+            page = catalog._page("search", term)
+            for row in page.rows("square-section - album") if page else ():
+                title = _link_title(row, "titleLinks") or _text(row.get("title"))
+                if (row.get("trackCount") == track_count and _SOUNDTRACK.search(title)
+                        and (identifier := _descriptor(row, "album"))):
+                    yield identifier
     page = catalog._page("search", f"{_title(track.title)} {track.artist.name}")
     for row in page.rows("track-section - song") if page else ():
         if _descriptor(row, "song") and _same_title(track.title, _text(row.get("title"))):
             if identifier := _identity(_object(row.get("contentDescriptor")).get("url"), "album"):
                 yield identifier
+
+
+def _aligned_soundtrack(title: str, local: list[Track], slots: dict) -> bool:
+    """Require the entire sequence and most titles before accepting translated song names."""
+    positions = {(t.disc or 1, t.number) for t in local}
+    if (not _SOUNDTRACK.search(title) or len(local) < 8 or len(positions) != len(local)
+            or positions != slots.keys()):
+        return False
+    matches = 0
+    for track in local:
+        row = slots[track.disc or 1, track.number]
+        other = _text(row.get("title"))
+        if (not other or not track.title or not _duration(track, row)
+                or _edition(track.title) != _edition(other)):
+            return False
+        if _same_title(track.title, other):
+            matches += 1
+    return matches * 4 >= len(local) * 3
 
 
 def _release_credit(catalog: PublicAppleMusicCatalog, identifier: str, artist: Artist,
@@ -221,26 +250,43 @@ def _release_credit(catalog: PublicAppleMusicCatalog, identifier: str, artist: A
     if not ids or ids[1] != identifier or not _duration(track, row, 3000):
         return None
     title = _text(row.get("title"))
-    if not _same_title(track.title, title) or (expected := _song_id(track)) and expected != ids[0]:
+    if (expected := _song_id(track)) and expected != ids[0]:
         return None
-    if _name(track.album.name) != _name(_text(page.schema.get("name"))):
+    album_title = _text(page.schema.get("name"))
+    soundtrack = _aligned_soundtrack(album_title, local, slots)
+    if not _same_title(track.title, title) and (not soundtrack or _title(track.title) == _title(title)):
+        return None
+    if not soundtrack and _name(track.album.name) != _name(album_title):
         # For localized releases require multiple corroborating track timings.
         aligned = {(t.disc or 1, t.number) for t in local
                    if _duration(t, slots.get((t.disc or 1, t.number), {}))}
         if len(aligned) < 3 or len(aligned) * 5 < len(local) * 4:
             return None
     credits = _artists(row.get("subtitleLinks")) or _detail_credits(catalog, *ids, title)
+    day = int(time.time() // 86400)
+    duet = len(credits) == 2 and credits[0].artist_id != credits[1].artist_id
     if track.artist_id != artist.id:
         host = normalized(track.artist.name)
-        if not any(normalized(c.name) == host for c in credits):
+        hosts = [c for c in credits if normalized(c.name) == host]
+        if not hosts and soundtrack and duet:
+            hosts = [c for c in credits if host in _host_names(c.artist_id, day)]
+        if len(hosts) != 1:
             return None
-        credits = tuple(c for c in credits if normalized(c.name) != host)
+        credits = tuple(c for c in credits if c.artist_id != hosts[0].artist_id)
     names = {normalized(n) for n in [artist.name, *aliases]}
     possible = [c for c in credits if normalized(c.name) in names]
     if len(possible) == 1:
         return possible[0]
+    if not possible and soundtrack and duet and track.artist_id == artist.id:
+        possible = [c for c in credits if normalized(artist.name) in _host_names(c.artist_id, day)]
+        return possible[0] if len(possible) == 1 else None
     if not possible and len(credits) == 1 and track.artist_id == artist.id:
         return credits[0]  # A different spelling still needs an affirmative name check.
+    if (not possible and duet and len(credits) == 1 and len(local) >= 8
+            and len(slots) == len(local)
+            and all(_duration(t, slots.get((t.disc or 1, t.number), {})) for t in local)
+            and normalized(artist.name) in _host_names(credits[0].artist_id, day)):
+        return credits[0]
     if not possible and track.artist_id != artist.id:
         return _vocal_credit(catalog, artist, ids[0], identifier, title, aliases)
     return None
