@@ -368,7 +368,7 @@ class Broadcast:
 
     async def _prepared_for_retry(self, p: dict) -> bool:
         """Keep silent media across a missed deadline. Only a new delivery may start it."""
-        if (p['lifecycleState'] != 'active' or p['state'] != 'playing'
+        if (p['lifecycleState'] != 'active' or p['state'] not in {'playing', 'paused'}
                 or self.run is None or self._run_ended
                 or self._queue_item != (p['currentIndex'], p['trackId'])):
             return False

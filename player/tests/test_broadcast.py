@@ -393,6 +393,41 @@ class BroadcastTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.b.status()['mirrorState'], 'playing')
         self.assertIsNone(self.b.error)
 
+    async def test_paused_resync_reuses_prepared_seek_only_after_fresh_delivery(self):
+        stamp = 100000
+        self.wire.server_time_ms = lambda: stamp
+        load = self.engine.load
+        async def slow_load(*args, **kwargs):
+            nonlocal stamp
+            await load(*args, **kwargs)
+            stamp += 2100
+        self.engine.load = AsyncMock(side_effect=slow_load)
+        self.engine.play = AsyncMock(wraps=self.engine.play)
+        self.engine.seek = AsyncMock(wraps=self.engine.seek)
+        self.player.error = 'server_disconnected'
+        def resync():
+            return self.event('resync', 2, state='paused', positionMs=28969, playbackRate=1.)
+        first = resync()
+        await self.b.on_event(first)
+        self.assertEqual(self.wire.emitted[-1]['errorCode'], 'effective_at_missed')
+        self.assertEqual(self.player.error, 'server_disconnected')
+        self.assertNotIn('mirrorState', self.b.status())
+        prepared = self.engine.run
+        self.assertIsNotNone(prepared)
+        await self.b.on_event(first)
+        self.assertEqual(len(self.wire.emitted), 1)
+        retry = resync()
+        retry['payload']['deliveryId'] = 'second-attempt'
+        await self.b.on_event(retry)
+        self.engine.load.assert_awaited_once()
+        self.engine.seek.assert_not_awaited()
+        self.engine.play.assert_not_awaited()
+        self.assertEqual(self.engine.run, prepared)
+        self.assertIsNone(self.player.error)
+        self.assertEqual(self.wire.emitted[-1]['executionStatus'], 'applied')
+        self.assertEqual(self.wire.emitted[-1]['positionMs'], 28969)
+        self.assertEqual(self.b.status()['mirrorState'], 'paused')
+
     async def test_slow_resync_seeks_once_to_position_projected_after_loading(self):
         stamp = 100000
         self.wire.server_time_ms = lambda: stamp
