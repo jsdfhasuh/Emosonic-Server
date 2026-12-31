@@ -351,7 +351,7 @@ class MpvTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):
                 MpvPlayer(value, self.temp.name)
 
-    async def test_float_output_only_for_plughw(self):
+    async def test_bounded_stream_cache_and_float_output_only_for_plughw(self):
         devices = (
             ("alsa/plughw:CARD=Audio,DEV=0", True),
             ("alsa/plughw", True),
@@ -369,6 +369,9 @@ class MpvTests(unittest.IsolatedAsyncioTestCase):
                 route = "--ao=null" if device == "null" else "--audio-device=" + device
                 self.assertIn(route, arguments)
                 self.assertEqual("--audio-format=float" in arguments, expect_float)
+                self.assertIn("--cache-secs=12", arguments)
+                self.assertIn("--demuxer-max-bytes=16MiB", arguments)
+                self.assertIn("--demuxer-max-back-bytes=8MiB", arguments)
 
 
 @unittest.skipUnless(shutil.which("mpv") and os.environ.get("EMOSONIC_REAL_MPV_TESTS") == "1",

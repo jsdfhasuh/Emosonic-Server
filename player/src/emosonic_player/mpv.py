@@ -105,6 +105,8 @@ class MpvPlayer:
                 "--no-config", "--load-scripts=no", "--terminal=no",
                 "--input-default-bindings=no", "--input-terminal=no",
                 "--audio-fallback-to-null=no",
+                # Bound speculative reads while a network song is paused or replaced.
+                "--cache-secs=12", "--demuxer-max-bytes=16MiB", "--demuxer-max-back-bytes=8MiB",
                 *output_args,
                 "--input-ipc-server=" + str(socket),
                 stdin=asyncio.subprocess.DEVNULL,

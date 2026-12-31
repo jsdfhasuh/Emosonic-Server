@@ -74,6 +74,7 @@ class Broadcast:
         self.error = None
         self._cli_lock = asyncio.Lock()
         self._feedback_lock = asyncio.Lock()
+        self._pending_status = None
 
     @property
     def blocks_core(self):
@@ -145,28 +146,55 @@ class Broadcast:
             {'playbackContextId': context_id}, type='state', reply_actions={'playback.context.status'})
         return reply['payload']
 
-    async def _status(self):
+    async def _status(self, *, recovery=False):
         fields = {k: self.record[k] for k in ('playbackContextId', 'broadcastId')}
-        return (await self.wire.request('broadcast.status', fields, type='state'))['payload']
+        if not recovery:
+            return (await self.wire.request('broadcast.status', fields, type='state'))['payload']
+        # Registration reconciliation and a pushed resync can race. Share only
+        # the in-flight read for this socket and broadcast, never a cached result.
+        key = (self.wire.generation, fields['playbackContextId'], fields['broadcastId'])
+        pending = self._pending_status
+        if pending is None or pending[0] != key or pending[1].done():
+            task = asyncio.create_task(self.wire.request('broadcast.status', fields, type='state'))
+            self._pending_status = (key, task)
+            def finished(done):
+                if self._pending_status and self._pending_status[1] is done:
+                    self._pending_status = None
+                if not done.cancelled():
+                    done.exception()  # Both waiters may have disconnected.
+            task.add_done_callback(finished)
+        else:
+            task = pending[1]
+        return (await asyncio.shield(task))['payload']
 
     async def recover(self):
         had_overlay = self.blocks_core
         pending, self.pending_event = self.pending_event, None
         if pending is not None:
             await self.on_event(pending)
-        elif self.record.get('broadcastId'):
+        elif self.record.get('broadcastId') and self.delivery is None:
+            record, generation, revision = self.record, self.wire.generation, self.revision
+            def current():
+                return (self.wire.generation == generation and self.record is record
+                        and self.revision == revision and self.delivery is None)
             try:
-                status = await self._status()
+                status = await self._status(recovery=True)
             except Exception as exc:
+                if not current():
+                    return self.blocks_core or had_overlay
                 if str(exc) == 'not_found' and not self.blocks_core:
                     self._clear()
                 elif str(exc) == 'not_found' and self.record.get('restoredTerminal'):
                     async with self.player.lock:
+                        if not current():
+                            return self.blocks_core or had_overlay
                         await self._restore()
                     self._clear()
                 else:
                     self.error = 'broadcast_status_unavailable'
             else:
+                if not current():
+                    return self.blocks_core or had_overlay
                 snap = status.get('broadcast', {})
                 if snap.get('lifecycleState') == 'stopped':
                     pair = self._participant(status)
@@ -175,6 +203,8 @@ class Broadcast:
                     elif (self.record.get('restoredTerminal') and pair.get('syncStatus') == 'applied'
                           and pair.get('appliedBroadcastRevision') == snap['broadcastRevision']):
                         async with self.player.lock:
+                            if not current():
+                                return self.blocks_core or had_overlay
                             await self._restore()
                         self._clear()
                 # Ordinary audio requires a provenance-bearing delivery. A status
@@ -251,18 +281,17 @@ class Broadcast:
             return self.delivery == delivery and self.wire.generation == generation
 
         try:
+            if action == 'broadcast.resync':
+                status = await self._status(recovery=True)
             async with self.player.lock:
                 if not current():
                     return True
                 previous_run = self.run
-                if action in {'broadcast.resync', 'broadcast.restore'}:
-                    if action == 'broadcast.restore':
-                        self.record['lastApplied'] = p['lastAppliedBroadcastRevision']
-                    else:
-                        status = await self._status()
-                        self.record['lastApplied'] = self._participant(status).get('appliedBroadcastRevision', 0)
-                    if not current():
-                        return True
+                if action == 'broadcast.restore':
+                    self.record['lastApplied'] = p['lastAppliedBroadcastRevision']
+                elif action == 'broadcast.resync':
+                    applied = self._participant(status).get('appliedBroadcastRevision', 0)
+                    self.record['lastApplied'] = max(self.record.get('lastApplied', 0), applied)
                 if not self.record.get('original'):
                     await self._capture(p)
                 if not current():
@@ -321,12 +350,15 @@ class Broadcast:
                         # A preceding delivery may have been confirmed while this failure waited.
                         result['lastAppliedBroadcastRevision'] = self.record.get('lastApplied', 0)
                     await self._feedback(p, result)
-                    if not self.record or self.record['broadcastId'] != p['broadcastId']:
+                    if (self.wire.generation != generation or not self.record
+                            or self.record['broadcastId'] != p['broadcastId']):
                         return True
                     if result['executionStatus'] == 'applied':
                         self.record['lastApplied'] = revision
                         if current():
                             self.error = None
+                            if self.wire.ready and self.player.error == 'server_disconnected':
+                                self.player.error = None
                         if is_terminal:
                             self._clear()
             except Exception:
@@ -506,7 +538,10 @@ class Broadcast:
                 raise BroadcastError('execution_failed')
             run = uuid.uuid4().hex
             try:
-                await engine.load(self.player.media.stream_url(song), run, position_ms=position(at or clock))
+                # Loading is paused. A playing target moves while the stream opens,
+                # so defer its exact seek until we can project a fresh position.
+                initial = 0 if state == 'playing' else position(at or clock)
+                await engine.load(self.player.media.stream_url(song), run, position_ms=initial)
             except Exception:
                 if engine.eof_run_id == run:
                     self._queue_item, self.run = item, run
@@ -514,6 +549,10 @@ class Broadcast:
             self._queue_item, self.run = item, run
             if current():
                 await engine.set_speed(rate)
+                if current() and state == 'playing':
+                    target = position(max(at or clock, now()))
+                    if target:
+                        await engine.seek(target)
                 prepared = await engine.snapshot()
         if not current():
             return None

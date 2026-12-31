@@ -102,6 +102,83 @@ class BroadcastTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.engine.sample['paused'])
         self.assertEqual(self.engine.sample['position_ms'], 980)
 
+    async def test_reconnect_shares_status_without_blocking_newer_progress(self):
+        self.wire.server_time_ms = lambda: 100000
+        await self.b.on_event(self.event('start', 1))
+        await self.b.disconnected()
+        self.wire.generation += 1
+        queried, release = asyncio.Event(), asyncio.Event()
+        async def status(action, fields, **kwargs):
+            self.assertEqual(action, 'broadcast.status')
+            queried.set()
+            await release.wait()
+            return {'payload': {'broadcast': {}, 'participantStates': []}}
+        self.wire.request = AsyncMock(side_effect=status)
+        async with asyncio.timeout(2):
+            recovering = asyncio.create_task(self.b.recover())
+            await queried.wait()
+            changed = self.b.changed
+            resync = asyncio.create_task(self.b.on_event(self.event('resync', 2)))
+            await changed.wait()
+            try:
+                self.assertFalse(self.player.lock.locked())
+                fields = dict(queueSongIds=['mirror', 'next'], currentIndex=1,
+                              trackId='next', sourceQueueRevision=2, sourceControlVersion=2)
+                await self.b.on_event(self.event('progress', 4, **fields))
+                await self.b.on_event(self.event('queue.sync', 3, **fields))
+            finally:
+                release.set()
+                await asyncio.gather(recovering, resync)
+        self.wire.request.assert_awaited_once()
+        self.assertEqual([p['appliedBroadcastRevision'] for p in self.wire.emitted], [1, 4])
+        self.assertEqual(self.b.status()['lastApplied'], 4)
+        self.assertEqual(self.b.status()['mirrorTrackId'], 'next')
+        self.assertFalse(self.engine.sample['paused'])
+
+    async def test_recovery_ignores_failed_status_from_previous_connection(self):
+        await self.b.on_event(self.event('start', 1))
+        await self.b.disconnected()
+        queried, release = asyncio.Event(), asyncio.Event()
+        async def status(action, fields, **kwargs):
+            if not queried.is_set():
+                queried.set()
+                await release.wait()
+                raise ProtocolError('connection_lost')
+            return {'payload': {'broadcast': {}, 'participantStates': []}}
+        self.wire.request = AsyncMock(side_effect=status)
+        async with asyncio.timeout(2):
+            previous = asyncio.create_task(self.b.recover())
+            await queried.wait()
+            self.wire.generation += 1
+            await self.b.disconnected()
+            await self.b.on_event(self.event('resync', 2))
+            release.set()
+            await previous
+        self.assertEqual(self.wire.request.await_count, 2)
+        self.assertIsNone(self.b.error)
+        self.assertEqual(self.b.status()['lastApplied'], 2)
+
+    async def test_disconnect_error_clears_only_after_confirmed_mirror_recovery(self):
+        self.player.broadcast = self.b
+        await self.b.on_event(self.event('start', 1))
+        self.wire.ready = False
+        self.wire.generation += 1
+        await self.player.disconnected()
+        self.wire.ready = True
+        self.assertTrue(await self.b.recover())
+        self.assertEqual(self.player.error, 'server_disconnected')
+        await self.b.on_event(self.event('resync', 2, lead=-1400))
+        self.assertEqual(self.player.error, 'server_disconnected')
+        await self.b.on_event(self.event('resync', 3, state='paused', positionMs=28943))
+        status = await self.player.cli('status', {})
+        self.assertTrue(status['connected'])
+        self.assertTrue(status['audio']['paused'])
+        self.assertEqual(status['broadcast']['mirrorPositionMs'], 28943)
+        self.assertIsNone(status['error'])
+        self.player.error = 'audio_unavailable'
+        await self.b.on_event(self.event('progress', 4))
+        self.assertEqual(self.player.error, 'audio_unavailable')
+
     async def test_failed_preflight_leaves_no_intent_but_an_unconfirmed_start_is_retried(self):
         self.player.broadcast = self.b
         self.player.executed['state'] = 'playing'
@@ -316,6 +393,24 @@ class BroadcastTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.b.status()['mirrorState'], 'playing')
         self.assertIsNone(self.b.error)
 
+    async def test_slow_resync_seeks_once_to_position_projected_after_loading(self):
+        stamp = 100000
+        self.wire.server_time_ms = lambda: stamp
+        load = self.engine.load
+        async def slow_load(*args, **kwargs):
+            nonlocal stamp
+            await load(*args, **kwargs)
+            stamp += 720
+        self.engine.load = AsyncMock(side_effect=slow_load)
+        self.engine.seek = AsyncMock(wraps=self.engine.seek)
+        await self.b.on_event(self.event('resync', 2, lead=250, positionMs=2235,
+                                         serverUpdatedAtMs=stamp, playbackRate=1.0))
+        # mpv.load performs a separate exact seek for every non-zero initial position.
+        self.assertEqual(self.engine.load.await_args.kwargs.get('position_ms', 0), 0)
+        self.engine.seek.assert_awaited_once_with(2955)
+        self.assertEqual(self.wire.emitted[-1]['positionMs'], 2955)
+        self.assertFalse(self.engine.sample['paused'])
+
     async def test_slow_seek_during_join_cannot_reuse_another_occurrence(self):
         stamp = 100000
         self.wire.server_time_ms = lambda: stamp
@@ -333,6 +428,7 @@ class BroadcastTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.b.run, run)
         self.assertNotIn('mirrorState', self.b.status())
         self.assertTrue(self.engine.sample['paused'])
+        self.engine.seek = seek  # Only the first occurrence missed its deadline.
         await self.b.on_event(self.event('playItem', 3, queueSongIds=queue, currentIndex=1))
         self.assertNotEqual(self.b.run, run)
         self.assertEqual(self.wire.emitted[-1]['appliedBroadcastRevision'], 3)
