@@ -112,7 +112,10 @@ class MpvPlayer:
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL)
-            deadline = asyncio.get_running_loop().time() + self.timeout
+            # On a cold OpenWrt system disk mpv can take over 20 s to create
+            # its socket. Give a live process time to start without extending
+            # IPC, track loading, or synchronized playback deadlines.
+            deadline = asyncio.get_running_loop().time() + max(45.0, self.timeout)
             while True:
                 if self._process.returncode is not None:
                     raise MpvError("mpv_start_failed")

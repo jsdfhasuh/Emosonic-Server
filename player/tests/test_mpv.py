@@ -8,7 +8,7 @@ import wave
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from emosonic_player.mpv import MpvError, MpvPlayer
 
@@ -350,6 +350,24 @@ class MpvTests(unittest.IsolatedAsyncioTestCase):
                       "alsa/null", "alsa/sysdefault"):
             with self.assertRaises(ValueError):
                 MpvPlayer(value, self.temp.name)
+
+    async def test_cold_process_start_is_separate_from_command_timeout(self):
+        player = MpvPlayer("alsa/test", self.temp.name, timeout=0.001)
+        process = Mock(returncode=None, wait=AsyncMock(return_value=0))
+        reader = asyncio.StreamReader()
+        connect = AsyncMock(side_effect=[
+            FileNotFoundError(), ConnectionRefusedError(), (reader, MemoryWriter(reader)),
+        ])
+        with patch("asyncio.create_subprocess_exec", return_value=process), \
+                patch("asyncio.open_unix_connection", connect, create=True), \
+                patch.object(player, "_command", return_value="0.40.0"):
+            try:
+                await player.start()
+                self.assertEqual(connect.await_count, 3)
+                self.assertEqual(player.timeout, 0.001)
+                process.terminate.assert_not_called()
+            finally:
+                await player.close()
 
     async def test_bounded_stream_cache_and_float_output_only_for_plughw(self):
         devices = (
