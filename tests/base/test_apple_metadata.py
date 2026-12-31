@@ -13,7 +13,7 @@ from supysonic.apple_metadata import (
     representative_tracks,
 )
 from supysonic.artist_recordings import (
-    _indexed_credit, _itunes_credit, _itunes_release, _release_credit, _release_ids, _same_title,
+    _indexed_credit, _itunes_credit, _itunes_release, _on_profile, _release_credit, _release_ids, _same_title,
     _vocal_credit, match_artist_recordings,
 )
 from supysonic.db import Album, Artist, Track
@@ -274,6 +274,16 @@ class CatalogMatchTest(TestCase):
                 patch.object(Album, "tracks", MagicMock()):
             host["title"] = "Unrelated"
             self.assertIsNone(match())
+            decide = Mock(return_value=False)
+            candidate = CatalogArtist("456", "Guest")
+            self.assertIsNone(_on_profile(self.catalog, guest, candidate, self.tracks, decide))
+            self.assertEqual(decide.call_args.args[0]["names"], ["Singer", "Unrelated"])
+            host["title"] = "歌手"
+            decide.return_value = True
+            self.assertEqual(_on_profile(self.catalog, guest, candidate, self.tracks, decide), self.tracks[0])
+            detail["artistLinks"] = [host, host]
+            self.assertIsNone(_on_profile(self.catalog, guest, candidate, self.tracks, decide))
+            detail["artistLinks"] = [host]
             host["title"] = "Singer"
             item["title"] = detail["title"] = "First (feat. Someone Else)"
             self.assertIsNone(match())
@@ -386,6 +396,41 @@ class CatalogMatchTest(TestCase):
         lookup.search_albums.return_value = [header, {**header, "collectionId": 777}]
         self.assertIsNone(_itunes_release("Collection", 3, 1))
         lookup.request.assert_called_once()
+
+    @patch.object(Album, "tracks", MagicMock())
+    @patch("supysonic.artist_recordings._release_ids", return_value=["123", "124"])
+    @patch("supysonic.artist_recordings._release_credit")
+    @patch("supysonic.artist_recordings._profiles")
+    def test_same_chart_recording_requires_one_release_credit(self, profiles, credit, releases):
+        first, second = CatalogArtist("456", "Singer"), CatalogArtist("789", "Singer")
+        profiles.return_value = {c.artist_id: (c, self.tracks[0]) for c in (first, second)}
+        def match():
+            return match_artist_recordings(self.catalog, self.artist, self.tracks, {}, Mock(), extended=True)
+        credit.side_effect = [first, first]
+        self.assertEqual(match().url, ARTIST)
+        credit.side_effect = [first, second]
+        self.assertIsNone(match())
+        credit.side_effect = [CatalogArtist("999", "Singer"), None]
+        self.assertIsNone(match())
+
+    @patch.object(Album, "tracks", MagicMock())
+    @patch("supysonic.artist_recordings._release_ids", return_value=[])
+    @patch("supysonic.artist_recordings._itunes_credit", return_value=None)
+    @patch("supysonic.artist_recordings._indexed_credit")
+    @patch("supysonic.artist_recordings._candidates")
+    def test_common_name_requires_focused_result_and_recording(self, candidates, indexed, *_):
+        candidates.return_value = {str(i): CatalogArtist(str(i), "Singer") for i in range(456, 462)}
+        focused = page("search", "Singer first", "https://music.apple.com/cn/search?term=Singer+first",
+                       "bubble-section - artist", [self.header])
+        original = self.catalog._page.side_effect
+        self.catalog._page.side_effect = lambda k, i: focused if k == "search" else original(k, i)
+        def match():
+            return match_artist_recordings(self.catalog, self.artist, self.tracks, {}, Mock(), extended=True)
+        indexed.return_value = None
+        self.assertIsNone(match())
+        self.assertEqual(indexed.call_args.args[2].artist_id, "456")
+        indexed.return_value = self.tracks[0]
+        self.assertEqual(match().url, ARTIST)
 
     def test_tagged_artist_uses_song_credits_without_search(self) -> None:
         detail = Mock(schema={"audio": {"url": "https://music.apple.com/cn/song/1001",

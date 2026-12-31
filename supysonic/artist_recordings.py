@@ -76,7 +76,7 @@ def _top_rows(catalog: PublicAppleMusicCatalog, identifier: str):
 
 
 def _on_profile(catalog: PublicAppleMusicCatalog, artist: Artist, candidate: CatalogArtist,
-                samples: list[Track]) -> Track | None:
+                samples: list[Track], check: NameCheck | None = None) -> Track | None:
     for row in _top_rows(catalog, candidate.artist_id):
         title = _text(row.get("title"))
         for track in samples:
@@ -94,11 +94,19 @@ def _on_profile(catalog: PublicAppleMusicCatalog, artist: Artist, candidate: Cat
                 continue
             # The primary artist may be the only link on a featured recording.
             # Require their credit, the guest's own chart and an explicit guest credit.
-            if not any(c.artist_id != candidate.artist_id and normalized(c.name) == normalized(track.artist.name)
-                       for c in credits):
-                continue
             feature = _FEATURE.search(normalized(title))
-            if linked or (feature and normalized(candidate.name) in re.split(r"\s*(?:,|&|、)\s*", feature[1])):
+            if not linked and not (feature and normalized(candidate.name) in
+                                   re.split(r"\s*(?:,|&|、)\s*", feature[1])):
+                continue
+            hosts = [c for c in credits if c.artist_id != candidate.artist_id]
+            if any(normalized(c.name) == normalized(track.artist.name) for c in hosts):
+                return track
+            # Only ask about a translation of the sole other credited performer.
+            # The guest is already identified by this profile and recording.
+            if (check and len(hosts) == 1 and normalized(artist.name) == normalized(candidate.name)
+                    and normalized(track.artist.name) != normalized(candidate.name)
+                    and check({"kind": "artist", "names": [track.artist.name, hosts[0].name],
+                               "recording": track.title, "guest": candidate.name})):
                 return track
     return None
 
@@ -119,13 +127,13 @@ def _candidates(catalog: PublicAppleMusicCatalog, artist: Artist, aliases: list[
 
 
 def _profiles(catalog: PublicAppleMusicCatalog, artist: Artist, samples: list[Track],
-              aliases: list[str]) -> dict[str, tuple[CatalogArtist, Track]]:
+              aliases: list[str], check: NameCheck | None = None) -> dict[str, tuple[CatalogArtist, Track]]:
     candidates = _candidates(catalog, artist, aliases)
     if not candidates or len(candidates) > 4:
         return {}
     hits = {}
     for identifier, candidate in candidates.items():
-        if track := _on_profile(catalog, artist, candidate, samples):
+        if track := _on_profile(catalog, artist, candidate, samples, check):
             hits[identifier] = candidate, track
     return hits
 
@@ -347,8 +355,10 @@ def match_artist_recordings(catalog: PublicAppleMusicCatalog, artist: Artist, sa
     if not samples:
         return None
     aliases = hints.get("aliases", [])
-    hits = _profiles(catalog, artist, samples, aliases)
-    if not hits:
+    hits = _profiles(catalog, artist, samples, aliases, check if extended else None)
+    if not hits or (extended and len(hits) > 1):
+        profile_ids = set(hits)
+        hits = {}
         track = samples[0]
         if not track.number:
             return None
@@ -365,8 +375,16 @@ def match_artist_recordings(catalog: PublicAppleMusicCatalog, artist: Artist, sa
                 hits[credit.artist_id] = credit, track
         if not hits and (credit := _itunes_credit(catalog, artist, track, local, aliases)):
             hits[credit.artist_id] = credit, track
+        # Multiple editions can put the same hit on two namesake profiles.
+        # An exact local release slot must select one of the original IDs.
+        if profile_ids and (len(hits) != 1 or not profile_ids.issuperset(hits)):
+            return None
     if not hits and extended:
         candidates = _candidates(catalog, artist, aliases)
+        if len(candidates) > 4:
+            result = catalog._page("search", f"{artist.name} {_title(samples[0].title)}")
+            focused = {_descriptor(row, "artist") for row in result.rows("bubble-section - artist")} if result else set()
+            candidates = {key: value for key, value in candidates.items() if key in focused}
         if len(candidates) <= 4:
             for key, candidate in candidates.items():
                 if track := _indexed_credit(artist, samples, candidate, check):
