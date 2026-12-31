@@ -1,13 +1,13 @@
 # 把第三方客户端注册为 EmoSonic 遥控器
 
-一个家庭自动化程序、网页或桌面工具可以用同一个音乐账号注册独立遥控器，选择该账号的在线播放器，调节音量、切歌，或把播放从电脑交给音箱。以下示例使用 [strict-v2 r21](../specs/emosonic_strict_v2_r21.md)。设备列表、会话、能力和播放版本都应在连接后读取。
+一个家庭自动化程序、网页或桌面工具可以用同一个音乐账号注册独立遥控器，选择该账号的在线播放器，调节音量、切歌，或把播放从电脑交给音箱。以下示例使用 [strict-v2 r22](../specs/emosonic_strict_v2_r22.md)。设备列表、会话、能力和播放版本都应在连接后读取。
 
 ## 第一次连接
 
 1. 使用 Socket.IO 客户端连接服务器的 HTTP(S) origin，Engine.IO 路径设为 `/emo/ws`，Socket.IO namespace 设为 `/emo`。业务消息都发到该 namespace 的 `message` 事件。跨网络时用 HTTPS。
 2. 先发 `auth.login`，字段是 `u` 和 `p`。服务程序可以使用该音乐账号的凭据。内置网页用已登录的网页会话领取一次性口令。凭据从密钥存储读取，不进 URL 和日志。
 3. 收到登录成功后发 `device.register`，角色为 `["controller"]`。为这个安装实例生成自己的 `clientId` 和 `deviceSessionId`，保存供重连使用。两个同时运行的遥控器要使用不同的标识。音箱、手机已有的标识留给各自的播放器。
-4. 注册请求 `payload.protocolVersion` 和应答 `payload.strictV2.protocolVersion` 必须均为 `2.11.0`。核验请求和应答中的 `clientId`、`deviceSessionId` 相同，检查完整的十项 `negotiatedCapabilities` 布尔值以及 `playbackContextV2`。应答外层和 `payload.strictV2` 的 `connectionNonce`、`connectionEpoch` 要一致。它们识别这次连接。提交号和 schema 哈希仅供诊断。
+4. 注册请求 `payload.protocolVersion` 和应答 `payload.strictV2.protocolVersion` 必须均为 `2.12.0`。核验请求和应答中的 `clientId`、`deviceSessionId` 相同，检查完整的十项 `negotiatedCapabilities` 布尔值以及 `playbackContextV2`。应答外层和 `payload.strictV2` 的 `connectionNonce`、`connectionEpoch` 要一致。它们识别这次连接。提交号和 schema 哈希仅供诊断。
 5. 发送 `device.list`，在 `payload.devices` 中找含 `player` 角色的设备。保留选定设备的 `clientId` 与 `deviceSessionId`，显示名可能重复。
 
 ### 可直接运行的只读例子
@@ -58,7 +58,7 @@ client.connect(os.environ["EMOSONIC_URL"], namespaces=[namespace], socketio_path
 try:
     request("auth", "auth.login", {"u": os.environ["EMOSONIC_USER"], "p": password})
     ack = request("device", "device.register", {
-        "protocolVersion": "2.11.0",
+        "protocolVersion": "2.12.0",
         "clientId": client_id, "deviceSessionId": device_id,
         "deviceName": "My Remote", "roles": ["controller"], "capabilities": capabilities,
     })
@@ -66,7 +66,7 @@ try:
     meta = p["strictV2"]
     negotiated = p["negotiatedCapabilities"]
     binding = (meta["connectionNonce"], meta["connectionEpoch"])
-    if not (meta["protocolVersion"] == "2.11.0" and "handoffRestoreVersion" not in p
+    if not (meta["protocolVersion"] == "2.12.0" and "handoffRestoreVersion" not in p
             and (p["clientId"], p["deviceSessionId"]) == (client_id, device_id)
             and set(negotiated) == set(capabilities)
             and all(type(v) is bool and (not v or capabilities[k]) for k, v in negotiated.items())

@@ -151,6 +151,15 @@ ACTION_SCHEMAS = {
         "command", ("sourcePlaybackContextId", "deviceSessionId")
     ),
     "follow.stop": ActionSchema("command", ("sourcePlaybackContextId",)),
+    "handoff.offer.create": ActionSchema(
+        "command", ("eventId", "sourceClientId", "sourceDeviceSessionId",
+                    "playbackContextId", "targetClientId", "confirmedAtMs"),
+    ),
+    "handoff.offer.get": ActionSchema("state", (), ("offerId",)),
+    "handoff.offer.respond": ActionSchema(
+        "command", ("offerId", "offerVersion", "decision"),
+    ),
+    "handoff.offer.cancel": ActionSchema("command", ("offerId", "offerVersion")),
     "playback.handoff.start": ActionSchema(
         "command",
         (
@@ -159,6 +168,7 @@ ACTION_SCHEMAS = {
             "targetDeviceSessionId",
             "baseControlVersion",
         ),
+        ("offerId", "offerVersion"),
     ),
     "playback.ready": ActionSchema(
         "event",
@@ -246,6 +256,10 @@ ACTION_SCHEMAS = {
 }  # type: Dict[str, ActionSchema]
 
 _ID_FIELDS = {
+    "eventId",
+    "offerId",
+    "sourceClientId",
+    "sourceDeviceSessionId",
     "clientId",
     "deviceSessionId",
     "authorityClientId",
@@ -271,6 +285,8 @@ _NON_NEGATIVE_INT_FIELDS = {
     "lastAppliedBroadcastRevision",
 }
 _POSITIVE_INT_FIELDS = {
+    "offerVersion",
+    "confirmedAtMs",
     "baseVersion",
     "epoch",
     "expectedEpoch",
@@ -369,6 +385,10 @@ def _validate_field(
 ) -> None:
     value = payload[field_name]
     if field_name in _ID_FIELDS:
+        if field_name == "offerId" and (
+            not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value)
+        ):
+            raise StrictRequestValidationError("Invalid offerId")
         payload[field_name] = _normalize_string(value, field_name)
     elif field_name in {"u", "deviceName", "alias", "reason", "errorCode", "errorMessage"}:
         payload[field_name] = _normalize_string(value, field_name, 512 if field_name == "errorMessage" else MAX_ID_BYTES)
@@ -444,6 +464,9 @@ def _validate_field(
     elif field_name == "handoffRestoreVersion":
         if not _is_int(value) or value != 1:
             raise StrictRequestValidationError("handoffRestoreVersion must be integer 1")
+    elif field_name == "decision":
+        if not isinstance(value, str) or value not in {"auto", "user", "prompt", "withdraw"}:
+            raise StrictRequestValidationError("Invalid handoff offer decision")
     elif field_name == "origin":
         if not isinstance(value, str) or value not in {
             "passive",
@@ -469,6 +492,10 @@ def _valid_failed_revision_order(previous: int, failed: int, code: str) -> bool:
 
 
 def _validate_action_combinations(action: str, payload: Dict[str, object]) -> None:
+    if action == "playback.handoff.start" and (
+        ("offerId" in payload) != ("offerVersion" in payload)
+    ):
+        raise StrictRequestValidationError("offerId and offerVersion must appear together")
     if (action == "device.register" and "handoffRestoreVersion" in payload
             and "player" not in payload["roles"]):
         raise StrictRequestValidationError("Only a player may offer handoffRestoreVersion")
@@ -781,6 +808,7 @@ def validate_strict_request(message: object) -> Dict[str, object]:
 
 
 STRICT_OUTPUT_ACTIONS = {
+    "handoff.offer.changed",
     "system.ack",
     "system.error",
     "system.pong",
@@ -825,6 +853,7 @@ STRICT_OUTPUT_ACTIONS = {
 }
 
 _OUTPUT_ACTION_TYPES = {
+    "handoff.offer.changed": "state",
     "system.ack": "system",
     "system.error": "system",
     "system.pong": "system",
@@ -933,7 +962,9 @@ def _output_has_null(value: object) -> bool:
         return True
     if isinstance(value, dict):
         return any(
-            key != "schemaHash" and _output_has_null(item)
+            key != "schemaHash"
+            and not (key == "offer" and value.get("action") == "handoff.offer.get" and item is None)
+            and _output_has_null(item)
             for key, item in value.items()
         )
     if isinstance(value, list):
@@ -1854,6 +1885,37 @@ def _validate_broadcast_restore_output(payload: object) -> None:
         _output_error("broadcast.restore playbackRate is invalid")
 
 
+def _validate_offer(value: object) -> None:
+    ids = {"offerId", "eventId", "controllerClientId", "sourceClientId",
+           "sourceDeviceSessionId", "playbackContextId", "targetClientId"}
+    integers = {"offerVersion", "createdAtMs", "autoUntilMs", "expiresAtMs"}
+    offer = _output_object(
+        value, ids | integers | {"status"},
+        {"targetDeviceSessionId", "readyUntilMs", "handoffId", "reason"}, "offer",
+    )
+    for key in ids | ({"targetDeviceSessionId", "handoffId", "reason"} & offer.keys()):
+        _output_string(offer[key], "offer " + key)
+    for key in integers | ({"readyUntilMs"} & offer.keys()):
+        _output_int(offer[key], "offer " + key, 1)
+    status = _output_string(offer["status"], "offer status")
+    if status not in {"waiting", "prompt", "ready", "started", "completed",
+                      "failed", "cancelled", "expired"}:
+        _output_error("invalid offer status")
+    if offer["sourceClientId"] == offer["targetClientId"]:
+        _output_error("offer source and target must differ")
+    if not offer["createdAtMs"] < offer["autoUntilMs"] < offer["expiresAtMs"]:
+        _output_error("invalid offer deadlines")
+    if status == "ready":
+        if not {"targetDeviceSessionId", "readyUntilMs"} <= offer.keys():
+            _output_error("offer readiness requires target session and deadline")
+        if not offer["createdAtMs"] < offer["readyUntilMs"] <= offer["expiresAtMs"]:
+            _output_error("invalid offer readiness deadline")
+    elif "readyUntilMs" in offer:
+        _output_error("unexpected readiness deadline")
+    if status in {"started", "completed"} and "handoffId" not in offer:
+        _output_error("missing associated handoff")
+
+
 def _validate_output_ack(payload: object) -> str:
     if not isinstance(payload, dict):
         _output_error("system.ack payload must be an object")
@@ -1885,6 +1947,10 @@ def _validate_output_ack(payload: object) -> str:
             "playback.context.prepare ACK controlVersion",
             1,
         )
+    elif request_action in ACTION_SCHEMAS and request_action.startswith("handoff.offer."):
+        ack = _output_object(payload, {"action", "offer"}, set(), "offer ACK")
+        if request_action != "handoff.offer.get" or ack["offer"] is not None:
+            _validate_offer(ack["offer"])
     elif request_action == "playback.handoff.start":
         ack = _output_object(
             payload,
@@ -2684,6 +2750,10 @@ def _validate_output_payload(action: str, payload: object) -> Optional[str]:
                     "queue.playItem effective-at lead must be at least 250ms"
                 )
         return None
+    if action == "handoff.offer.changed":
+        changed = _output_object(payload, {"offer"}, set(), "handoff.offer.changed")
+        _validate_offer(changed["offer"])
+        return None
     if action == "playback.prepare":
         prepare = _output_object(
             payload,
@@ -2705,9 +2775,14 @@ def _validate_output_payload(action: str, payload: object) -> Optional[str]:
                 "sourceVersion",
                 "sourceQueueRevision",
             },
-            {"trackId", "timelineId"},
+            {"trackId", "timelineId", "offerId", "offerVersion"},
             "playback.prepare payload",
         )
+        if ("offerId" in prepare) != ("offerVersion" in prepare):
+            _output_error("playback.prepare requires paired offer fields")
+        if "offerId" in prepare:
+            _output_string(prepare["offerId"], "playback.prepare offerId")
+            _output_int(prepare["offerVersion"], "playback.prepare offerVersion", 1)
         for field_name in (
             "playbackContextId",
             "handoffId",
@@ -2962,6 +3037,12 @@ def validate_strict_output(
         _output_string(envelope["connectionNonce"], "strict output connectionNonce")
         if envelope["connectionEpoch"] != 1 or isinstance(envelope["connectionEpoch"], bool):
             _output_error("strict output connectionEpoch must be integer 1")
-    if _contains_key(envelope, {"sessionId", "sourceSessionId", "targetClientId"}):
+    forbidden = {"sessionId", "sourceSessionId", "targetClientId"}
+    # Only the closed, validated offer object carries a business target ID.
+    if action == "handoff.offer.changed" or (
+        action == "system.ack" and request_action.startswith("handoff.offer.")
+    ):
+        forbidden.remove("targetClientId")
+    if _contains_key(envelope, forbidden):
         _output_error("strict output contains a forbidden transport field")
     return deepcopy(envelope)

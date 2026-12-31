@@ -4,6 +4,8 @@ import time
 from contextlib import contextmanager
 from typing import Dict, Iterable, Iterator, List, Optional, Tuple
 
+from .handoff_offers import DepartureOffers
+
 
 DEFAULT_CLIENT_STALE_SECONDS = 90
 STRICT_CONNECTION_EPOCH = 1
@@ -154,6 +156,7 @@ class WebSocketState:
         self._handoffs = {}
         # (userName, requestId) -> handoffId for idempotent start requests
         self._handoff_request_index = {}
+        self.departure_offers = DepartureOffers()
         # sid -> subscribed playbackContextIds
         self._playback_context_subscriptions = {}
 
@@ -1442,6 +1445,7 @@ class WebSocketState:
             self._pending_prepares.clear()
             self._handoffs.clear()
             self._handoff_request_index.clear()
+            self.departure_offers.clear()
         for playback_context in playback_contexts:
             self.restore_playback_context(
                 playback_context.get("playbackContextId"),

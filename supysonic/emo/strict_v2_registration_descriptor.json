@@ -1,6 +1,6 @@
 {
   "protocolName": "emosonic-playback-context-v2-registration",
-  "protocolVersion": "2.11.0",
+  "protocolVersion": "2.12.0",
   "coveredActions": {
     "clientToServer": [
       "device.register"
@@ -94,7 +94,7 @@
       "strictRegistrationPayload": {
         "type": "object",
         "properties": {
-          "protocolVersion": {"type": "string", "const": "2.11.0"},
+          "protocolVersion": {"type": "string", "const": "2.12.0"},
           "clientId": {
             "$ref": "#/$defs/nonEmptyString"
           },
@@ -177,7 +177,7 @@
         "properties": {
           "protocolVersion": {
             "type": "string",
-            "const": "2.11.0"
+            "const": "2.12.0"
           },
           "schemaHash": {
             "description": "Optional deployment observation; never used for negotiation"

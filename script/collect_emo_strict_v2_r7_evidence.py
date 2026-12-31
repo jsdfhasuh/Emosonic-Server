@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Collect offline automated evidence for one committed strict-v2 r21 build."""
+"""Collect offline automated evidence for one committed strict-v2 r22 build."""
 
 import argparse
 import hashlib
@@ -14,9 +14,9 @@ from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 
 FROZEN_CONTRACT_SHA256 = (
-    "fd425dfe556585e30ff5f654a5370394ac500d0fd3cef635b880ba0b0b59c910"
+    "bfa44dd1ae77aae7c4825382e41d7717fd011f3931cd63f6b53e1be57d9e52e4"
 )
-FROZEN_PROTOCOL_VERSION = "2.11.0"
+FROZEN_PROTOCOL_VERSION = "2.12.0"
 PROFILES = ("core", "follow", "handoff", "broadcast")
 class EvidenceError(RuntimeError):
     """Raised when evidence cannot be bound safely to one build."""
@@ -66,9 +66,9 @@ def _validate_metadata(
     manifest: Mapping[str, object],
 ) -> Dict[str, object]:
     if contract_hash != FROZEN_CONTRACT_SHA256:
-        raise EvidenceError("Contract SHA-256 does not match frozen r21")
+        raise EvidenceError("Contract SHA-256 does not match frozen r22")
     if descriptor.get("protocolVersion") != FROZEN_PROTOCOL_VERSION:
-        raise EvidenceError("Registration descriptor is not protocol 2.11.0")
+        raise EvidenceError("Registration descriptor is not protocol 2.12.0")
     for label, value in (
         ("conformance", conformance.get("contractSha256")),
         ("manifest", manifest.get("contractSha256")),
@@ -76,7 +76,7 @@ def _validate_metadata(
         if value != FROZEN_CONTRACT_SHA256:
             raise EvidenceError("%s is bound to a different contract" % label)
     if manifest.get("protocolVersion") != FROZEN_PROTOCOL_VERSION:
-        raise EvidenceError("Executable manifest is not protocol 2.11.0")
+        raise EvidenceError("Executable manifest is not protocol 2.12.0")
 
     requirements = manifest.get("requirements")
     expected_requirements = {
@@ -265,7 +265,7 @@ def _write_summary(
         encoding="utf-8",
     )
     lines = [
-        "# EmoSonic strict-v2 r21 automated evidence",
+        "# EmoSonic strict-v2 r22 automated evidence",
         "",
         "- Server build commit: `%s`" % identity["serverBuildCommit"],
         "- Protocol version: `%s`" % identity["protocolVersion"],
@@ -310,7 +310,7 @@ def main() -> int:
     parser.add_argument(
         "--output-root",
         type=Path,
-        default=Path("docs/verification/emosonic_strict_v2_r21"),
+        default=Path("docs/verification/emosonic_strict_v2_r22"),
     )
     parser.add_argument(
         "--server-build-commit",
@@ -353,7 +353,7 @@ def main() -> int:
         _write_summary(output_directory, identity, results)
         return 0 if all(result["exitCode"] == 0 for result in results) else 1
     except (EvidenceError, OSError, subprocess.CalledProcessError) as exc:
-        print("Strict-v2 r21 evidence collection failed: %s" % exc, file=sys.stderr)
+        print("Strict-v2 r22 evidence collection failed: %s" % exc, file=sys.stderr)
         return 1
 
 

@@ -10,7 +10,7 @@
 
 ## 1. 兼容性结论
 
-- 所有接入端同步升级到 [r21](../specs/emosonic_strict_v2_r21.md)。请求的 `payload.protocolVersion` 和注册回执的 `payload.strictV2.protocolVersion` 必须均为 `2.11.0`。
+- 所有接入端同步升级到 [r22](../specs/emosonic_strict_v2_r22.md)。请求的 `payload.protocolVersion` 和注册回执的 `payload.strictV2.protocolVersion` 必须均为 `2.12.0`。
 - 缺失或畸形版本返回 `bad_request`，其他合法版本返回 `not_supported`。客户端不得降级重试。
 
 ## 2. `auth.login`：浏览器 OTP 与 ACK 关联
@@ -53,7 +53,7 @@ Flask session 就忽略 `u/p`”的例外。OTP 只保存摘要、短期有效�
   "payload": {
     "clientId": "phone-1",
     "deviceSessionId": "device:phone-1",
-    "protocolVersion": "2.11.0",
+    "protocolVersion": "2.12.0",
     "deviceName": "Alice phone",
     "roles": ["player", "controller"],
     "capabilities": {
@@ -126,7 +126,7 @@ Flask session 就忽略 `u/p`”的例外。OTP 只保存摘要、短期有效�
       "remoteVolumeControl": true
     },
     "strictV2": {
-      "protocolVersion": "2.11.0",
+      "protocolVersion": "2.12.0",
       "schemaHash": "0000000000000000000000000000000000000000000000000000000000000000",
       "serverBuildCommit": "0000000000000000000000000000000000000000",
       "connectionNonce": "example-physical-socket-nonce",

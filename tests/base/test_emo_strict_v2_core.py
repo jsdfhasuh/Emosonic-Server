@@ -131,7 +131,7 @@ class StrictV2CoreTestCase(unittest.TestCase):
         return {
             "clientId": client_id,
             "deviceSessionId": device_session_id,
-            "protocolVersion": "2.11.0",
+            "protocolVersion": "2.12.0",
             "deviceName": "Phone",
             "roles": roles or ["player"],
             "capabilities": capabilities,
@@ -936,18 +936,18 @@ class StrictV2CoreTestCase(unittest.TestCase):
         )
         self.assertIsNone(get_state().get_client("phone-1"))
 
-    def test_r21_rejects_invalid_or_old_registrations_before_replacing_device(self):
+    def test_r22_rejects_invalid_or_old_registrations_before_replacing_device(self):
         active = self.connect()
         self.authenticate(active)
         with self.enable_all_profiles():
             result = self.register(active, "current", self.strict_registration_payload(
                 device_session_id="device:current"
             ))
-            self.assertEqual(result[0]["payload"]["strictV2"]["protocolVersion"], "2.11.0")
+            self.assertEqual(result[0]["payload"]["strictV2"]["protocolVersion"], "2.12.0")
             for index, (version, code) in enumerate((
                 (None, "bad_request"), (211, "bad_request"), ("2.11", "bad_request"),
                 ("2.9.0", "not_supported"), ("2.10.0", "not_supported"),
-                ("2.12.0", "not_supported"),
+                ("2.11.0", "not_supported"), ("2.13.0", "not_supported"),
             )):
                 with self.subTest(version=version):
                     peer = self.connect()

@@ -14,6 +14,29 @@ from supysonic.emo.strict_v2_contract import (
 
 
 class StrictV2ContractTestCase(unittest.TestCase):
+    def test_departure_offer_requests_require_closed_and_paired_fields(self):
+        start = {
+            "type": "command", "action": "playback.handoff.start", "requestId": "start",
+            "payload": {
+                "playbackContextId": "ctx", "targetClientId": "target",
+                "targetDeviceSessionId": "device", "baseControlVersion": 1,
+            },
+        }
+        for invalid in (
+            {"offerId": "offer"}, {"offerVersion": 1},
+            {"offerId": "offer", "offerVersion": True},
+            {"offerId": "offer", "offerVersion": 0},
+            {"offerId": "offer?1", "offerVersion": 1},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(StrictRequestValidationError):
+                validate_strict_request(dict(start, payload={**start["payload"], **invalid}))
+        for invalid in ({"decision": "yes"}, {"decision": 1}, {"targetClientId": "other"}):
+            with self.subTest(invalid=invalid), self.assertRaises(StrictRequestValidationError):
+                validate_strict_request({
+                    "type": "command", "action": "handoff.offer.respond", "requestId": "response",
+                    "payload": {"offerId": "offer", "offerVersion": 1, "decision": "user", **invalid},
+                })
+
     def _register_request(self):
         return {
             "type": "device",
@@ -22,7 +45,7 @@ class StrictV2ContractTestCase(unittest.TestCase):
             "payload": {
                 "clientId": "phone-1",
                 "deviceSessionId": "device:phone-1",
-                "protocolVersion": "2.11.0",
+                "protocolVersion": "2.12.0",
                 "deviceName": "Phone",
                 "roles": ["player"],
                 "capabilities": {
@@ -1143,7 +1166,7 @@ class StrictV2ContractTestCase(unittest.TestCase):
 
     def test_registration_schema_hash_is_optional_and_non_gating(self):
         metadata = {
-            "protocolVersion": "2.11.0",
+            "protocolVersion": "2.12.0",
             "serverBuildCommit": "unknown",
             "connectionNonce": "nonce-1",
             "connectionEpoch": 1,
@@ -1875,7 +1898,8 @@ class StrictV2ContractTestCase(unittest.TestCase):
             validate_strict_output(missing_provenance)
 
     def test_output_action_inventory_is_closed(self):
-        self.assertEqual(len(STRICT_OUTPUT_ACTIONS), 41)
+        self.assertEqual(len(STRICT_OUTPUT_ACTIONS), 42)
+        self.assertIn("handoff.offer.changed", STRICT_OUTPUT_ACTIONS)
         self.assertIn("system.ack", STRICT_OUTPUT_ACTIONS)
         self.assertIn("device.setVolume", STRICT_OUTPUT_ACTIONS)
         self.assertIn("device.volume.update", STRICT_OUTPUT_ACTIONS)

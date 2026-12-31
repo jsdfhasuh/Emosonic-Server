@@ -123,7 +123,7 @@ class ProtocolClient:
             if auth["payload"].get("authenticated") is not True:
                 raise ProtocolError("authentication_failed")
             fields = {
-                "protocolVersion": "2.11.0",
+                "protocolVersion": "2.12.0",
                 "clientId": self.client_id, "deviceSessionId": self.device_session_id,
                 "deviceName": self.device_name, "roles": ["player", "controller"],
                 "capabilities": dict(CAPABILITIES),
@@ -181,7 +181,7 @@ class ProtocolClient:
             raise ProtocolError("registration_mismatch")
         if (p.get("action") != "device.register" or p.get("clientId") != self.client_id
                 or p.get("deviceSessionId") != self.device_session_id
-                or metadata.get("protocolVersion") != "2.11.0"
+                or metadata.get("protocolVersion") != "2.12.0"
                 or type(metadata.get("connectionEpoch")) is not int
                 or metadata["connectionEpoch"] != 1
                 or not isinstance(metadata.get("connectionNonce"), str)

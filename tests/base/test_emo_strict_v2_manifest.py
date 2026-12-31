@@ -18,8 +18,8 @@ class StrictV2ManifestTestCase(unittest.TestCase):
         )
         cls.manifest = json.loads(cls.manifest_path.read_text(encoding="utf-8"))
 
-    def test_manifest_tracks_r21_without_runtime_metadata_pinning(self):
-        self.assertEqual(self.manifest["protocolVersion"], "2.11.0")
+    def test_manifest_tracks_r22_without_runtime_metadata_pinning(self):
+        self.assertEqual(self.manifest["protocolVersion"], "2.12.0")
         self.assertIsInstance(self.manifest.get("contractSha256"), str)
 
     def test_manifest_covers_every_strict_client_action(self):

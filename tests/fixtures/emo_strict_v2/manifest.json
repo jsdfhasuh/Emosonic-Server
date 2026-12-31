@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "protocolVersion": "2.11.0",
-  "contractSha256": "fd425dfe556585e30ff5f654a5370394ac500d0fd3cef635b880ba0b0b59c910",
+  "protocolVersion": "2.12.0",
+  "contractSha256": "bfa44dd1ae77aae7c4825382e41d7717fd011f3931cd63f6b53e1be57d9e52e4",
   "sharedErrorConditionFields": [
     "playbackContextId",
     "currentControlVersion",
@@ -275,11 +275,55 @@
       "cursorMutation": "none",
       "errorConditionFields": ["retryAfterMs"]
     },
+    "handoff.offer.create": {
+      "profile": "handoff",
+      "type": "command",
+      "contractSection": "r22",
+      "payloadSchema": {"closed": true, "required": ["eventId:string", "sourceClientId:string", "sourceDeviceSessionId:string", "playbackContextId:string", "targetClientId:string", "confirmedAtMs:int>=1"], "optional": []},
+      "settlement": "correlated_ack",
+      "serverPushes": ["handoff.offer.changed"],
+      "roleCapabilityGate": "controller",
+      "cursorMutation": "none",
+      "errorConditionFields": ["retryAfterMs"]
+    },
+    "handoff.offer.get": {
+      "profile": "handoff",
+      "type": "state",
+      "contractSection": "r22",
+      "payloadSchema": {"closed": true, "required": [], "optional": ["offerId:string"]},
+      "settlement": "correlated_ack",
+      "serverPushes": ["handoff.offer.changed"],
+      "roleCapabilityGate": "controller or target",
+      "cursorMutation": "none",
+      "errorConditionFields": ["retryAfterMs"]
+    },
+    "handoff.offer.respond": {
+      "profile": "handoff",
+      "type": "command",
+      "contractSection": "r22",
+      "payloadSchema": {"closed": true, "required": ["offerId:string", "offerVersion:int>=1", "decision:string"], "optional": []},
+      "settlement": "correlated_ack",
+      "serverPushes": ["handoff.offer.changed"],
+      "roleCapabilityGate": "target player",
+      "cursorMutation": "none",
+      "errorConditionFields": ["retryAfterMs"]
+    },
+    "handoff.offer.cancel": {
+      "profile": "handoff",
+      "type": "command",
+      "contractSection": "r22",
+      "payloadSchema": {"closed": true, "required": ["offerId:string", "offerVersion:int>=1"], "optional": []},
+      "settlement": "correlated_ack",
+      "serverPushes": ["handoff.offer.changed"],
+      "roleCapabilityGate": "controller or target",
+      "cursorMutation": "none",
+      "errorConditionFields": ["retryAfterMs"]
+    },
     "playback.handoff.start": {
       "profile": "handoff",
       "type": "command",
       "contractSection": "5.4/6.8",
-      "payloadSchema": {"closed": true, "required": ["playbackContextId:string", "targetClientId:string", "targetDeviceSessionId:string", "baseControlVersion:int>=0"], "optional": []},
+      "payloadSchema": {"closed": true, "required": ["playbackContextId:string", "targetClientId:string", "targetDeviceSessionId:string", "baseControlVersion:int>=0"], "optional": ["offerId:string", "offerVersion:int>=1"]},
       "settlement": "correlated_ack",
       "serverPushes": ["playback.prepare"],
       "roleCapabilityGate": "controller; online source canPause; target player prepare/effectiveAt/canPlay",

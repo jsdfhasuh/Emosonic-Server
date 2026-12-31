@@ -27,7 +27,7 @@ class EmoRegistrationDescriptorTestCase(unittest.TestCase):
             "payload": {
                 "clientId": "phone-1",
                 "deviceSessionId": "device:phone-1",
-                "protocolVersion": "2.11.0",
+                "protocolVersion": "2.12.0",
                 "deviceName": "Alice phone",
                 "roles": ["player", "controller"],
                 "capabilities": {
@@ -79,7 +79,7 @@ class EmoRegistrationDescriptorTestCase(unittest.TestCase):
     def test_descriptor_accepts_a_strict_registration_request(self):
         self.assertTrue(self.validator.is_valid(self._strict_register_request()))
 
-    def test_r21_is_mandatory_regardless_of_optional_restore(self):
+    def test_r22_is_mandatory_regardless_of_optional_restore(self):
         request = self._strict_register_request()
         request["payload"]["handoffRestoreVersion"] = 1
         self.assertTrue(self.validator.is_valid(request))
@@ -98,7 +98,7 @@ class EmoRegistrationDescriptorTestCase(unittest.TestCase):
         request = self._strict_register_request()
         del request["payload"]["protocolVersion"]
         self.assertFalse(self.validator.is_valid(request))
-        for version in ("2.9.0", "2.10.0", "2.12.0", 211):
+        for version in ("2.9.0", "2.10.0", "2.11.0", "2.13.0", 212):
             request["payload"]["protocolVersion"] = version
             ack["payload"]["strictV2"]["protocolVersion"] = version
             self.assertFalse(self.validator.is_valid(request))

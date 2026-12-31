@@ -241,6 +241,10 @@ class StrictV2Safety:
                 "creates",
                 "creates_per_connection_per_minute",
             ),
+            "handoff.offer.create": (
+                "offers",
+                "handoff_starts_per_connection_per_minute",
+            ),
             "playback.handoff.start": (
                 "handoff_starts",
                 "handoff_starts_per_connection_per_minute",

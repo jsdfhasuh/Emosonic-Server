@@ -37,6 +37,254 @@ from tests.base.test_emo_ws import (
 
 
 class StrictV2HandoffTestCase(EmoWebSocketTestCase):
+    def offer_request(self, client, action, request_id, **payload):
+        client.emit(
+            "message",
+            {
+                "type": "state" if action == "get" else "command",
+                "action": "handoff.offer." + action,
+                "requestId": request_id,
+                "payload": payload,
+            },
+            namespace="/emo",
+        )
+        return self.get_messages(client)
+
+    def create_offer(self, controller, age=0, request_id="offer-create"):
+        return self.offer_request(
+            controller, "create", request_id, eventId="departure-1",
+            sourceClientId="source-1", sourceDeviceSessionId="device:source-1",
+            targetClientId="target-1", playbackContextId="context-handoff-1",
+            confirmedAtMs=emo_ws._server_time_ms() - age,
+        )
+
+    def offer_ack(self, messages, request_id):
+        ack = self.get_ack(messages, request_id)
+        self.assertIsNotNone(ack, messages)
+        self.assertEqual(set(ack["payload"]), {"action", "offer"})
+        return ack["payload"]["offer"]
+
+    def test_departure_offer_binds_ready_to_one_handoff(self):
+        source, target, controller = self.connect_handoff_devices()
+        created = self.offer_ack(self.create_offer(controller), "offer-create")
+        self.assertEqual(created["status"], "waiting")
+        self.assertEqual(created["targetClientId"], "target-1")
+        self.assertEqual(created["offerVersion"], 1)
+        self.assertEqual(self.offer_ack(
+            self.create_offer(controller, request_id="repeat"), "repeat"
+        ), created)
+        self.assertEqual(self.offer_ack(self.offer_request(target, "get", "get1"), "get1"), created)
+        self.assertEqual(self.get_messages(source), [])
+        ref = {"offerId": created["offerId"], "offerVersion": 1}
+        self.assertIsNotNone(self.get_error(
+            self.offer_request(controller, "respond", "spoof", decision="auto", **ref), "spoof"
+        ))
+        self.assertIsNotNone(self.get_error(
+            self.offer_request(source, "get", "private", offerId=ref["offerId"]), "private"
+        ))
+        ready_messages = self.offer_request(target, "respond", "approve", decision="auto", **ref)
+        ready = self.offer_ack(ready_messages, "approve")
+        self.assertEqual(ready["status"], "ready")
+        self.assertEqual(ready["offerVersion"], 2)
+        self.assertEqual(ready_messages[0]["action"], "system.ack")
+        self.assertEqual(ready_messages[1]["action"], "handoff.offer.changed")
+        self.assertNotIn("requestId", ready_messages[1])
+        self.assertIsNotNone(self.get_error(
+            self.start_handoff(controller, "bad-version", **ref), "bad-version"
+        ))
+        ref["offerVersion"] = ready["offerVersion"]
+        start = self.start_handoff(controller, **ref)
+        self.assertIsNotNone(self.get_ack(start, "handoff-start-1"), start)
+        prepared = [m["payload"] for m in self.get_messages(target) if m["action"] == "playback.prepare"]
+        self.assertEqual(len(prepared), 1)
+        for key, value in ref.items():
+            self.assertEqual(prepared[0][key], value)
+        self.assertIsNotNone(self.get_error(
+            self.start_handoff(controller, "unbound-replay"), "unbound-replay"
+        ))
+        get = self.offer_request(target, "get", "bound", offerId=ref["offerId"])
+        bound = self.offer_ack(get, "bound")
+        self.assertEqual(bound["status"], "started")
+        self.assertEqual(bound["handoffId"], prepared[0]["handoffId"])
+        get_state().departure_offers.clear()
+        recovered = self.offer_request(controller, "get", "recovered", offerId=ref["offerId"])
+        self.assertEqual(self.offer_ack(recovered, "recovered"), bound)
+
+    def test_departure_offer_prompt_withdraw_cancel_and_expiry(self):
+        _, target, controller = self.connect_handoff_devices()
+        self.assertIsNotNone(self.get_error(self.create_offer(controller, 31000), "offer-create"))
+        created = self.offer_ack(self.create_offer(controller, 21000, "ok"), "ok")
+        self.assertEqual(created["status"], "prompt")
+        ref = {"offerId": created["offerId"], "offerVersion": 1}
+        self.assertIsNotNone(self.get_error(
+            self.offer_request(target, "respond", "late", decision="auto", **ref), "late"
+        ))
+        ready = self.offer_ack(
+            self.offer_request(target, "respond", "user", decision="user", **ref), "user"
+        )
+        self.assertEqual(ready["status"], "ready")
+        ref["offerVersion"] = 2
+        prompt = self.offer_ack(
+            self.offer_request(target, "respond", "undo", decision="withdraw", **ref), "undo"
+        )
+        self.assertEqual(prompt["status"], "prompt")
+        self.assertNotIn("readyUntilMs", prompt)
+        self.assertNotIn("targetDeviceSessionId", prompt)
+        ref["offerVersion"] = 3
+        cancel = self.offer_ack(self.offer_request(controller, "cancel", "home", **ref), "home")
+        self.assertEqual(cancel["status"], "cancelled")
+        self.assertIsNone(self.offer_ack(self.offer_request(target, "get", "none"), "none"))
+        self.assertIsNotNone(self.get_error(
+            self.start_handoff(controller, "cancelled", **ref), "cancelled"
+        ))
+
+    def test_departure_offline_prompt_timer_and_late_cold_start(self):
+        _, target, controller = self.connect_handoff_devices()
+        target.disconnect(namespace="/emo")
+        self.clients.remove(target)
+        with mock.patch.object(socketio, "start_background_task") as background:
+            created = self.offer_ack(self.create_offer(controller), "offer-create")
+        timer, item = background.call_args.args
+        self.assertEqual(timer, emo_ws._expire_departure_offer)
+        with mock.patch.object(socketio, "sleep", side_effect=[None, StopIteration]), mock.patch.object(
+            emo_ws, "_server_time_ms", return_value=created["autoUntilMs"]
+        ), self.assertRaises(StopIteration):
+            timer(item)
+        changed = self.get_messages(controller)
+        self.assertEqual([m["payload"]["offer"]["status"] for m in changed], ["prompt"])
+        self.assertEqual(getActivePlaybackHandoffs("context-handoff-1"), [])
+        target = self.connect_handoff_replacement("target-1")
+        self.register_handoff_replacement(target, "cold", "target-1", "device:target-new")
+        claim = self.offer_ack(self.offer_request(target, "get", "lookup"), "lookup")
+        self.assertEqual(claim["status"], "prompt")
+        with mock.patch.object(emo_ws, "_server_time_ms", return_value=created["expiresAtMs"]):
+            expired = self.offer_ack(
+                self.offer_request(target, "get", "expired", offerId=created["offerId"]), "expired"
+            )
+        self.assertEqual(expired["status"], "expired")
+        self.assertIsNone(self.offer_ack(self.offer_request(target, "get", "empty"), "empty"))
+
+    def test_departure_network_change_invalidates_ready_even_for_same_device_session(self):
+        _, target, controller = self.connect_handoff_devices()
+        created = self.offer_ack(self.create_offer(controller), "offer-create")
+        ref = {"offerId": created["offerId"], "offerVersion": 1}
+        self.offer_ack(self.offer_request(target, "respond", "approve", decision="auto", **ref), "approve")
+        target.disconnect(namespace="/emo")
+        self.clients.remove(target)
+        changes = [
+            m["payload"]["offer"]["status"] for m in self.get_messages(controller)
+            if m["action"] == "handoff.offer.changed"
+        ]
+        self.assertEqual(changes, ["ready", "prompt"])
+        replacement = self.connect_handoff_replacement("target-1")
+        self.register_handoff_replacement(replacement, "cellular", "target-1", "device:target-1")
+        refreshed = self.offer_ack(self.offer_request(replacement, "get", "latest"), "latest")
+        self.assertEqual(refreshed["status"], "prompt")
+        self.assertEqual(refreshed["offerVersion"], 3)
+        ref["offerVersion"] = 2
+        self.assertIsNotNone(self.get_error(
+            self.start_handoff(controller, "wrong-connection", **ref), "wrong-connection"
+        ))
+        self.assertEqual(getActivePlaybackHandoffs("context-handoff-1"), [])
+
+    def test_departure_ready_timeout_source_pause_and_stale_offer_version(self):
+        source, target, controller = self.connect_handoff_devices()
+        created = self.offer_ack(self.create_offer(controller, 17000), "offer-create")
+        ref = {"offerId": created["offerId"], "offerVersion": 1}
+        ready = self.offer_ack(
+            self.offer_request(target, "respond", "approve", decision="auto", **ref), "approve"
+        )
+        self.assertEqual(ready["readyUntilMs"], created["autoUntilMs"])
+        with mock.patch.object(emo_ws, "_server_time_ms", return_value=ready["readyUntilMs"]):
+            latest = self.offer_ack(self.offer_request(target, "get", "late"), "late")
+        self.assertEqual(latest["status"], "prompt")
+        ref["offerVersion"] = 3
+        self.offer_ack(self.offer_request(target, "respond", "retry", decision="user", **ref), "retry")
+        self.assertIsNotNone(self.get_error(
+            self.offer_request(controller, "cancel", "old-cancel", **ref), "old-cancel"
+        ))
+        self.report_strict_playback_context(
+            source, "paused", "context-handoff-1", "device:source-1",
+            state="paused", position_ms=1700, client_seq=2,
+        )
+        ref["offerVersion"] = 4
+        self.assertIsNotNone(self.get_error(self.start_handoff(controller, "paused", **ref), "paused"))
+        self.assertEqual(getActivePlaybackHandoffs("context-handoff-1"), [])
+
+    def test_departure_source_disconnect_cancels_and_other_account_cannot_claim(self):
+        source, target, controller = self.connect_handoff_devices()
+        created = self.offer_ack(self.create_offer(controller), "offer-create")
+        other = self.connect_device(
+            "bob", "B0b", "target-1", "device:other", ["player"],
+            capabilities={CAPABILITY_PLAYBACK_CONTEXT_V2: True},
+        )
+        self.assertIsNone(self.offer_ack(
+            self.offer_request(other, "get", "wrong-user", offerId=created["offerId"]),
+            "wrong-user",
+        ))
+        source.disconnect(namespace="/emo")
+        self.clients.remove(source)
+        self.assertEqual(self.offer_ack(
+            self.offer_request(target, "get", "source-left", offerId=created["offerId"]),
+            "source-left",
+        )["status"], "cancelled")
+        self.assertEqual(getActivePlaybackHandoffs("context-handoff-1"), [])
+
+    def test_departure_disconnect_after_commit_never_prompts_for_duplicate_playback(self):
+        _, target, controller = self.connect_handoff_devices()
+        created = self.offer_ack(self.create_offer(controller), "offer-create")
+        ref = {"offerId": created["offerId"], "offerVersion": 1}
+        self.offer_ack(self.offer_request(target, "respond", "approve", decision="auto", **ref), "approve")
+        ref["offerVersion"] = 2
+        start = self.get_ack(self.start_handoff(controller, **ref), "handoff-start-1")["payload"]
+        ref["offerVersion"] = 3
+        self.assertIsNotNone(self.get_error(
+            self.offer_request(controller, "cancel", "too-late", **ref), "too-late"
+        ))
+        self._static_commit(target, start)
+        target.disconnect(namespace="/emo")
+        self.clients.remove(target)
+        outcome = self.offer_ack(
+            self.offer_request(controller, "get", "check", offerId=ref["offerId"]), "check"
+        )
+        self.assertEqual(outcome["status"], "failed")
+        self.assertEqual(getPlaybackContextState("context-handoff-1")["authorityClientId"], "source-1")
+
+    def test_departure_rejected_prepare_can_only_retry_with_explicit_consent(self):
+        _, target, controller = self.connect_handoff_devices()
+        created = self.offer_ack(self.create_offer(controller), "offer-create")
+        ref = {"offerId": created["offerId"], "offerVersion": 1}
+        self.offer_ack(self.offer_request(target, "respond", "approve", decision="auto", **ref), "approve")
+        ref["offerVersion"] = 2
+        start = self.get_ack(self.start_handoff(controller, **ref), "handoff-start-1")["payload"]
+        target.emit("message", {
+            "type": "event", "action": "playback.ready", "requestId": "not-ready",
+            "payload": {
+                "playbackContextId": "context-handoff-1", "handoffId": start["handoffId"],
+                "prepareId": start["prepareId"], "deviceSessionId": "device:target-1",
+                "ready": False, "errorCode": "prepare_failed",
+            },
+        }, namespace="/emo")
+        prompt = self.offer_ack(self.offer_request(target, "get", "retry"), "retry")
+        self.assertEqual(prompt["status"], "prompt")
+        self.assertEqual(prompt["offerVersion"], 4)
+        ref["offerVersion"] = 4
+        self.assertIsNotNone(self.get_error(
+            self.offer_request(target, "respond", "repeat", decision="auto", **ref), "repeat"
+        ))
+        self.offer_ack(self.offer_request(target, "respond", "user", decision="user", **ref), "user")
+        ref["offerVersion"] = 5
+        second = self.get_ack(self.start_handoff(controller, "second", **ref), "second")["payload"]
+        self.assertNotEqual(second["handoffId"], start["handoffId"])
+        commit = self._static_commit(target, second)
+        self.complete_handoff(target, second["handoffId"], commit, "completed")
+        complete = self.offer_ack(
+            self.offer_request(controller, "get", "final", offerId=ref["offerId"]), "final"
+        )
+        self.assertEqual(complete["status"], "completed")
+        self.assertEqual(complete["handoffId"], second["handoffId"])
+        self.assertEqual(getPlaybackContextState("context-handoff-1")["authorityClientId"], "target-1")
+
     def test_start_preserves_fresh_sample_on_high_latency_database_connections(self):
         source, _, controller = self.connect_handoff_devices()
         now = emo_ws._server_time_ms()
@@ -87,7 +335,7 @@ class StrictV2HandoffTestCase(EmoWebSocketTestCase):
             {
                 "clientId": client_id,
                 "deviceSessionId": device_session_id,
-                "protocolVersion": "2.11.0",
+                "protocolVersion": "2.12.0",
                 "deviceName": client_id,
                 "roles": ["player"],
                 "capabilities": {
@@ -174,6 +422,7 @@ class StrictV2HandoffTestCase(EmoWebSocketTestCase):
         target_device_session_id: str = None,
         base_control_version: int = 1,
         playback_context_id: str = "context-handoff-1",
+        **offer,
     ) -> List[Dict[str, object]]:
         if target_device_session_id is None:
             target_device_session_id = "device:%s" % target_client_id
@@ -188,6 +437,7 @@ class StrictV2HandoffTestCase(EmoWebSocketTestCase):
                     "targetClientId": target_client_id,
                     "targetDeviceSessionId": target_device_session_id,
                     "baseControlVersion": base_control_version,
+                    **offer,
                 },
             },
             namespace="/emo",
@@ -1201,7 +1451,7 @@ class StrictV2HandoffTestCase(EmoWebSocketTestCase):
                              "playbackPrepare": True},
         })
         ack = self.get_ack(registration, "register-desktop")["payload"]
-        self.assertEqual(ack["strictV2"]["protocolVersion"], "2.11.0")
+        self.assertEqual(ack["strictV2"]["protocolVersion"], "2.12.0")
         self.assertEqual(ack["handoffRestoreVersion"], 1)
         for i in range(3):
             target.emit("message", {

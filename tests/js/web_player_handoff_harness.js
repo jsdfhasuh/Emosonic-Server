@@ -135,7 +135,7 @@ async function createPage(options = {}) {
           clientId: options.canonical.authorityClientId, deviceSessionId: options.canonical.authorityDeviceSessionId,
           playbackContextId: options.canonical.playbackContextId,
         }] : []);
-        this._notifyState('registered', { metadata: { protocolVersion: '2.11.0' },
+        this._notifyState('registered', { metadata: { protocolVersion: '2.12.0' },
           negotiatedCapabilities: this.registration.capabilities });
       }
       this._notifyState('ready');

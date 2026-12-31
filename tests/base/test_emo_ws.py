@@ -94,6 +94,7 @@ class EmoWebSocketTestCase(unittest.TestCase):
     state._device_playback_states.clear()
     state._handoffs.clear()
     state._handoff_request_index.clear()
+    state.departure_offers.clear()
     state._playback_context_subscriptions.clear()
 
     self.clients = []
@@ -128,7 +129,7 @@ class EmoWebSocketTestCase(unittest.TestCase):
 
   def test_socketio_initialization_logs_strict_v2_static_metadata(self):
     metadata = {
-      "protocolVersion": "2.11.0",
+      "protocolVersion": "2.12.0",
       "schemaHash": "a" * 64,
       "serverBuildCommit": "b" * 40,
     }
@@ -151,7 +152,7 @@ class EmoWebSocketTestCase(unittest.TestCase):
       [
         "WARNING:supysonic.emo.ws:"
         "emo event=strict_v2_registration_metadata "
-        "protocol_version=2.11.0 "
+        "protocol_version=2.12.0 "
         f"schema_hash={'a' * 64} "
         f"server_build_commit={'b' * 40}",
       ],
@@ -233,7 +234,7 @@ class EmoWebSocketTestCase(unittest.TestCase):
       side_effect=record(
         "metadata",
         {
-          "protocolVersion": "2.11.0",
+          "protocolVersion": "2.12.0",
           "schemaHash": "a" * 64,
           "serverBuildCommit": "b" * 40,
         },
@@ -352,7 +353,7 @@ class EmoWebSocketTestCase(unittest.TestCase):
       strict_capabilities = dict(STRICT_V2_CAPABILITIES)
       strict_capabilities.update(capabilities)
       payload["capabilities"] = strict_capabilities
-      payload.setdefault("protocolVersion", "2.11.0")
+      payload.setdefault("protocolVersion", "2.12.0")
       payload.setdefault("deviceName", payload.get("clientId"))
       payload.setdefault("roles", ["player"])
     client.emit(
@@ -386,7 +387,7 @@ class EmoWebSocketTestCase(unittest.TestCase):
 
     register_payload = {
       "clientId": client_id,
-      "protocolVersion": "2.11.0",
+      "protocolVersion": "2.12.0",
       "deviceName": client_id,
       "deviceSessionId": session_id,
       "roles": roles,
@@ -1101,7 +1102,7 @@ class EmoWebSocketTestCase(unittest.TestCase):
       "register-player-v2",
       {
         "clientId": "player-v2",
-        "protocolVersion": "2.11.0",
+        "protocolVersion": "2.12.0",
         "deviceName": "V2 Player",
         "roles": ["player"],
         "capabilities": {CAPABILITY_PLAYBACK_CONTEXT_V2: True},
@@ -1119,7 +1120,7 @@ class EmoWebSocketTestCase(unittest.TestCase):
       "register-player-v2",
       {
         "clientId": "player-v2",
-        "protocolVersion": "2.11.0",
+        "protocolVersion": "2.12.0",
         "deviceName": "V2 Player",
         "roles": ["player"],
         "deviceSessionId": "device:player-v2",
@@ -1139,7 +1140,7 @@ class EmoWebSocketTestCase(unittest.TestCase):
       "register-player-v2",
       {
         "clientId": "player-v2",
-        "protocolVersion": "2.11.0",
+        "protocolVersion": "2.12.0",
         "deviceName": "V2 Player",
         "roles": ["player"],
         "deviceSessionId": "device:player-v2",
@@ -1164,7 +1165,7 @@ class EmoWebSocketTestCase(unittest.TestCase):
       "requestId": "register-player-v2",
       "payload": {
         "clientId": "player-v2",
-        "protocolVersion": "2.11.0",
+        "protocolVersion": "2.12.0",
         "deviceName": "V2 Player",
         "roles": ["player"],
         "deviceSessionId": "device:player-v2",
@@ -1204,7 +1205,7 @@ class EmoWebSocketTestCase(unittest.TestCase):
     )
     self.assertEqual(strict_v2["serverBuildCommit"], commit)
     self.assertRegex(strict_v2["schemaHash"], r"^[0-9a-f]{64}$")
-    self.assertEqual(strict_v2["protocolVersion"], "2.11.0")
+    self.assertEqual(strict_v2["protocolVersion"], "2.12.0")
     self.assertIsInstance(strict_v2["connectionNonce"], str)
     self.assertTrue(strict_v2["connectionNonce"])
     self.assertEqual(strict_v2["connectionEpoch"], 1)
@@ -1306,7 +1307,7 @@ class EmoWebSocketTestCase(unittest.TestCase):
         "payload": {
           "clientId": "invalid-strict-capabilities",
           "deviceSessionId": "device:invalid-strict-capabilities",
-          "protocolVersion": "2.11.0",
+          "protocolVersion": "2.12.0",
           "deviceName": "Invalid strict client",
           "roles": ["player", "controller"],
           "capabilities": incomplete_capabilities,
@@ -1330,7 +1331,7 @@ class EmoWebSocketTestCase(unittest.TestCase):
         "payload": {
           "clientId": "invalid-strict-roles",
           "deviceSessionId": "device:invalid-strict-roles",
-          "protocolVersion": "2.11.0",
+          "protocolVersion": "2.12.0",
           "deviceName": "Invalid strict client",
           "roles": ["player", "player"],
           "capabilities": STRICT_V2_CAPABILITIES,

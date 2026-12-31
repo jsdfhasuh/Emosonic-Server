@@ -196,7 +196,7 @@
       this.socket = null;
       this.state = 'disconnected';
       this.registration = cloneJson(this.options.registration || {});
-      this.registration.protocolVersion = '2.11.0';
+      this.registration.protocolVersion = '2.12.0';
       this.pending = new Map();
       this.settled = new Map();
       this.settledLimit = Number.isInteger(this.options.settledLimit)
@@ -485,7 +485,7 @@
         throw new StrictProtocolError('Registration ACK strictV2 metadata shape is not closed');
       }
       const version = metadata.protocolVersion;
-      if (version !== '2.11.0') {
+      if (version !== '2.12.0') {
         throw new StrictProtocolError(`Unsupported strict-v2 protocol version: ${String(version)}`);
       }
       if (

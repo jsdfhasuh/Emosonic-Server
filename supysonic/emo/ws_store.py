@@ -6657,6 +6657,10 @@ def createStrictPlaybackHandoff(
                 snapshot.pop(field_name, None)
             if target_contexts:
                 standby = target_contexts[0]
+                if snapshot.get("departureOffer") and standby.state == "playing":
+                    raise PlaybackHandoffTargetConflictError(
+                        "Departure cannot replace active target playback"
+                    )
                 requireFollowSafetyLeaseResourceAvailable(
                     playback_context_id=standby.playback_context_id,
                 )
@@ -6713,6 +6717,32 @@ def createStrictPlaybackHandoff(
                 if source_device_record is not None
                 else {}
             )
+            departure = snapshot.get("departureOffer")
+            if departure:
+                # Recheck the binding inside the same authority-pair transaction
+                # that freezes the live sample. A late queue sync or lock wait
+                # cannot turn a previous approval into consent for a new item.
+                now_ms = int(time.time() * 1000)
+                confirmed = source_device_payload.get("_canonicalUpdate") or {}
+                if (
+                    now_ms >= min(departure["readyUntilMs"], departure["expiresAtMs"])
+                    or source_record.epoch != snapshot.get("epoch")
+                    or source_record.queue_revision != snapshot.get("queueRevision")
+                    or source_record.current_index != snapshot.get("currentIndex")
+                    or source_record.track_id != snapshot.get("trackId")
+                    or source_device_payload.get("state") != "playing"
+                    or source_device_payload.get("trackId") != source_record.track_id
+                    or source_device_payload.get("_connectionNonce") != source_connection_nonce
+                    or source_device_payload.get("appliedControlVersion") != source_record.control_version
+                    or not -50 <= now_ms - source_device_payload.get("positionSampledAtServerMs", 0) <= 2000
+                    or any(
+                        confirmed.get(key) != source_device_payload.get(key)
+                        for key in ("clientSeq", "appliedControlVersion", "trackId", "state", "positionMs")
+                    )
+                ):
+                    raise PlaybackHandoffTargetConflictError(
+                        "Departure approval expired or source changed"
+                    )
             provisional_control_version = handoff.get("controlVersion")
             _require_integer(
                 provisional_control_version,

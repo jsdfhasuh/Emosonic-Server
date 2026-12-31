@@ -746,14 +746,14 @@ test('closed clears subscriptions while player validates late release before rem
   assert.equal(client.subscriptions.has('ctx-released'), true);
 });
 
-test('restore opt-in requires a paired 2.11.0 ACK, player role and actual negotiated capabilities', () => {
+test('restore opt-in requires a paired 2.12.0 ACK, player role and actual negotiated capabilities', () => {
   const registration = { clientId: 'web-player-1', deviceSessionId: 'web-player-device:1',
     roles: ['player'], handoffRestoreVersion: 1, capabilities: HANDOFF_CAPABILITIES };
   const client = new StrictV2Client({ registration });
   const ack = { action: 'system.ack', connectionNonce: 'nonce-1', connectionEpoch: 1,
     payload: { action: 'device.register', clientId: registration.clientId,
       deviceSessionId: registration.deviceSessionId, negotiatedCapabilities: HANDOFF_CAPABILITIES,
-      handoffRestoreVersion: 1, strictV2: { protocolVersion: '2.11.0', serverBuildCommit: BUILD_COMMIT,
+      handoffRestoreVersion: 1, strictV2: { protocolVersion: '2.12.0', serverBuildCommit: BUILD_COMMIT,
         connectionNonce: 'nonce-1', connectionEpoch: 1 } } };
   client._acceptRegistration(ack);
   assert.equal(client.handoffRestoreVersion, 1);
@@ -772,13 +772,13 @@ test('restore opt-in requires a paired 2.11.0 ACK, player role and actual negoti
   delete fallback.payload.handoffRestoreVersion;
   client._acceptRegistration(fallback);
   assert.equal(client.handoffRestoreVersion, null);
-  for (const version of ['2.9.0', '2.10.0', '2.12.0']) {
+  for (const version of ['2.9.0', '2.10.0', '2.11.0', '2.13.0']) {
     fallback.payload.strictV2.protocolVersion = version;
     assert.throws(() => client._acceptRegistration(fallback), /Unsupported strict-v2/);
   }
 });
 
-test('registration metadata uses r21 and treats schemaHash as optional observation', () => {
+test('registration metadata uses r22 and treats schemaHash as optional observation', () => {
   const client = new StrictV2Client({
     registration: {
       clientId: 'web-player-1',
@@ -794,7 +794,7 @@ test('registration metadata uses r21 and treats schemaHash as optional observati
       deviceSessionId: 'web-player-device:1',
       negotiatedCapabilities: HANDOFF_CAPABILITIES,
       strictV2: {
-        protocolVersion: '2.11.0',
+        protocolVersion: '2.12.0',
         schemaHash: SCHEMA_HASH,
         serverBuildCommit: BUILD_COMMIT,
         connectionNonce: 'nonce-1',
@@ -852,7 +852,7 @@ test('registration requires the fixed remote volume capability field', () => {
       deviceSessionId: 'web-player-device:1',
       negotiatedCapabilities: REMOTE_VOLUME_CAPABILITIES,
       strictV2: {
-        protocolVersion: '2.11.0',
+        protocolVersion: '2.12.0',
         schemaHash: SCHEMA_HASH,
         serverBuildCommit: BUILD_COMMIT,
         connectionNonce: 'nonce-1',
@@ -878,7 +878,7 @@ test('registration requires the fixed remote volume capability field', () => {
   );
 });
 
-test('r21 registration does not retry bad_request without the extension', async () => {
+test('r22 registration does not retry bad_request without the extension', async () => {
   const socket = new FakeSocket();
   const client = new StrictV2Client({ ioFactory: () => socket,
     fetchFn: async () => ({ ok: true, json: async () => ({ userName: 'alice', oneTimePassword: 'browser-otp:test' }) }),
@@ -893,7 +893,7 @@ test('r21 registration does not retry bad_request without the extension', async 
   client._onMessage({ action: 'system.error', requestId: socket.sent[1].requestId,
     payload: { action: 'device.register', code: 'bad_request' } });
   await waitFor(() => client.state !== 'registering', 'registration failed');
-  assert.equal(socket.sent[1].payload.protocolVersion, '2.11.0');
+  assert.equal(socket.sent[1].payload.protocolVersion, '2.12.0');
   assert.equal(client.registration.handoffRestoreVersion, 1);
   assert.equal(client.handoffRestoreVersion, null);
   assert.equal(socket.sent.length, 2);
@@ -959,7 +959,7 @@ async function verifyBootstrapReconnect(reconnect) {
       deviceSessionId: 'web-player-device:1',
       negotiatedCapabilities: PLAYER_CAPABILITIES,
       strictV2: {
-        protocolVersion: '2.11.0',
+        protocolVersion: '2.12.0',
         schemaHash: SCHEMA_HASH,
         serverBuildCommit: BUILD_COMMIT,
         connectionNonce: 'nonce-1',
@@ -1050,7 +1050,7 @@ async function verifyBootstrapReconnect(reconnect) {
       deviceSessionId: 'web-player-device:1',
       negotiatedCapabilities: PLAYER_CAPABILITIES,
       strictV2: {
-        protocolVersion: '2.11.0',
+        protocolVersion: '2.12.0',
         schemaHash: 'c'.repeat(64),
         serverBuildCommit: 'd'.repeat(40),
         connectionNonce: 'nonce-2',

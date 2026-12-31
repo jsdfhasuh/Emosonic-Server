@@ -81,6 +81,7 @@ from .follow_store import (
     stopFollowSafetyLease,
     sweepFollowSafetyLeaseDeadlines,
 )
+from .handoff_offers import PENDING, DepartureOffer, bound_handoff_id, event_offer_id
 from .strict_v2_acceptance import consume_binding_emit_failure
 from .strict_v2_contract import (
     ACTION_SCHEMAS,
@@ -141,6 +142,7 @@ from .ws_store import (
     getPlaybackControlTransaction,
     getPlaybackHandoff,
     getPlaybackHandoffByRequest,
+    requireFollowSafetyLeaseResourceAvailable,
     getPlaybackPrepareTransaction,
     listActivePlaybackContextBindings,
     listActivePlaybackHandoffsForPhysicalGeneration,
@@ -1267,6 +1269,13 @@ def _message_for_recipient(message, target_sid, recipient_client=None):
     if outgoing.get("action") not in {"system.ack", "system.error", "system.pong", "device.list"}:
         outgoing.pop("targetClientId", None)
     outgoing_payload = _strip_strict_transport_fields(outgoing.get("payload"))
+    if outgoing.get("action") == "handoff.offer.changed" or (
+        outgoing.get("action") == "system.ack"
+        and isinstance(outgoing_payload, dict)
+        and str(outgoing_payload.get("action")).startswith("handoff.offer.")
+    ):
+        # The closed offer has a business target, not a routing override.
+        outgoing_payload["offer"] = message["payload"]["offer"]
     if (
         isinstance(outgoing_payload, dict)
         and not (
@@ -5719,6 +5728,11 @@ def _mark_follow_connection_unavailable(client_info, session_info):
 
 def _mark_profile_connection_unavailable(client_info, session_info):
     generation = _follow_connection_generation(client_info, session_info)
+    if generation:
+        for offer in state.departure_offers.disconnected(generation):
+            _run_post_commit_push(
+                "handoff.offer.changed", None, lambda item=offer: _push_departure_offer(item)
+            )
     follow_transitions = _mark_follow_connection_unavailable(
         client_info,
         session_info,
@@ -8641,6 +8655,7 @@ def _current_handoff_generation_sids(handoff):
 
 
 def _broadcast_handoff_status(handoff, include_sid=None):
+    _settle_departure_offer(handoff)
     user_name = handoff.get("userName")
     playback_context_id = handoff.get("playbackContextId")
     message = _build_handoff_status_message(handoff)
@@ -8675,6 +8690,7 @@ def _broadcast_handoff_cancel(
     reason: str,
     include_sid: Optional[str] = None,
 ) -> Dict[str, object]:
+    _settle_departure_offer(handoff)
     payload = {
         "playbackContextId": handoff.get("playbackContextId"),
         "handoffId": handoff.get("handoffId"),
@@ -9037,6 +9053,215 @@ def _send_handoff_release(
     return True
 
 
+def _offer_source_binding(context, fact, generation):
+    # Progress reports may advance while the phone is offline. A new task,
+    # occurrence, control or physical source must never inherit its consent.
+    confirmed = fact.get("_canonicalUpdate") or {}
+    if (
+        fact.get("state") != "playing"
+        or fact.get("_connectionNonce") != generation["connectionNonce"]
+        or fact.get("trackId") != context["trackId"]
+        or fact.get("appliedControlVersion") != context["controlVersion"]
+        or any(
+            confirmed.get(field) != fact.get(field)
+            for field in ("clientSeq", "appliedControlVersion", "trackId", "state", "positionMs")
+        )
+    ):
+        raise ValueError("Departure requires current source playback")
+    return (
+        generation["connectionNonce"], context["epoch"], context["queueRevision"],
+        context["currentIndex"], context["trackId"], context["controlVersion"],
+    )
+
+
+def _validate_departure_source(user, payload):
+    context_id = payload["playbackContextId"]
+    source = payload["sourceClientId"]
+    device = payload["sourceDeviceSessionId"]
+    context = getPlaybackContextStateForUser(context_id, user)
+    generation = state.get_current_physical_generation(user, source, device)
+    if (
+        not context or context.get("lifecycle") != "active"
+        or context["authorityClientId"] != source
+        or context["authorityDeviceSessionId"] != device
+        or generation is None or getActivePlaybackHandoffs(context_id)
+    ):
+        raise ValueError("Departure source is unavailable")
+    _require_broadcast_fence_action_allowed(user, getBroadcastFenceForContext(user, context_id))
+    _require_broadcast_pair_action_allowed(user, source, device)
+    requireFollowSafetyLeaseResourceAvailable(context_id, user, source, device)
+    fact = getDevicePlaybackState(context_id, source)
+    try:
+        validateBroadcastSourceState(
+            context, fact, now_ms=_server_time_ms(), require_playing=True,
+            has_unsettled_controls=bool(
+                listPendingPlaybackControlTransactions(context_id, context["epoch"])
+            ),
+        )
+    except EffectiveAtEligibilityError as exc:
+        raise ValueError(str(exc)) from exc
+    return _offer_source_binding(context, fact, generation)
+
+
+def _push_departure_offer(item):
+    action = "handoff.offer.changed"
+    message = _build_message("state", action, {"offer": item.wire})
+    for key, role in (("targetClientId", "player"), ("controllerClientId", "controller")):
+        client_id = item.wire[key]
+        sid = state.get_sid_for_client(client_id, user_name=item.user)
+        if sid and _has_role(state.get_client_for_sid(sid) or {}, role):
+            _run_post_commit_push(action, None, lambda: _emit_message(message, sid))
+
+
+def _departure_outcome(item, handoff, now):
+    updated = item.settle(handoff, now)
+    if updated.status == "prompt" and updated is not item:
+        try:
+            with connection_scope(reuse=True):
+                binding = _validate_departure_source(item.user, item.wire)
+        except (
+            LookupError, PermissionError, ValueError, FollowSafetyLeaseConflictError,
+            PlaybackContextRestoreInProgressError, PlaybackContextBroadcastBarrierError,
+        ):
+            binding = None
+        if binding != item.source_binding:
+            return item.change("failed", reason="source_changed")
+    return updated
+
+
+def _settle_departure_offer(handoff):
+    wire = (handoff.get("snapshot") or {}).get("departureOffer")
+    if not wire:
+        return
+    offers = state.departure_offers
+    item = offers.get(handoff["userName"], wire["offerId"])
+    if item:
+        settled = _departure_outcome(item, handoff, _server_time_ms())
+        if settled is not item and offers.update(item, settled):
+            _push_departure_offer(settled)
+
+
+def _recover_bound_offer(user, offer_id):
+    for automatic in (False, True):
+        handoff = getPlaybackHandoff(bound_handoff_id(offer_id, automatic))
+        if handoff and handoff.get("userName") == user:
+            wire = (handoff.get("snapshot") or {}).get("departureOffer")
+            if wire and wire["offerId"] == offer_id:
+                # Recovery reports the durable outcome only. No new consent.
+                return DepartureOffer(user, wire).change(
+                    "started", handoffId=handoff["handoffId"]
+                ).settle(handoff, _server_time_ms())
+    return None
+
+
+def _refresh_departure_offer(item, now):
+    updated = item.advance(now)
+    if updated.status == "ready":
+        wire = updated.wire
+        generation = state.get_current_physical_generation(
+            item.user, wire["targetClientId"], wire["targetDeviceSessionId"]
+        )
+        if not generation or generation["connectionNonce"] != item.target_nonce:
+            updated = item.change("prompt", reason="connection_changed")
+    elif updated.status == "started":
+        handoff = getPlaybackHandoff(item.wire["handoffId"])
+        if handoff:
+            updated = _departure_outcome(item, handoff, now)
+    if updated is not item and state.departure_offers.update(item, updated):
+        _push_departure_offer(updated)
+    return updated
+
+
+def _expire_departure_offer(item, ready_only=False):
+    wire = item.wire
+    offers = state.departure_offers
+    deadlines = [wire["readyUntilMs"]] if ready_only else [
+        wire["autoUntilMs"], wire["expiresAtMs"], wire["expiresAtMs"] + 120000,
+    ]
+    for deadline in deadlines:
+        socketio.sleep(max(0, deadline - _server_time_ms()) / 1000)
+        with strictPhysicalGenerationLockSet(((item.user, wire["targetClientId"]),)):
+            current = offers.get(item.user, wire["offerId"])
+            if current is None or current.wire["expiresAtMs"] != wire["expiresAtMs"]:
+                return
+            if deadline > wire["expiresAtMs"]:
+                offers.forget(item.user, wire["offerId"], wire["expiresAtMs"])
+            elif current.status in PENDING:
+                _refresh_departure_offer(current, _server_time_ms())
+
+
+def _handle_departure_offer(user, client, action, payload, request_id):
+    if client is None:
+        raise PermissionError("Register before accessing departure offers")
+    client_id = client["clientId"]
+    offers = state.departure_offers
+    create = action == "handoff.offer.create"
+    lookup = action == "handoff.offer.get"
+    offer_id = event_offer_id(user, payload["eventId"]) if create else payload.get("offerId")
+    observed = offers.get(user, offer_id, client_id)
+    binding = payload if create else (observed.wire if observed else {})
+    keys = {(user, client_id)}
+    keys.update((user, binding[key]) for key in ("sourceClientId", "targetClientId") if key in binding)
+    with strictPhysicalGenerationLockSet(keys):
+        generation = state.get_current_physical_generation(user, client_id, client["deviceSessionId"])
+        if not generation or generation["sid"] != request.sid:
+            raise PermissionError("Departure requester connection changed")
+        item = offers.get(user, offer_id, client_id)
+        if not item and offer_id and (create or lookup):
+            item = _recover_bound_offer(user, offer_id)
+        now = _server_time_ms()
+        if create:
+            if not _has_role(client, "controller"):
+                raise PermissionError("Only a controller may create a departure offer")
+            if payload["targetClientId"] in {client_id, payload["sourceClientId"]}:
+                raise ValueError("Departure requires a separate target")
+            if item:
+                if item.wire["controllerClientId"] != client_id or any(
+                    item.wire[key] != payload[key]
+                    for key in ("sourceClientId", "sourceDeviceSessionId", "targetClientId", "playbackContextId")
+                ):
+                    raise ValueError("Departure event binding conflict")
+                item = _refresh_departure_offer(item, now)
+                return _send_ack(request_id, {"offer": item.wire})
+            with _ordinary_control_dispatch_barrier(payload["playbackContextId"]), connection_scope(reuse=True):
+                source_binding = _validate_departure_source(user, payload)
+                item = offers.create(user, client_id, payload, source_binding, _server_time_ms())
+            socketio.start_background_task(_expire_departure_offer, item)
+        else:
+            if not item:
+                if lookup:
+                    return _send_ack(request_id, {"offer": None})
+                raise LookupError("Departure offer not found")
+            target = item.wire["targetClientId"] == client_id and _has_role(client, "player")
+            controller = item.wire["controllerClientId"] == client_id and _has_role(client, "controller")
+            if not (target or controller):
+                raise PermissionError("Departure offer is private")
+            item = _refresh_departure_offer(item, now)
+            if lookup:
+                result = item.wire if offer_id or item.status in PENDING else None
+                return _send_ack(request_id, {"offer": result})
+            if payload["offerVersion"] != item.wire["offerVersion"] or item.status not in PENDING:
+                raise ValueError("Departure offer is no longer current")
+            if action == "handoff.offer.cancel":
+                updated = item.change("cancelled")
+            else:
+                if not target:
+                    raise PermissionError("Only the departure target can respond")
+                updated = item.respond(payload["decision"], generation, now)
+            if not offers.update(item, updated):
+                raise ValueError("Departure offer changed")
+            item = updated
+            if item.status == "ready":
+                socketio.start_background_task(_expire_departure_offer, item, True)
+        _send_ack(request_id, {"offer": item.wire})
+        _push_departure_offer(item)
+
+
+def _matches_departure_offer(handoff, payload):
+    wire = (handoff.get("snapshot") or {}).get("departureOffer") or {}
+    return all(wire.get(key) == payload.get(key) for key in ("offerId", "offerVersion"))
+
+
 def _handle_handoff_start(
     current_user_name,
     current_client,
@@ -9162,6 +9387,8 @@ def _handle_handoff_start(
     )
     if existing_handoff is not None:
         _ensure_handoff_for_user(existing_handoff, current_user_name)
+        if not _matches_departure_offer(existing_handoff, payload):
+            raise context_conflict("Playback handoff requestId has a different offer")
         if existing_handoff.get("playbackContextId") != playback_context_id:
             raise context_conflict(
                 "Playback handoff requestId already belongs to another context"
@@ -9219,7 +9446,9 @@ def _handle_handoff_start(
         requested_base_control_version = payload.get("baseControlVersion")
         if requested_base_control_version is None:
             requested_base_control_version = context.get("controlVersion", 0)
-        if not _handoff_start_matches_frozen_request(
+        if not _matches_departure_offer(
+            active_handoff, payload
+        ) or not _handoff_start_matches_frozen_request(
             active_handoff,
             current_user_name,
             playback_context_id,
@@ -9423,6 +9652,30 @@ def _handle_handoff_start(
     snapshot["handoffControlVersion"] = control_version
     snapshot["prepareId"] = prepare_id
     snapshot["prepareExpiresAtMs"] = prepare_expires_at_ms
+    offer = None
+    if "offerId" in payload:
+        offer = state.departure_offers.get(current_user_name, payload["offerId"])
+        if offer is None:
+            raise LookupError("Departure offer not found")
+        wire = offer.wire
+        if (
+            wire["controllerClientId"] != origin_client_id
+            or wire["targetClientId"] != target_client_id
+            or wire["sourceClientId"] != source_client_id
+            or wire["sourceDeviceSessionId"] != source_device_session_id
+            or wire["playbackContextId"] != playback_context_id
+        ):
+            raise PermissionError("Departure offer binding mismatch")
+        offer = _refresh_departure_offer(offer, now_ms)
+        if (
+            offer.status != "ready" or wire["offerVersion"] != payload["offerVersion"]
+            or wire["targetDeviceSessionId"] != target_device_session_id
+            or offer.target_nonce != target_generation["connectionNonce"]
+            or offer.source_binding != _offer_source_binding(context, source_fact, source_generation)
+        ):
+            raise context_conflict("Departure offer or source is no longer current")
+        handoff_id = bound_handoff_id(wire["offerId"], offer.automatic)
+        snapshot["departureOffer"] = wire
     if target_device_session_id != _device_session_id(target_client):
         raise PermissionError("Handoff target device generation changed")
     try:
@@ -9488,6 +9741,11 @@ def _handle_handoff_start(
         snapshot=persisted_handoff.get("snapshot") or {},
     ) or persisted_handoff
     frozen_snapshot = handoff.get("snapshot") or {}
+
+    if offer:
+        started = offer.change("started", handoffId=handoff_id)
+        if state.departure_offers.update(offer, started):
+            _push_departure_offer(started)
 
     commit_payload = {
         "userName": current_user_name,
@@ -9558,6 +9816,8 @@ def _handle_handoff_start(
         "sourceVersion": frozen_snapshot.get("sourceVersion"),
         "sourceQueueRevision": frozen_snapshot.get("sourceQueueRevision"),
     }
+    if offer:
+        prepare_payload.update(offerId=wire["offerId"], offerVersion=wire["offerVersion"])
     if frozen_snapshot.get("timelineId"):
         prepare_payload["timelineId"] = frozen_snapshot["timelineId"]
     try:
@@ -10587,6 +10847,10 @@ class EmoNamespace(Namespace):
                     source_client_id=None if current_client is None else current_client.get("clientId"),
                     broadcast_id=None if updated_broadcast is None else updated_broadcast.get("broadcastId"),
                     version=None if updated_broadcast is None else updated_broadcast.get("version"),
+                )
+            elif action.startswith("handoff.offer."):
+                _handle_departure_offer(
+                    current_user_name, current_client, action, payload, request_id
                 )
             elif action in HANDOFF_ACTIONS:
                 if action == "playback.handoff.start":
