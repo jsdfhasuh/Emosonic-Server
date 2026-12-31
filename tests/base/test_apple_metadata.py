@@ -13,7 +13,8 @@ from supysonic.apple_metadata import (
     representative_tracks,
 )
 from supysonic.artist_recordings import (
-    _indexed_credit, _itunes_credit, _itunes_release, _on_profile, _release_credit, _release_ids, _same_title,
+    _host_names, _indexed_credit, _itunes_credit, _itunes_release, _on_profile, _regional_feature,
+    _release_credit, _release_ids, _same_title,
     _vocal_credit, match_artist_recordings,
 )
 from supysonic.db import Album, Artist, Track
@@ -246,7 +247,8 @@ class CatalogMatchTest(TestCase):
         self.assertIsNone(match_album(self.catalog, self.album, self.tracks, check))
         check.assert_not_called()
 
-    def test_verified_feature_on_guest_profile_without_an_apple_guest_link(self) -> None:
+    @patch("supysonic.artist_recordings._host_names", return_value=frozenset())
+    def test_verified_feature_on_guest_profile_without_an_apple_guest_link(self, known_names) -> None:
         guest = Artist(id=uuid4(), name="Guest")
         self.header["title"] = "Guest"
         title = "First (feat. Guest)"
@@ -279,6 +281,10 @@ class CatalogMatchTest(TestCase):
             self.assertIsNone(_on_profile(self.catalog, guest, candidate, self.tracks, decide))
             self.assertEqual(decide.call_args.args[0]["names"], ["Singer", "Unrelated"])
             host["title"] = "歌手"
+            known_names.return_value = frozenset({"singer"})
+            self.assertEqual(_on_profile(self.catalog, guest, candidate, self.tracks, decide), self.tracks[0])
+            decide.assert_called_once()
+            known_names.return_value = frozenset()
             decide.return_value = True
             self.assertEqual(_on_profile(self.catalog, guest, candidate, self.tracks, decide), self.tracks[0])
             detail["artistLinks"] = [host, host]
@@ -431,6 +437,35 @@ class CatalogMatchTest(TestCase):
         self.assertEqual(indexed.call_args.args[2].artist_id, "456")
         indexed.return_value = self.tracks[0]
         self.assertEqual(match().url, ARTIST)
+
+    @patch("supysonic.artist_recordings._indexed_recordings")
+    def test_host_alias_needs_distinct_songs_and_releases_on_the_same_id(self, lookup):
+        _host_names.cache_clear()
+        self.addCleanup(_host_names.cache_clear)
+        rows = [dict(artist_id="123", artist="Kelly Chen", track_id=str(i), album_id="10") for i in range(3)]
+        lookup.return_value = "陳慧琳", rows
+        self.assertFalse(_host_names("123", 1))
+        rows[2].update(album_id="20", artist_id="999")
+        self.assertFalse(_host_names("123", 2))
+        rows[2].update(artist_id="123", artist="Kelly Chen & Guest")
+        self.assertFalse(_host_names("123", 3))
+        rows[2]["artist"] = "Kelly Chen"
+        self.assertEqual(_host_names("123", 4), {"kelly chen"})
+
+    @patch("supysonic.artist_recordings._LOOKUP")
+    def test_missing_feature_page_needs_same_ids_duration_title_and_host(self, lookup):
+        lookup.storefront = "us"
+        title = "First (feat. Guest)"
+        row = dict(kind="song", artistId=789, artistName="Singer", trackId=1001, trackName=title,
+                   collectionId=123, collectionName="Collection", trackTimeMillis=181800, trackCount=2,
+                   collectionViewUrl=ALBUM.replace("/cn/", "/us/") + "?i=1001")
+        def match(**changes):
+            lookup._results.return_value = [dict(row, **changes)]
+            return _regional_feature(self.tracks[0], CatalogArtist("456", "Guest"), ("1001", "123"), title)
+        self.assertTrue(match())
+        for changes in (dict(artistId=456), dict(artistName="Other"), dict(trackId=999),
+                        dict(collectionId=777), dict(trackName="First"), dict(trackTimeMillis=190000)):
+            self.assertFalse(match(**changes))
 
     def test_tagged_artist_uses_song_credits_without_search(self) -> None:
         detail = Mock(schema={"audio": {"url": "https://music.apple.com/cn/song/1001",

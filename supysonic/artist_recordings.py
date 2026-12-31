@@ -95,9 +95,12 @@ def _on_profile(catalog: PublicAppleMusicCatalog, artist: Artist, candidate: Cat
             # The primary artist may be the only link on a featured recording.
             # Require their credit, the guest's own chart and an explicit guest credit.
             feature = _FEATURE.search(normalized(title))
-            if not linked and not (feature and normalized(candidate.name) in
-                                   re.split(r"\s*(?:,|&|、)\s*", feature[1])):
+            featured = feature and normalized(candidate.name) in re.split(r"\s*(?:,|&|、)\s*", feature[1])
+            if not linked and not featured:
                 continue
+            if (check and not credits and featured and catalog._page("song", ids[0]) is None
+                    and _regional_feature(track, candidate, ids, title)):
+                return track
             hosts = [c for c in credits if c.artist_id != candidate.artist_id]
             if any(normalized(c.name) == normalized(track.artist.name) for c in hosts):
                 return track
@@ -105,8 +108,9 @@ def _on_profile(catalog: PublicAppleMusicCatalog, artist: Artist, candidate: Cat
             # The guest is already identified by this profile and recording.
             if (check and len(hosts) == 1 and normalized(artist.name) == normalized(candidate.name)
                     and normalized(track.artist.name) != normalized(candidate.name)
-                    and check({"kind": "artist", "names": [track.artist.name, hosts[0].name],
-                               "recording": track.title, "guest": candidate.name})):
+                    and (normalized(track.artist.name) in _host_names(hosts[0].artist_id, int(time.time() // 86400))
+                         or check({"kind": "artist", "names": [track.artist.name, hosts[0].name],
+                                   "recording": track.title, "guest": candidate.name}))):
                 return track
     return None
 
@@ -309,6 +313,37 @@ def _indexed_recordings(identifier: str) -> tuple[str, list[dict]]:
             continue
         tracks.append(dict(song, disc=row["discNumber"], number=row["trackNumber"]))
     return label, tracks
+
+
+@lru_cache(maxsize=32)
+def _host_names(identifier: str, day: int) -> frozenset[str]:
+    """Verify a localized host name from repeated solo credits on the same Apple ID."""
+    _, rows = _indexed_recordings(identifier)
+    releases = {}
+    for row in rows:
+        if row["artist_id"] != identifier:
+            continue
+        name = normalized(row["artist"])
+        if not name or re.search(r"[,、&]", name):
+            continue
+        releases.setdefault(name, {})[row["track_id"]] = row["album_id"]
+    return frozenset(name for name, tracks in releases.items()
+                     if len(tracks) >= 3 and len(set(tracks.values())) >= 2)
+
+
+def _regional_feature(track: Track, guest: CatalogArtist, ids: tuple[str, str], title: str) -> bool:
+    """The guest's CN chart names them explicitly but the song page is unavailable."""
+    with _LOOKUP_LOCK:
+        rows = _LOOKUP._results("https://itunes.apple.com/lookup", {"id": ids[0], "entity": "song"})
+    songs = [s for r in rows if (s := _song(r, _LOOKUP.storefront))]
+    if len(songs) != 1:
+        return False
+    song = songs[0]
+    return bool((song["track_id"], song["album_id"]) == ids
+                and song["artist_id"] and song["artist_id"] != guest.artist_id
+                and normalized(song["artist"]) == normalized(track.artist.name)
+                and _track_name(song["title"]) == _track_name(title)
+                and abs(song["duration"] - track.duration) <= 2)
 
 
 def _indexed_credit(artist: Artist, samples: list[Track], candidate: CatalogArtist,
